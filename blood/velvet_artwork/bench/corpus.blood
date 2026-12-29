@@ -1,0 +1,477 @@
+/// The synthetic artwork corpus of `crates/velvet-artwork/examples/etc2_bench.rs`, integer for
+/// integer, so both encoders run on the same bytes. It is pinned by FNV-1a.
+namespace velvet.artwork.bench
+
+pub const PRIMARY_FNV: u64 = 0xcc82_d7e9_f0ae_ef2c
+pub const HELDOUT_FNV: u64 = 0x86bc_df56_0980_8c42
+
+/// Typography, film grain, cel animation and gradients with bokeh.
+@derive(Copy, Eq)
+pub enum Arch { Type, Grain, Anime, Bokeh }
+
+@derive(Copy, Eq)
+pub enum Format { Poster, Landscape, Backdrop }
+
+pub fn Format.size(f: Format) -> (u32, u32) {
+    match f { .Poster => (300, 450), .Landscape => (640, 360), .Backdrop => (1280, 720) }
+}
+
+pub struct Spec {
+    pub name: str
+    pub arch: Arch
+    pub format: Format
+    pub seed: u32
+    /// Orientation: a unit vector times 256.
+    pub dx: i32
+    pub dy: i32
+    /// The archetype's frequency or density.
+    pub freq: u32
+    pub pal: u64
+    /// Soften passes, mimicking a presize and JPEG round trip.
+    pub soft: u32
+}
+
+priv fn spec(name: str, arch: Arch, format: Format, seed: u32, dx: i32, dy: i32, freq: u32, pal: u64, soft: u32) -> Spec {
+    Spec { name: name.clone(), arch, format, seed, dx, dy, freq, pal, soft }
+}
+
+pub fn primary_specs() -> Vec<Spec> { [
+    spec("type_p_ivory_obsidian", .Type, .Poster, 101, 256, 0, 3, 0, 1),
+    spec("type_p_red_black", .Type, .Poster, 102, 0, 256, 2, 1, 0),
+    spec("type_p_yellow_blue", .Type, .Poster, 103, 181, 181, 4, 2, 1),
+    spec("type_l_white_teal", .Type, .Landscape, 104, 256, 0, 3, 3, 1),
+    spec("type_b_title_card", .Type, .Backdrop, 105, 222, 128, 2, 0, 2),
+    spec("grain_p_noir", .Grain, .Poster, 201, 256, 0, 5, 0, 1),
+    spec("grain_l_teal_orange", .Grain, .Landscape, 202, 181, 181, 8, 1, 0),
+    spec("grain_l_sodium", .Grain, .Landscape, 203, 0, 256, 3, 2, 0),
+    spec("grain_b_night", .Grain, .Backdrop, 204, 222, 128, 6, 0, 1),
+    spec("grain_b_fog", .Grain, .Backdrop, 205, 256, 0, 10, 3, 1),
+    spec("anime_p_primaries", .Anime, .Poster, 301, 181, 181, 5, 0, 1),
+    spec("anime_p_pastel", .Anime, .Poster, 302, 0, 256, 7, 1, 1),
+    spec("anime_l_action", .Anime, .Landscape, 303, 222, -128, 6, 2, 0),
+    spec("anime_l_sunset", .Anime, .Landscape, 304, 256, 0, 4, 3, 1),
+    spec("anime_b_keyart", .Anime, .Backdrop, 305, 128, 222, 5, 0, 2),
+    spec("bokeh_p_amber", .Bokeh, .Poster, 401, 0, 256, 6, 0, 1),
+    spec("bokeh_l_city", .Bokeh, .Landscape, 402, 181, 181, 9, 1, 1),
+    spec("bokeh_l_dawn", .Bokeh, .Landscape, 403, 256, 0, 3, 2, 0),
+    spec("bokeh_b_neon_rain", .Bokeh, .Backdrop, 404, 222, 128, 12, 3, 2),
+    spec("bokeh_b_sky", .Bokeh, .Backdrop, 405, 0, 256, 2, 2, 1),
+] }
+
+/// Seeds, palettes 4 and 5, orientations and frequencies that the primary corpus never uses.
+pub fn heldout_specs() -> Vec<Spec> { [
+    spec("ho_type_p_mint_plum", .Type, .Poster, 9101, 111, 231, 5, 4, 1),
+    spec("ho_type_l_orange_ink", .Type, .Landscape, 9102, -181, 181, 2, 5, 0),
+    spec("ho_grain_p_green", .Grain, .Poster, 9201, -128, 222, 7, 4, 0),
+    spec("ho_grain_b_magenta", .Grain, .Backdrop, 9202, 111, 231, 2, 5, 2),
+    spec("ho_anime_l_cyber", .Anime, .Landscape, 9301, -222, 128, 8, 4, 1),
+    spec("ho_anime_b_forest", .Anime, .Backdrop, 9302, 64, 248, 3, 5, 1),
+    spec("ho_bokeh_p_violet", .Bokeh, .Poster, 9401, 248, 64, 14, 4, 0),
+    spec("ho_bokeh_l_ember", .Bokeh, .Landscape, 9402, -111, 231, 5, 5, 1),
+] }
+
+@overflow(wrap)
+priv fn hash(x: u32, y: u32, seed: u32) -> u32 {
+    let v = x.to_u64() * 0x9E37_79B9_7F4A_7C15 ^ y.to_u64() * 0xC2B2_AE3D_27D4_EB4F ^ seed.to_u64() * 0x1656_67B1_9E37_79F9
+    v ^= v >> 32
+    v *= 0xD6E8_FEB8_6659_FD93
+    v ^= v >> 32
+    v *= 0xD6E8_FEB8_6659_FD93
+    v ^= v >> 32
+    v.to_u32()
+}
+
+priv fn hash_at(x: i32, y: i32, seed: u32) -> u32 { hash(x.to_u32(), y.to_u32(), seed) }
+
+/// Byte `i` of a hash.
+priv fn byte_of(h: u32, i: u32) -> i32 { ((h >> (8 * i)) & 255).to_i32() }
+
+priv fn floor_div(a: i32, n: i32) -> i32 { (a - floor_mod(a, n)) / n }
+
+priv fn floor_mod(a: i32, n: i32) -> i32 {
+    let r = a % n
+    if r < 0 { r + n } else { r }
+}
+
+priv fn square(v: i32) -> i64 { v.to_i64() * v.to_i64() }
+
+priv fn root(v: i64) -> i64 { if v <= 0 { 0 } else { v.to_u64().isqrt().to_i64() } }
+
+priv fn smooth(t: i32) -> i32 { t * t * (768 - 2 * t) / 65_536 }
+
+/// Smooth value noise in `0..=255`.
+priv fn value_noise(x: i32, y: i32, cell: i32, seed: u32) -> i32 {
+    let (gx, gy) = (floor_div(x, cell), floor_div(y, cell))
+    let sx = smooth(floor_mod(x, cell) * 256 / cell)
+    let sy = smooth(floor_mod(y, cell) * 256 / cell)
+    let top = byte_of(hash_at(gx, gy, seed), 0) * (256 - sx) + byte_of(hash_at(gx + 1, gy, seed), 0) * sx
+    let bottom = byte_of(hash_at(gx, gy + 1, seed), 0) * (256 - sx) + byte_of(hash_at(gx + 1, gy + 1, seed), 0) * sx
+    (top * (256 - sy) + bottom * sy) >> 16
+}
+
+/// Octaves of value noise, each at half the cell size and half the weight.
+priv fn fractal_noise(x: i32, y: i32, cell: i32, octaves: u32, seed: u32) -> i32 {
+    let (sum, weights) = (0i32, 0i32)
+    for o in 0..octaves {
+        let w = 1i32 << (octaves - 1 - o).to_i32()
+        sum += value_noise(x, y, std.num.max(cell >> o.to_i32(), 1), seed + o * 7919) * w
+        weights += w
+    }
+    sum / weights
+}
+
+/// `a` to `b` as `t` goes from 0 to 256.
+priv fn mix(a: [i32; 3], b: [i32; 3], t: i32) -> [i32; 3] {
+    let t = std.num.clamp(t, 0, 256)
+    let out = [0i32; 3]
+    for c in 0..3 { out[c] = (a[c] * (256 - t) + b[c] * t) >> 8 }
+    out
+}
+
+priv struct Canvas { priv w: i32, priv h: i32, priv px: Vec<[i32; 3]> }
+
+priv fn Canvas.new(size: (u32, u32)) -> Canvas {
+    Canvas { w: size.0.to_i32(), h: size.1.to_i32(), px: Vec.filled((size.0 * size.1).to_u64(), [0; 3]) }
+}
+
+priv fn Canvas.index(img: Canvas, x: i32, y: i32) -> u64 { (y * img.w + x).to_u64() }
+
+/// Covers a pixel with `c`, with `cover` from 0 to 256.
+priv fn Canvas.blend(mut img: Canvas, x: i32, y: i32, c: [i32; 3], cover: i32) {
+    if x < 0 || y < 0 || x >= img.w || y >= img.h || cover <= 0 { return }
+    let i = img.index(x, y)
+    img.px[i] = mix(img.px[i], c, cover)
+}
+
+/// Repeats a half-strength 1-2-1 binomial blur.
+priv fn Canvas.soften(mut img: Canvas, passes: u32) {
+    let weights: [i32; 3] = [1, 2, 1]
+    for _ in 0..passes {
+        let src = img.px.clone()
+        for y in 0..img.h {
+            for x in 0..img.w {
+                let acc = [0i32; 3]
+                for j in 0..3 {
+                    for i in 0..3 {
+                        let sx = std.num.clamp(x + i.to_i32() - 1, 0, img.w - 1)
+                        let sy = std.num.clamp(y + j.to_i32() - 1, 0, img.h - 1)
+                        let p = src[img.index(sx, sy)]
+                        for c in 0..3 { acc[c] += p[c] * weights[i] * weights[j] }
+                    }
+                }
+                let at = img.index(x, y)
+                for c in 0..3 { img.px[at][c] = (acc[c] + 16 * src[at][c] + 16) >> 5 }
+            }
+        }
+    }
+}
+
+priv fn Canvas.to_rgb(img: Canvas) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(img.px.len() * 3)
+    for p in img.px {
+        for c in 0..3 { out.push(std.num.clamp(p[c], 0, 255).to_u8()) }
+    }
+    out
+}
+
+/// A thick segment in 1/16 px units, with 3x3 supersampling.
+priv fn stroke(mut img: Canvas, a: (i32, i32), b: (i32, i32), r: i32, c: [i32; 3]) {
+    let samples: [i32; 3] = [3, 8, 13]
+    let (x0, x1) = ((std.num.min(a.0, b.0) - r) >> 4, (std.num.max(a.0, b.0) + r + 15) >> 4)
+    let (y0, y1) = ((std.num.min(a.1, b.1) - r) >> 4, (std.num.max(a.1, b.1) + r + 15) >> 4)
+    let (dx, dy) = ((b.0 - a.0).to_i64(), (b.1 - a.1).to_i64())
+    let len2 = dx * dx + dy * dy
+    let r2 = square(r)
+    for y in std.num.max(y0, 0)..std.num.min(y1, img.h - 1) + 1 {
+        for x in std.num.max(x0, 0)..std.num.min(x1, img.w - 1) + 1 {
+            let hits: i32 = 0
+            for sy in samples {
+                for sx in samples {
+                    let (px, py) = ((x * 16 + sx - a.0).to_i64(), (y * 16 + sy - a.1).to_i64())
+                    let t = px * dx + py * dy
+                    let inside = if t <= 0 || len2 == 0 {
+                        px * px + py * py <= r2
+                    } else if t >= len2 {
+                        (px - dx) * (px - dx) + (py - dy) * (py - dy) <= r2
+                    } else {
+                        let cross = px * dy - py * dx
+                        cross * cross <= r2 * len2
+                    }
+                    if inside { hits += 1 }
+                }
+            }
+            img.blend(x, y, c, hits * 256 / 9)
+        }
+    }
+}
+
+/// A letter's strokes on a 4x6 grid: four digits each, `x0 y0 x1 y1`.
+priv fn glyph(letter: u8) -> str {
+    match letter {
+        'V' => "0026 4026"
+        'E' => "0006 0040 0333 0646"
+        'L' => "0006 0646"
+        'T' => "0040 2026"
+        'A' => "0620 2046 1434"
+        'N' => "0600 0046 4640"
+        'X' => "0046 4006"
+        'K' => "0006 4003 0346"
+        'M' => "0600 0023 2340 4046"
+        'H' => "0006 4046 0343"
+        'I' => "2026 1030 1636"
+        'Z' => "0040 4006 0646"
+        'Y' => "0023 4023 2326"
+        'O' => "1030 3041 4145 4536 3616 1605 0501 0110"
+        'S' => "4130 3010 1001 0102 0244 4445 4536 3616 1605"
+        'R' => "0006 0030 3041 4142 4233 3303 2346"
+        _ => ""
+    }
+}
+
+/// Draws `text` with `unit` 1/16 px per grid step and stroke radius `r`.
+priv fn draw_text(mut img: Canvas, text: str, x: i32, y: i32, unit: i32, r: i32, c: [i32; 3]) {
+    let pen = x
+    for i in 0..text.len() {
+        let strokes = glyph(text.byte(i))
+        for s in 0..(strokes.len() + 1) / 5 {
+            let p = [0i32; 4]
+            for k in 0..4 { p[k] = (strokes.byte(s * 5 + k) - '0').to_i32() * unit }
+            stroke(mut img, (pen + p[0], y + p[1]), (pen + p[2], y + p[3]), r, c)
+        }
+        pen += 6 * unit
+    }
+}
+
+priv fn word(i: u32) -> str {
+    match i % 8 {
+        0 => "VELVET"
+        1 => "NOIR"
+        2 => "THE LAST ARK"
+        3 => "SOLARIS"
+        4 => "KINO"
+        5 => "ZENITH"
+        6 => "MARATHON"
+        _ => "EXILE"
+    }
+}
+
+/// Ink, two field colours and an accent.
+priv const TYPE_PAL: [[[i32; 3]; 4]; 6] = [
+    [[242, 239, 234], [10, 9, 8], [28, 25, 23], [92, 20, 32]],
+    [[214, 24, 30], [0, 0, 0], [22, 4, 6], [240, 240, 240]],
+    [[250, 214, 40], [12, 32, 110], [30, 70, 170], [255, 255, 255]],
+    [[255, 255, 255], [8, 70, 78], [20, 120, 124], [250, 180, 60]],
+    [[170, 240, 205], [48, 14, 56], [84, 30, 92], [255, 235, 160]],
+    [[255, 140, 20], [14, 16, 30], [36, 40, 66], [230, 230, 250]],
+]
+
+/// The image's extent along the spec's orientation.
+priv fn span_of(sp: Spec, img: Canvas) -> i32 { std.num.max((img.w * sp.dx.abs() + img.h * sp.dy.abs()) >> 8, 1) }
+
+priv fn draw_type(sp: Spec, mut img: Canvas) {
+    let pal = TYPE_PAL[sp.pal]
+    let span = span_of(sp, img)
+    for y in 0..img.h {
+        for x in 0..img.w {
+            let u = floor_mod((x * sp.dx + y * sp.dy) >> 8, span)
+            let n = fractal_noise(x, y, std.num.max(img.w / 3, 8), 3, sp.seed) - 128
+            let at = img.index(x, y)
+            img.px[at] = mix(pal[1], pal[2], u * 256 / span + n / 2)
+        }
+    }
+    let (right, bottom) = (img.w * 16, img.h * 16)
+    let unit = std.num.min(img.w, img.h) * 16 / 90
+    // A rule behind the title, then the title's large strokes.
+    let rule_y = bottom * 3 / 10
+    stroke(mut img, (unit * 4, rule_y), (right - unit * 4, rule_y), unit / 5, pal[3])
+    let y = bottom / 8
+    for line in 0..std.num.min(sp.freq, 5) {
+        let cell = unit * std.num.max(9 - 2 * line.to_i32(), 2) / 2
+        let ink = if line % 3 == 2 { pal[3] } else { pal[0] }
+        draw_text(mut img, word(sp.seed + line), unit * 4, y, cell, std.num.max(cell * 2 / 5, 8), ink)
+        y += cell * 8
+    }
+    // Rows of tiny credits near the bottom.
+    let faint = mix(pal[0], pal[1], 70)
+    for row in 0..3 + sp.freq.to_i32() {
+        let yy = bottom * 8 / 10 + row * 34 * unit / 16
+        let xx = unit * 3
+        let k: u32 = 0
+        while xx < right - unit * 6 {
+            let text = word(hash(row.to_u32(), k, sp.seed))
+            draw_text(mut img, text, xx, yy, unit / 5, std.num.max(unit / 14, 5), faint)
+            xx += (text.len().to_i32() * 6 + 3) * unit / 5
+            k += 1
+        }
+    }
+}
+
+/// Shadow and highlight tints.
+priv const GRAIN_PAL: [[[i32; 3]; 2]; 6] = [
+    [[6, 7, 9], [150, 150, 156]],
+    [[4, 26, 34], [236, 150, 84]],
+    [[10, 6, 2], [232, 170, 70]],
+    [[30, 34, 40], [176, 186, 196]],
+    [[4, 14, 6], [120, 190, 120]],
+    [[16, 2, 20], [214, 80, 190]],
+]
+
+priv fn draw_grain(sp: Spec, mut img: Canvas) {
+    let pal = GRAIN_PAL[sp.pal]
+    let amp = 2 + sp.freq.to_i32()
+    let (cx, cy) = (img.w / 2, img.h / 2)
+    let corner = std.num.max(square(cx) + square(cy), 1)
+    for y in 0..img.h {
+        for x in 0..img.w {
+            let u = (x * sp.dx + y * sp.dy) >> 8
+            let v = (y * sp.dx - x * sp.dy) >> 8
+            let base = fractal_noise(u, v * 2, std.num.max(img.w / 4, 8), 4, sp.seed)
+            // A dark-biased exposure curve and a vignette.
+            let vignette = 256 - ((square(x - cx) + square(y - cy)) * 150 / corner).to_i32()
+            let luma = base * base / 255 * vignette / 256
+            let p = mix(pal[0], pal[1], luma)
+            let fine = hash_at(x, y, sp.seed ^ 0xA5A5)
+            let g1 = byte_of(fine, 0) + byte_of(fine, 1) + byte_of(fine, 2) + byte_of(fine, 3) - 510
+            let coarse = hash_at(x / 2, y / 2, sp.seed ^ 0x5A5A)
+            let g2 = byte_of(coarse, 0) + byte_of(coarse, 1) - 255
+            // Luma grain is strongest in the mid-tones; chroma grain is slight.
+            let gain = amp * (96 + std.num.min(luma, 160)) / 256
+            let g = (2 * g1 * gain / 148 + g2 * gain / 104) / 3
+            let tint = hash_at(x, y, sp.seed ^ 0x3C3C)
+            for c in 0..3 { p[c] += g + (byte_of(tint, c.to_u32()) - 128) * gain / 512 }
+            let at = img.index(x, y)
+            img.px[at] = p
+        }
+    }
+}
+
+priv const ANIME_PAL: [[[i32; 3]; 6]; 6] = [
+    [[230, 30, 40], [20, 90, 230], [250, 220, 30], [30, 180, 90], [250, 250, 250], [250, 130, 20]],
+    [[250, 180, 200], [170, 210, 250], [250, 240, 190], [190, 240, 210], [220, 190, 250], [255, 255, 255]],
+    [[255, 60, 0], [10, 10, 40], [255, 220, 0], [0, 200, 255], [240, 240, 240], [150, 0, 200]],
+    [[255, 120, 60], [250, 80, 110], [80, 40, 120], [255, 200, 100], [40, 20, 70], [255, 240, 220]],
+    [[0, 255, 220], [255, 0, 150], [20, 10, 50], [120, 60, 255], [250, 250, 80], [10, 200, 120]],
+    [[40, 120, 50], [130, 190, 60], [20, 60, 40], [230, 220, 150], [90, 60, 30], [180, 230, 250]],
+]
+
+priv fn anime_site(gx: i32, gy: i32, cell: i32, seed: u32) -> (i32, i32) {
+    let h = hash_at(gx, gy, seed)
+    (gx * cell * 16 + (h & 0xffff).to_i32() % (cell * 16), gy * cell * 16 + (h >> 16).to_i32() % (cell * 16))
+}
+
+/// One sample of outlined, cel-shaded Voronoi cells, at `(px, py)` in 1/16 px.
+priv fn anime_sample(sp: Spec, cell: i32, px: i32, py: i32) -> [i32; 3] {
+    let pal = ANIME_PAL[sp.pal]
+    let (gx, gy) = (floor_div(px, cell * 16), floor_div(py, cell * 16))
+    let (d1, d2) = (std.i64.MAX, std.i64.MAX)
+    let id: u32 = 0
+    let site = (0i32, 0i32)
+    for oy in gy - 1..gy + 2 {
+        for ox in gx - 1..gx + 2 {
+            let s = anime_site(ox, oy, cell, sp.seed)
+            let d = square(px - s.0) + square(py - s.1)
+            if d < d1 {
+                d2 = d1
+                d1 = d
+                id = hash_at(ox, oy, sp.seed ^ 0x77)
+                site = s
+            } else if d < d2 {
+                d2 = d
+            }
+        }
+    }
+    if root(d2) - root(d1) < (16 + cell / 6).to_i64() { return [12, 10, 14] }
+    let c = pal[(id % 6).to_u64()]
+    // Two-tone shading split along the light.
+    let lit = (px - site.0) * sp.dx + (py - site.1) * sp.dy
+    if lit > ((id >> 8) & 0x3ff).to_i32() * cell / 8 { c = mix(c, [0, 0, 0], 70) }
+    // A hard specular ellipse.
+    if (id >> 20) & 3 == 0 && square(px - site.0 + cell * 3) + 4 * square(py - site.1 + cell * 3) < square(cell * 2) {
+        c = [255, 255, 255]
+    }
+    // Speed lines across a quarter of the cells.
+    if (id >> 24) & 3 == 1 && floor_mod((py * sp.dx - px * sp.dy) >> 8, cell * 3) < 20 {
+        c = mix(c, [255, 255, 255], 200)
+    }
+    c
+}
+
+priv fn draw_anime(sp: Spec, mut img: Canvas) {
+    let cell = std.num.max(std.num.min(img.w, img.h) / sp.freq.to_i32(), 12)
+    for y in 0..img.h {
+        for x in 0..img.w {
+            let acc = [0i32; 3]
+            for s in 0..4i32 {
+                let c = anime_sample(sp, cell, x * 16 + 4 + s % 2 * 8, y * 16 + 4 + s / 2 * 8)
+                for i in 0..3 { acc[i] += c[i] }
+            }
+            let at = img.index(x, y)
+            img.px[at] = [acc[0] / 4, acc[1] / 4, acc[2] / 4]
+        }
+    }
+}
+
+/// Three gradient stops and the bokeh tint.
+priv const BOKEH_PAL: [[[i32; 3]; 4]; 6] = [
+    [[20, 8, 4], [120, 60, 14], [250, 190, 90], [255, 220, 150]],
+    [[6, 10, 30], [30, 40, 100], [120, 60, 140], [255, 200, 240]],
+    [[40, 60, 120], [250, 170, 130], [255, 240, 200], [255, 255, 255]],
+    [[2, 4, 12], [10, 40, 60], [200, 30, 120], [60, 230, 250]],
+    [[14, 4, 40], [90, 30, 160], [220, 150, 250], [250, 230, 255]],
+    [[8, 2, 0], [150, 30, 4], [250, 120, 20], [255, 210, 120]],
+]
+
+priv fn draw_bokeh(sp: Spec, mut img: Canvas) {
+    let pal = BOKEH_PAL[sp.pal]
+    let span = span_of(sp, img)
+    let off = (if sp.dx < 0 { -(img.w * sp.dx) >> 8 } else { 0 }) + (if sp.dy < 0 { -(img.h * sp.dy) >> 8 } else { 0 })
+    for y in 0..img.h {
+        for x in 0..img.w {
+            let u = (((x * sp.dx + y * sp.dy) >> 8) + off) * 512 / span
+            let c = if u < 256 { mix(pal[0], pal[1], u) } else { mix(pal[1], pal[2], u - 256) }
+            let n = (fractal_noise(x, y, std.num.max(img.w / 2, 8), 2, sp.seed) - 128) / 10
+            let at = img.index(x, y)
+            img.px[at] = [c[0] + n, c[1] + n, c[2] + n]
+        }
+    }
+    let unit = std.num.min(img.w, img.h) / 30
+    for k in 0..sp.freq * 4 {
+        let place = hash(k, 17, sp.seed)
+        let (cx, cy) = ((place & 0xffff).to_i32() % img.w, (place >> 16).to_i32() % img.h)
+        let look = hash(k, 29, sp.seed)
+        let r = unit + byte_of(look, 0) * unit * 3 / 255
+        let alpha = 40 + ((look >> 8) & 0x7f).to_i32()
+        let tint = mix(pal[3], pal[2], byte_of(look, 2))
+        for y in std.num.max(cy - r - 2, 0)..std.num.min(cy + r + 3, img.h) {
+            for x in std.num.max(cx - r - 2, 0)..std.num.min(cx + r + 3, img.w) {
+                // Depth inside the disc in 1/16 px, with a 2 px soft edge.
+                let depth = r.to_i64() * 16 - root((square(x - cx) + square(y - cy)) * 256)
+                let edge = std.num.clamp(depth, 0, 32).to_i32()
+                let rim = if depth.abs() < 24 { 40i32 } else { 0 }
+                let cover = edge * (alpha + rim) / 32
+                let at = img.index(x, y)
+                for c in 0..3 { img.px[at][c] += tint[c] * cover / 256 }
+            }
+        }
+    }
+}
+
+/// The spec's image as packed RGB8.
+pub fn generate(sp: Spec) -> Vec<u8> {
+    let img = Canvas.new(sp.format.size())
+    match sp.arch {
+        .Type => draw_type(sp, mut img)
+        .Grain => draw_grain(sp, mut img)
+        .Anime => draw_anime(sp, mut img)
+        .Bokeh => draw_bokeh(sp, mut img)
+    }
+    img.soften(sp.soft)
+    img.to_rgb()
+}
+
+/// FNV-1a over all of `chunks`, end to end.
+pub fn fnv_of(chunks: Vec<Vec<u8>>) -> u64 {
+    let h = std.hash.Fnv64.new()
+    for chunk in chunks { h.update(chunk) }
+    h.finish()
+}

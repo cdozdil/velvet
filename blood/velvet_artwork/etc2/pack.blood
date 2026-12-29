@@ -1,0 +1,72 @@
+/// Endpoint quantization and bit packing. Blocks travel as `u64`s whose big-endian bytes are the
+/// encoded block.
+namespace velvet.artwork
+
+/// `v` in `0..=255` rounded to `0..=levels`, for `levels` of 15, 31, 63 or 127.
+@inline
+priv fn quant(v: i32, levels: i32) -> i32 { (std.num.clamp(v, 0, 255) * levels + 128) / 255 }
+
+@inline
+priv fn quant_4(v: i32) -> i32 { quant(v, 15) }
+
+@inline
+priv fn quant_5(v: i32) -> i32 { quant(v, 31) }
+
+/// `v` shifted to bit `at` of a block. `v` must not be negative.
+@inline
+priv fn bits_at(v: i32, at: u64) -> u64 { v.to_u64() << at }
+
+@inline
+priv fn bit_if(cond: bool, at: u64) -> u64 { if cond { 1 << at } else { 0 } }
+
+/// Quantized planar endpoints: `R6 G7 B6` at the origin, at `x = 4` and at `y = 4`.
+@derive(Copy)
+priv struct Planar { priv o: [i32; 3], priv h: [i32; 3], priv v: [i32; 3] }
+
+/// Planar block: `B + dB` must overflow `0..=31` while `R + dR` and `G + dG` stay inside.
+priv fn pack_planar(p: Planar) -> u64 {
+    let (r, g, b) = (p.o[0], p.o[1], p.o[2])
+    let fields = bits_at(r, 57)
+        | bits_at(g >> 6, 56) | bits_at(g & 63, 49)
+        | bits_at(b >> 5, 48) | bits_at((b >> 3) & 3, 43) | bits_at(b & 7, 39)
+        | bits_at(p.h[0] >> 1, 34) | 1 << 33 | bits_at(p.h[0] & 1, 32)
+        | bits_at(p.h[1], 25) | bits_at(p.h[2], 19)
+        | bits_at(p.v[0], 13) | bits_at(p.v[1], 6) | bits_at(p.v[2], 0)
+    // Bits 63 and 55 are free. A 4-bit base plus a 3-bit signed delta can only underflow, and
+    // setting the base's fifth bit repairs that.
+    let r_under = field(fields, 59, 4) + sign_extend_3(field(fields, 56, 3)) < 0
+    let g_under = field(fields, 51, 4) + sign_extend_3(field(fields, 48, 3)) < 0
+    // Bits 45..=47 and 42 are free: a negative delta below a small base, else a base of 28..=31
+    // with a delta of at least 1 (the two low parts sum to 4 or more, so the delta's is not 0).
+    let b_low = ((b >> 3) & 3) + ((b >> 1) & 3) < 4
+    fields | bit_if(r_under, 63) | bit_if(g_under, 55) | if b_low { 1u64 << 42 } else { 7 << 45 }
+}
+
+/// Bits that push a 5-bit base plus its 3-bit signed delta outside `0..=31`, given the two low
+/// bits of each: base bits 2..=4 set from `base_at`, or the delta's sign bit at `sign_at`.
+@inline
+priv fn force_overflow(base_low: i32, delta_low: i32, base_at: u64, sign_at: u64) -> u64 {
+    if base_low + delta_low < 4 { 1u64 << sign_at } else { 7 << base_at }
+}
+
+/// T-mode block, signalled by an overflowing `R + dR`.
+priv fn pack_t(one: [i32; 3], two: [i32; 3], distance: u64, selectors: u64) -> u64 {
+    let (r_high, r_low) = (one[0] >> 2, one[0] & 3)
+    force_overflow(r_high, r_low, 61, 58)
+        | bits_at(r_high, 59) | bits_at(r_low, 56) | bits_at(one[1], 52) | bits_at(one[2], 48)
+        | bits_at(two[0], 44) | bits_at(two[1], 40) | bits_at(two[2], 36)
+        | (distance >> 1) << 34 | 1 << 33 | (distance & 1) << 32
+        | selectors
+}
+
+/// H-mode block, signalled by an overflowing `G + dG`; `R + dR` must stay in range.
+priv fn pack_h(one: [i32; 3], two: [i32; 3], distance: u64, selectors: u64) -> u64 {
+    let g_high = one[1] >> 1
+    let g_low = (one[1] & 1) << 1 | one[2] >> 3
+    let r_out = !is_5bit(one[0] + sign_extend_3(g_high))
+    bit_if(r_out, 63) | force_overflow(g_low, (one[2] >> 1) & 3, 53, 50)
+        | bits_at(one[0], 59) | bits_at(g_high, 56) | bits_at(g_low, 51) | bits_at(one[2] & 7, 47)
+        | bits_at(two[0], 43) | bits_at(two[1], 39) | bits_at(two[2], 35)
+        | (distance >> 2) << 34 | 1 << 33 | ((distance >> 1) & 1) << 32
+        | selectors
+}

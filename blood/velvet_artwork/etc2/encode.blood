@@ -1,0 +1,161 @@
+/// Whole levels and containers. Blocks are numbered across a container's payload, so any split
+/// of that range into runs, on any number of threads, gives the same bytes.
+namespace velvet.artwork
+
+/// Blocks per parallel job.
+priv const JOB_BLOCKS: u64 = 48
+
+/// Payloads with fewer blocks than this are encoded on the calling thread.
+priv const PARALLEL_BLOCKS: u64 = 192
+
+/// One level's pixels.
+priv struct Raster { priv rgb: [u8], priv width: u64, priv height: u64 }
+
+/// Encodes blocks `first..first + out.len() / 8` of a level, in row-major order.
+priv fn encode_run(level: Raster, first: u64, mut out: [u8], tuning: Etc2Tuning, mut stats: Etc2Stats) {
+    let across = (level.width + 3) / 4
+    let stride = level.width * 3
+    // Whole tiles in bounds; the padding bytes of the first column's loads need six pixels.
+    let (full_x, full_y) = (level.width / 4, level.height / 4)
+    let fast = !tuning.force_scalar && level.width >= 6
+    let done: u64 = 0
+    let count = out.len() / 8
+    while done < count {
+        let (bx, by) = ((first + done) % across, (first + done) / across)
+        let end = std.num.min(count, done + across - bx)
+        let stop = if fast && by < full_y { std.num.min(end, done + std.num.max(full_x, bx) - bx) } else { done }
+        let at = by * 4 * stride + bx * 12
+        while done < stop {
+            let skip: u64 = if at % stride == 0 { 0 } else { 4 }
+            let bits = encode_simd(load_tile(level.rgb, at, stride, skip), tuning, mut stats)
+            std.bytes.store_u64_be_slice(mut out, done * 8, bits)
+            done += 1
+            at += 12
+        }
+        while done < end {
+            let bits = encode_copied(level, (first + done) % across * 4, by * 4, tuning, mut stats)
+            std.bytes.store_u64_be_slice(mut out, done * 8, bits)
+            done += 1
+        }
+    }
+}
+
+/// Encodes a tile through a copy: any tile for the scalar encoder, border tiles for both.
+priv fn encode_copied(level: Raster, x: u64, y: u64, tuning: Etc2Tuning, mut stats: Etc2Stats) -> u64 {
+    let (nx, ny) = (std.num.min(level.width - x, 4), std.num.min(level.height - y, 4))
+    let tile = ScalarTile { rgb: [0; 48], mask: 0 }
+    for i in 0..16 {
+        let (px, py) = (i % 4, i / 4)
+        let inside = px < nx && py < ny
+        if inside || tuning.replicate_edges { tile.mask |= 1 << i.to_u32() }
+        if !inside && !tuning.replicate_edges { continue }
+        let from = ((y + std.num.min(py, ny - 1)) * level.width + x + std.num.min(px, nx - 1)) * 3
+        for c in 0..3 { tile.rgb[i * 3 + c] = level.rgb[from + c] }
+    }
+    if tuning.force_scalar || tile.mask != FULL_MASK { return encode_scalar(tile, tuning, mut stats) }
+    let padded = [0u8; 64]
+    for i in 0..48 { padded[i / 12 * 16 + i % 12] = tile.rgb[i] }
+    encode_simd(load_tile(padded, 0, 16, 0), tuning, mut stats)
+}
+
+/// The levels of one container, ready to encode.
+priv struct Plan {
+    priv rgb: [u8]
+    priv width: u64
+    priv height: u64
+    priv mips: Vec<Mip>
+}
+
+/// Encodes blocks `first..` of the whole payload, across levels.
+priv fn encode_payload(plan: Plan, first: u64, mut out: [u8], tuning: Etc2Tuning, mut stats: Etc2Stats) {
+    let begin: u64 = 0
+    let done: u64 = 0
+    for i in 0..=plan.mips.len() {
+        let level = if i == 0 {
+            Raster { rgb: plan.rgb, width: plan.width, height: plan.height }
+        } else {
+            let mip = plan.mips[i - 1]
+            Raster { rgb: mip.rgb, width: mip.width, height: mip.height }
+        }
+        let end = begin + (level.width + 3) / 4 * ((level.height + 3) / 4)
+        let next = first + done
+        let count = if next < end { std.num.min(end - next, out.len() / 8 - done) } else { 0 }
+        if count != 0 {
+            encode_run(level, next - begin, mut out[done * 8..(done + count) * 8], tuning, mut stats)
+            done += count
+        }
+        begin = end
+    }
+}
+
+/// Checks the input and lays out the header and a zeroed payload.
+priv fn start_container(rgb: [u8], width: u32, height: u32, levels: u8) -> Vec<u8> fails { Etc2Error } {
+    let .Some(payload) = etc2_payload_len(width, height, levels) else { fail .BadDimensions { width, height } }
+    let expected = width.to_u64() * height.to_u64() * 3
+    if rgb.len() != expected { fail .LengthMismatch { expected, actual: rgb.len() } }
+    let out = Vec.filled(ETC2_HEADER_BYTES + payload, 0u8)
+    for i in 0..4 { out[i] = ETC2_MAGIC[i] }
+    out[4] = ETC2_CONTAINER_VERSION
+    out[5] = ETC2_FORMAT_RGB8_ETC2
+    out[6] = levels
+    let header = out.view_of_mut()
+    std.bytes.store_u16_le_slice(mut header, 8, width.to_u16())
+    std.bytes.store_u16_le_slice(mut header, 10, height.to_u16())
+    std.bytes.store_u32_le_slice(mut header, 12, payload.to_u32())
+    out
+}
+
+/// Encodes one RGB8 level to packed ETC2 blocks.
+pub fn encode_level(rgb: [u8], width: u32, height: u32) -> Vec<u8> fails { Etc2Error } {
+    let container = build_container(rgb, width, height, false)?
+    container.consume(ETC2_HEADER_BYTES)
+    container
+}
+
+/// A complete container for an RGB8 image, with the full mip chain unless `mipmaps` is `false`
+/// (backdrops, which are drawn 1:1).
+pub fn build_container(rgb: [u8], width: u32, height: u32, mipmaps: bool) -> Vec<u8> fails { Etc2Error } {
+    let stats = Etc2Stats {}
+    build_container_tuned(rgb, width, height, mipmaps, Etc2Tuning.DEFAULT, mut stats)?
+}
+
+/// [[build_container]] with explicit thresholds, adding its work to `stats`.
+pub fn build_container_tuned(
+    rgb: [u8], width: u32, height: u32, mipmaps: bool, tuning: Etc2Tuning, mut stats: Etc2Stats,
+) -> Vec<u8> fails { Etc2Error } {
+    let levels = etc2_level_count(width, height, mipmaps)
+    let out = start_container(rgb, width, height, levels)?
+    let plan = plan_levels(rgb, width, height, levels, tuning)
+    encode_payload(plan, 0, mut out.slice_mut(ETC2_HEADER_BYTES, out.len()), tuning, mut stats)
+    out
+}
+
+/// [[build_container_tuned]] spread over the caller's task pool, with the same bytes and stats.
+pub fn build_container_parallel(
+    rgb: [u8], width: u32, height: u32, mipmaps: bool, tuning: Etc2Tuning, mut stats: Etc2Stats,
+) -> Vec<u8> needs { std.tasks.Tasks } fails { Etc2Error } {
+    let levels = etc2_level_count(width, height, mipmaps)
+    let out = start_container(rgb, width, height, levels)?
+    let plan = plan_levels(rgb, width, height, levels, tuning)
+    let payload = out.slice_mut(ETC2_HEADER_BYTES, out.len())
+    if payload.len() / 8 < PARALLEL_BLOCKS {
+        encode_payload(plan, 0, mut payload, tuning, mut stats)
+        return out
+    }
+    let pair_evals = Atomic.new(0u64)
+    let th_blocks = Atomic.new(0u64)
+    std.tasks.par_for_chunks_mut(mut payload, JOB_BLOCKS * 8) { job, mut run =>
+        let work = Etc2Stats {}
+        encode_payload(plan, job * JOB_BLOCKS, mut run, tuning, mut work)
+        let _ = pair_evals.fetch_add(work.pair_evals, .Relaxed)
+        let _ = th_blocks.fetch_add(work.th_blocks, .Relaxed)
+    }
+    stats.pair_evals += Atomic.into_inner(move pair_evals)
+    stats.th_blocks += Atomic.into_inner(move th_blocks)
+    out
+}
+
+priv fn plan_levels(rgb: [u8], width: u32, height: u32, levels: u8, tuning: Etc2Tuning) -> Plan {
+    let (width, height) = (width.to_u64(), height.to_u64())
+    Plan { rgb, width, height, mips: build_mips(rgb, width, height, levels.to_u64() - 1, tuning.force_scalar) }
+}

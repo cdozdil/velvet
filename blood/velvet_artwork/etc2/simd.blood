@@ -1,0 +1,593 @@
+// Kernel: SimdTile runs the ETC2 plane fit, palette scoring and T/H search in std.simd vectors.
+// Reference: blood/velvet_artwork/etc2/scalar.blood#encode_scalar
+// Test: blood/velvet_artwork/etc2_tests.blood#SIMD tiles match the scalar reference across archetypes and tunings
+namespace velvet.artwork
+
+/// Four image rows of one tile, each as `RRRR GGGG BBBB 0000`.
+@derive(Copy)
+priv struct TileRows { priv rows: [simd<u8, 16>; 4] }
+
+priv const TILE_AT_0: [u8; 16] = [0, 3, 6, 9, 1, 4, 7, 10, 2, 5, 8, 11, 255, 255, 255, 255]
+priv const TILE_AT_4: [u8; 16] = [4, 7, 10, 13, 5, 8, 11, 14, 6, 9, 12, 15, 255, 255, 255, 255]
+
+/// Loads the tile whose top-left byte is `rgb[at]`. Each row's 16-byte load starts `skip` bytes
+/// earlier (0 or 4), which keeps the last tile of an image inside the buffer.
+@inline(always)
+@overflow(wrap)
+priv fn load_tile(rgb: [u8], at: u64, stride: u64, skip: u64) -> TileRows {
+    let key = std.simd.u8x16.from_array(if skip == 0 { TILE_AT_0 } else { TILE_AT_4 })
+    let from = at - skip
+    TileRows { rows: [
+        std.simd.u8x16.load(rgb, from).swizzle(key),
+        std.simd.u8x16.load(rgb, from + stride).swizzle(key),
+        std.simd.u8x16.load(rgb, from + stride * 2).swizzle(key),
+        std.simd.u8x16.load(rgb, from + stride * 3).swizzle(key),
+    ] }
+}
+
+/// The plane's quantized corners: `o` in the even lanes of `oh` and `h` in the odd ones, `v` in
+/// the even lanes of `v`, channels in order.
+@derive(Copy)
+priv struct PlaneFit { priv oh: simd<i32, 8>, priv v: simd<i32, 8>, priv err: i32 }
+
+priv fn PlaneFit.planar(p: PlaneFit) -> Planar {
+    let (oh, v) = (p.oh.to_array(), p.v.to_array())
+    Planar { o: [oh[0], oh[2], oh[4]], h: [oh[1], oh[3], oh[5]], v: [v[0], v[2], v[4]] }
+}
+
+/// Corner numerators over 80 to `R6 G7 B6`.
+@inline(always)
+@overflow(wrap)
+priv fn quantize_corners(n: simd<i32, 8>) -> simd<i32, 8> {
+    let n = std.simd.i32x8.min(std.simd.i32x8.max(n + splat32(40), splat32(0)), splat32(20_400))
+    // Exact `n / 80` for `0..=20_400`, then exact `(t * levels + 128) / 255`.
+    let colour = mul_small(n, splat32(26_215)) >> splat32(21)
+    let t = mul_small(colour, std.simd.i32x8.from_array([63, 63, 127, 127, 63, 63, 0, 0])) + splat32(128)
+    (t + splat32(1) + (t >> splat32(8))) >> splat32(8)
+}
+
+/// `R6 G7 B6` back to 8 bits: `(q * 65) >> 4` and `(q * 129) >> 6` under one shift.
+@inline(always)
+priv fn expand_corners(q: simd<i32, 8>) -> simd<u8, 32> {
+    i32_as_u8(mul_small(q, std.simd.i32x8.from_array([260, 260, 129, 129, 260, 260, 0, 0])) >> splat32(6))
+}
+
+/// Byte 0 and byte 8 of each half, each repeated over four `i16` lanes.
+priv const CORNER_EVEN: [u8; 32] = [
+    0, 255, 0, 255, 0, 255, 0, 255, 8, 255, 8, 255, 8, 255, 8, 255,
+    0, 255, 0, 255, 0, 255, 0, 255, 8, 255, 8, 255, 8, 255, 8, 255,
+]
+priv const CORNER_ODD: [u8; 32] = [
+    4, 255, 4, 255, 4, 255, 4, 255, 12, 255, 12, 255, 12, 255, 12, 255,
+    4, 255, 4, 255, 4, 255, 4, 255, 12, 255, 12, 255, 12, 255, 12, 255,
+]
+
+/// Three channels' weights, four lanes each, and nothing in the padding.
+@inline(always)
+priv fn rgb_lanes(r: i16, g: i16, b: i16) -> simd<i16, 16> {
+    std.simd.i16x16.from_array([r, r, r, r, g, g, g, g, b, b, b, b, 0, 0, 0, 0])
+}
+
+/// `x` weights repeated for every channel.
+@inline(always)
+priv fn column_lanes(a: i16, b: i16, c: i16, d: i16) -> simd<i16, 16> {
+    std.simd.i16x16.from_array([a, b, c, d, a, b, c, d, a, b, c, d, a, b, c, d])
+}
+
+/// A tile's rows in 16 bits, with the sums the plane fit and the sub-block means share.
+@derive(Copy)
+priv struct WideRows {
+    priv rows: [simd<i16, 16>; 4]
+    /// Rows 0 and 1.
+    priv top: simd<i16, 16>
+    /// All four rows.
+    priv columns: simd<i16, 16>
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn TileRows.widen(t: TileRows) -> WideRows {
+    let a = std.simd.i16x16.widen_u8(t.rows[0])
+    let b = std.simd.i16x16.widen_u8(t.rows[1])
+    let c = std.simd.i16x16.widen_u8(t.rows[2])
+    let d = std.simd.i16x16.widen_u8(t.rows[3])
+    let top = a + b
+    WideRows { rows: [a, b, c, d], top, columns: top + c + d }
+}
+
+/// Least-squares plane through a full tile, all three channels at once.
+@inline(always)
+@overflow(wrap)
+priv fn WideRows.fit_plane(w: WideRows) -> PlaneFit {
+    // Each corner is a dot product with the pixels. The x weights fall on the column sums and
+    // the y weights on the row slope, so no channel needs a loop of its own.
+    let slope = (w.rows[3] - w.rows[0]) * splat16(3) + w.rows[2] - w.rows[1]
+    let left = w.columns.madd(column_lanes(14, 8, 2, -4))
+    let right = w.columns.madd(column_lanes(-10, 0, 10, 20))
+    let upper = slope.madd(splat16(-3))
+    let lower = slope.madd(splat16(5))
+    let oh = quantize_corners(pair_sums(left + upper, right + upper))
+    let v = quantize_corners(pair_sums(left + lower, left + lower))
+
+    // Rebuild the plane as the decoder will, one row at a time.
+    let (eoh, ev) = (expand_corners(oh), expand_corners(v))
+    let even = std.simd.u8x32.from_array(CORNER_EVEN)
+    let o = u8_as_i16(eoh.swizzle(even))
+    let h = u8_as_i16(eoh.swizzle(std.simd.u8x32.from_array(CORNER_ODD)))
+    let down = u8_as_i16(ev.swizzle(even)) - o
+    let row = (o << splat16(2)) + splat16(2) + (h - o) * column_lanes(0, 1, 2, 3)
+    let weights = rgb_lanes(3, 5, 2)
+    let err = splat32(0)
+    for y in 0..4 {
+        let d = w.rows[y] - clamp_255_i16(row >> splat16(2))
+        err += d.madd(d * weights)
+        row += down
+    }
+    PlaneFit { oh, v, err: err.reduce_add() }
+}
+
+/// A full tile for the mode search: row-major channel planes and the shared sums.
+@derive(Copy)
+priv struct SimdTile { priv planes: [simd<u8, 16>; 3], priv top: simd<i16, 16>, priv columns: simd<i16, 16> }
+
+@inline(always)
+priv fn TileRows.planes(t: TileRows) -> [simd<u8, 16>; 3] {
+    let (a, b) = (t.rows[0].to_array(), t.rows[1].to_array())
+    let (c, d) = (t.rows[2].to_array(), t.rows[3].to_array())
+    [
+        std.simd.u8x16.from_array([
+            a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3], c[0], c[1], c[2], c[3], d[0], d[1], d[2], d[3],
+        ]),
+        std.simd.u8x16.from_array([
+            a[4], a[5], a[6], a[7], b[4], b[5], b[6], b[7], c[4], c[5], c[6], c[7], d[4], d[5], d[6], d[7],
+        ]),
+        std.simd.u8x16.from_array([
+            a[8], a[9], a[10], a[11], b[8], b[9], b[10], b[11],
+            c[8], c[9], c[10], c[11], d[8], d[9], d[10], d[11],
+        ]),
+    ]
+}
+
+/// Pixels of the first half then the second, each in selector-bit order.
+priv const LEFT_RIGHT: [u8; 16] = [0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15]
+priv const TOP_BOTTOM: [u8; 16] = [0, 4, 1, 5, 2, 6, 3, 7, 8, 12, 9, 13, 10, 14, 11, 15]
+
+@inline(always)
+priv fn SimdTile.regroup(t: SimdTile, flip: bool) -> [simd<u8, 16>; 3] {
+    let key = std.simd.u8x16.from_array(if flip { TOP_BOTTOM } else { LEFT_RIGHT })
+    [t.planes[0].swizzle(key), t.planes[1].swizzle(key), t.planes[2].swizzle(key)]
+}
+
+/// Moves one selector plane, `regroup`ed pixel `i` in bit `i`, to pixel `(x, y)` in bit `4x + y`.
+@inline(always)
+priv fn deposit(bits: u32, flip: bool) -> u64 {
+    if !flip { return bits.to_u64() }
+    // Bits 0..=7 belong to rows 0 and 1, bits 8..=15 to rows 2 and 3, two per column: spread
+    // both bytes to one bit pair in each nibble.
+    let bytes = (bits | bits << 8) & 0x00ff_00ff
+    let nibbles = (bytes | bytes << 4) & 0x0f0f_0f0f
+    let pairs = (nibbles | nibbles << 2) & 0x3333_3333
+    ((pairs & 0xffff) | pairs >> 14).to_u64()
+}
+
+priv impl SearchTile for SimdTile {
+    @inline(always)
+    fn pixels(t: Self) -> i64 { 16 }
+
+    @inline(always)
+    @overflow(wrap)
+    fn means(t: Self, flip: bool) -> [[i32; 3]; 2] {
+        // [Rl Rr Gl Gr Bl Br 0 0]
+        let columns = t.columns.madd(splat16(1))
+        let sums = if flip {
+            let top = t.top.madd(splat16(1))
+            pair_sums(top, columns - top)
+        } else {
+            columns
+        }
+        let m = ((sums + splat32(4)) >> splat32(3)).to_array()
+        [[m[0], m[2], m[4]], [m[1], m[3], m[5]]]
+    }
+
+    @inline(always)
+    fn score_pair(t: Self, flip: bool, a: [i32; 3], b: [i32; 3], narrow: bool, limit: i32) -> PairFit {
+        let planes = t.regroup(flip)
+        if narrow && score_narrow(planes, flip, a, b) is .Some(fit) { return fit }
+        let tables: u64 = if narrow { 2 } else { 8 }
+        let one = score_wide(planes, false, a, tables)
+        if one.err >= limit { return PairFit { table_0: 0, table_1: 0, err: limit, selectors: 0 } }
+        let two = score_wide(planes, true, b, tables)
+        PairFit {
+            table_0: one.table
+            table_1: two.table
+            err: one.err + two.err
+            selectors: deposit(one.low | two.low << 8, flip) | deposit(one.high | two.high << 8, flip) << 16
+        }
+    }
+
+    @inline(always)
+    fn paint(t: Self, kmeans_iters: u8, limit: i32) -> Option<BlockFit> { paint_simd(t.planes, kmeans_iters, limit) }
+}
+
+/// Both halves against the two narrowest tables, in 16-bit lanes. `.None` when the residuals are
+/// too large for that; the wide scorer then takes over.
+@inline(always)
+@overflow(wrap)
+priv fn score_narrow(planes: [simd<u8, 16>; 3], flip: bool, a: [i32; 3], b: [i32; 3]) -> Option<PairFit> {
+    let r = std.simd.i16x16.widen_u8(planes[0]) - halves16(a[0], b[0])
+    let g = std.simd.i16x16.widen_u8(planes[1]) - halves16(a[1], b[1])
+    let bl = std.simd.i16x16.widen_u8(planes[2]) - halves16(a[2], b[2])
+    let low = std.num.min(std.num.min(std.num.min(a[0], a[1]), a[2]), std.num.min(std.num.min(b[0], b[1]), b[2]))
+    let high = std.num.max(std.num.max(std.num.max(a[0], a[1]), a[2]), std.num.max(std.num.max(b[0], b[1]), b[2]))
+    if low < 17 || high > 255 - 17 { return score_narrow_clipped([r, g, bl], flip, a, b) }
+
+    // An unclipped colour `base + m` errs by `10 * m * m - 2 * m * luma` more than the base.
+    let luma = r * splat16(3) + g * splat16(5) + bl * splat16(2)
+    let size = std.simd.i16x16.max(luma, splat16(0) - luma)
+    if (size > splat16(32_767 / (2 * 17))).any() { return .None }
+    let base = r.madd(r * splat16(3)) + g.madd(g * splat16(5)) + bl.madd(bl * splat16(2))
+    let (s0, l0) = (splat16(40) - size * splat16(4), splat16(640) - size * splat16(16))
+    let (s1, l1) = (splat16(250) - size * splat16(10), splat16(2_890) - size * splat16(34))
+    let pick = pick_tables(std.simd.i16x16.min(s0, l0), std.simd.i16x16.min(s1, l1))
+    let wide = std.simd.boolx16.bitmask((pick.second & (s1 > l1)) | (!pick.second & (s0 > l0)))
+    let negative = std.simd.boolx16.bitmask(luma < splat16(0))
+    .Some(PairFit {
+        table_0: pick.table_0
+        table_1: pick.table_1
+        err: (base + pick.err).reduce_add()
+        selectors: deposit(wide, flip) | deposit(negative, flip) << 16
+    })
+}
+
+@derive(Copy)
+priv struct TablePick {
+    /// Lanes of the halves that use the second table.
+    priv second: simd<bool, 16>
+    priv table_0: u64
+    priv table_1: u64
+    priv err: simd<i32, 8>
+}
+
+/// Picks the table with the lower total error for each half; the first one wins ties.
+/// The two errors of one pixel must differ by less than `2^15`.
+@inline(always)
+@overflow(wrap)
+priv fn pick_tables(first: simd<i16, 16>, second: simd<i16, 16>) -> TablePick {
+    let one = splat16(1)
+    let gain = half_sums((first - second).madd(one)) > splat32(0)
+    let use_second = as_i16(std.simd.i32x8.select(gain, splat32(-1), splat32(0))) < splat16(0)
+    let mask = std.simd.boolx8.bitmask(gain).to_u64()
+    TablePick {
+        second: use_second
+        table_0: mask & 1
+        table_1: (mask >> 4) & 1
+        err: std.simd.i16x16.select(use_second, second, first).madd(one)
+    }
+}
+
+/// `floor` is `-base`, and `base + m <= 255` means `m <= floor + 255`.
+@inline(always)
+@overflow(wrap)
+priv fn clipped_square(
+    delta: simd<i16, 16>, floor: simd<i16, 16>, m: simd<i16, 16>, negative: bool,
+) -> simd<i16, 16> {
+    let bound = if negative { std.simd.i16x16.max(m, floor) } else { std.simd.i16x16.min(m, floor + splat16(255)) }
+    let d = delta - bound
+    d * d
+}
+
+/// Error of `delta - shift` for all sixteen pixels, `shift` clipped so the colour stays a byte.
+@inline(always)
+@overflow(wrap)
+priv fn clipped_error(delta: [simd<i16, 16>; 3], floor: [simd<i16, 16>; 3], shift: i32) -> simd<i16, 16> {
+    let m = splat16(shift)
+    let r = clipped_square(delta[0], floor[0], m, shift < 0)
+    let g = clipped_square(delta[1], floor[1], m, shift < 0)
+    let b = clipped_square(delta[2], floor[2], m, shift < 0)
+    r * splat16(3) + g * splat16(5) + b * splat16(2)
+}
+
+/// [[score_narrow]] for bases near 0 or 255, whose four colours no longer lie on one line.
+priv fn score_narrow_clipped(delta: [simd<i16, 16>; 3], flip: bool, a: [i32; 3], b: [i32; 3]) -> Option<PairFit> {
+    // With every channel within 40 and modifiers up to 17, an error is at most
+    // 10 * 57 * 57 = 32_490 and fits.
+    let far = (delta[0] > splat16(40)) | (delta[0] < splat16(-40))
+        | (delta[1] > splat16(40)) | (delta[1] < splat16(-40))
+        | (delta[2] > splat16(40)) | (delta[2] < splat16(-40))
+    if far.any() { return .None }
+    let floor = [halves16(-a[0], -b[0]), halves16(-a[1], -b[1]), halves16(-a[2], -b[2])]
+    let (one, two) = (nearest_clipped(delta, floor, 0), nearest_clipped(delta, floor, 1))
+    let pick = pick_tables(one.err, two.err)
+    let low = std.simd.boolx16.bitmask((pick.second & two.low) | (!pick.second & one.low))
+    let high = std.simd.boolx16.bitmask((pick.second & two.high) | (!pick.second & one.high))
+    .Some(PairFit {
+        table_0: pick.table_0
+        table_1: pick.table_1
+        err: pick.err.reduce_add()
+        selectors: deposit(low, flip) | deposit(high, flip) << 16
+    })
+}
+
+/// Each lane's lowest error and the two bits of its selector.
+@derive(Copy)
+priv struct Nearest16 { priv err: simd<i16, 16>, priv low: simd<bool, 16>, priv high: simd<bool, 16> }
+
+@inline(always)
+priv fn nearest_clipped(delta: [simd<i16, 16>; 3], floor: [simd<i16, 16>; 3], table: u64) -> Nearest16 {
+    let m = MODIFIER_TABLES[table]
+    let (a, b) = (clipped_error(delta, floor, m[0]), clipped_error(delta, floor, m[1]))
+    let (c, d) = (clipped_error(delta, floor, m[2]), clipped_error(delta, floor, m[3]))
+    let (up, down) = (std.simd.i16x16.min(a, b), std.simd.i16x16.min(c, d))
+    let high = up > down
+    Nearest16 { err: std.simd.i16x16.min(up, down), low: (high & (c > d)) | (!high & (a > b)), high }
+}
+
+/// Pixels or colours, one per 32-bit lane, as the `i16` pairs `(R, G)` and `(B, 0)`.
+@derive(Copy)
+priv struct Pixels { priv rg: simd<i16, 16>, priv b: simd<i16, 16> }
+
+@inline(always)
+@overflow(wrap)
+priv fn Pixels.of(r: simd<i32, 8>, g: simd<i32, 8>, b: simd<i32, 8>) -> Pixels {
+    Pixels { rg: as_i16(r | (g << splat32(16))), b: as_i16(b) }
+}
+
+@inline(always)
+priv fn Pixels.half(planes: [simd<u8, 16>; 3], second: bool) -> Pixels {
+    Pixels.of(widen_half(planes[0], second), widen_half(planes[1], second), widen_half(planes[2], second))
+}
+
+/// `3R² + 5G² + 2B²` of each lane.
+@inline(always)
+@overflow(wrap)
+priv fn Pixels.energy(p: Pixels) -> simd<i32, 8> {
+    p.rg.madd(p.rg * splat_pair(3, 5)) + p.b.madd(p.b * splat_pair(2, 0))
+}
+
+/// Pixel `i` in every lane.
+@inline(always)
+priv fn Pixels.repeat(p: Pixels, i: u64) -> Pixels {
+    let (rg, b) = (as_i32(p.rg).to_array(), as_i32(p.b).to_array())
+    Pixels { rg: as_i16(splat32(rg[i])), b: as_i16(splat32(b[i])) }
+}
+
+@inline(always)
+priv fn as_i32(v: simd<i16, 16>) -> simd<i32, 8> {
+    let raw = [0u8; 32]
+    v.store(mut raw, 0)
+    std.simd.i32x8.load(raw, 0)
+}
+
+/// Colours ready for scoring. `err(p, q) = energy(p) - 2 * dot(w * q, p) + energy(q)`, so a
+/// colour is stored as `-2 * w * q` and its energy, and one score is two `madd`s. A lane may
+/// hold a different colour each, or all the same one.
+@derive(Copy)
+priv struct Colours { priv rg: simd<i16, 16>, priv b: simd<i16, 16>, priv energy: simd<i32, 8> }
+
+@inline(always)
+@overflow(wrap)
+priv fn Colours.of(r: simd<i32, 8>, g: simd<i32, 8>, b: simd<i32, 8>) -> Colours {
+    let q = Pixels.of(r, g, b)
+    Colours { rg: q.rg * splat_pair(-6, -10), b: q.b * splat_pair(-4, 0), energy: q.energy() }
+}
+
+/// One colour in every lane, shifted by `d` and clipped to a byte.
+@inline(always)
+@overflow(wrap)
+priv fn Colours.shifted(c: [i32; 3], d: simd<i32, 8>) -> Colours {
+    Colours.of(clamp_255_i32(splat32(c[0]) + d), clamp_255_i32(splat32(c[1]) + d), clamp_255_i32(splat32(c[2]) + d))
+}
+
+/// Weighted squared error, short of the pixels' own energy.
+@inline(always)
+@overflow(wrap)
+priv fn Colours.error(q: Colours, p: Pixels) -> simd<i32, 8> { p.rg.madd(q.rg) + p.b.madd(q.b) + q.energy }
+
+/// The two selector planes of eight pixels against a four-colour palette, low then high.
+@inline(always)
+priv fn select_colours(palette: [Colours; 4], p: Pixels) -> (u32, u32) {
+    let (a, b) = (palette[0].error(p), palette[1].error(p))
+    let (c, d) = (palette[2].error(p), palette[3].error(p))
+    let high = std.simd.i32x8.min(a, b) > std.simd.i32x8.min(c, d)
+    let low = (high & (c > d)) | (!high & (a > b))
+    (std.simd.boolx8.bitmask(low), std.simd.boolx8.bitmask(high))
+}
+
+/// The first of `lanes[0..count]` holding their minimum.
+@inline(always)
+priv fn first_min(lanes: [i32; 8], count: u64) -> u64 {
+    let best: u64 = 0
+    for i in 1..count { if lanes[i] < lanes[best] { best = i } }
+    best
+}
+
+/// [[MODIFIER_TABLES]] by selector, then table.
+priv const SELECTOR_MODIFIERS: [[i32; 8]; 4] = [
+    [2, 5, 9, 13, 18, 24, 33, 47],
+    [8, 17, 29, 42, 60, 80, 106, 183],
+    [-2, -5, -9, -13, -18, -24, -33, -47],
+    [-8, -17, -29, -42, -60, -80, -106, -183],
+]
+
+@derive(Copy)
+priv struct HalfFit { priv table: u64, priv err: i32, priv low: u32, priv high: u32 }
+
+/// One half against the first `tables` modifier tables. Every lane scores one table while the
+/// pixels take turns, so there is nothing to add across lanes and clipping costs nothing extra.
+@overflow(wrap)
+priv fn score_wide(planes: [simd<u8, 16>; 3], second: bool, base: [i32; 3], tables: u64) -> HalfFit {
+    let pixels = Pixels.half(planes, second)
+    let a = Colours.shifted(base, std.simd.i32x8.from_array(SELECTOR_MODIFIERS[0]))
+    let b = Colours.shifted(base, std.simd.i32x8.from_array(SELECTOR_MODIFIERS[1]))
+    let c = Colours.shifted(base, std.simd.i32x8.from_array(SELECTOR_MODIFIERS[2]))
+    let d = Colours.shifted(base, std.simd.i32x8.from_array(SELECTOR_MODIFIERS[3]))
+    let totals = splat32(0)
+    for i in 0..8 {
+        let p = pixels.repeat(i)
+        totals += std.simd.i32x8.min(
+            std.simd.i32x8.min(a.error(p), b.error(p)),
+            std.simd.i32x8.min(c.error(p), d.error(p)),
+        )
+    }
+    let lanes = totals.to_array()
+    let table = first_min(lanes, tables)
+    let m = MODIFIER_TABLES[table]
+    let (low, high) = select_colours([
+        Colours.shifted(base, splat32(m[0])), Colours.shifted(base, splat32(m[1])),
+        Colours.shifted(base, splat32(m[2])), Colours.shifted(base, splat32(m[3])),
+    ], pixels)
+    HalfFit { table, err: pixels.energy().reduce_add() + lanes[table], low, high }
+}
+
+/// The lowest of sixteen lanes.
+@inline(always)
+priv fn lowest(v: simd<i16, 16>) -> i32 {
+    let a = v.to_array()
+    let m = std.simd.i16x8.min(
+        std.simd.i16x8.from_array([a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]]),
+        std.simd.i16x8.from_array([a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15]]),
+    )
+    let b = m.to_array()
+    m = std.simd.i16x8.min(m, std.simd.i16x8.from_array([b[4], b[5], b[6], b[7], b[4], b[5], b[6], b[7]]))
+    let c = m.to_array()
+    m = std.simd.i16x8.min(m, std.simd.i16x8.from_array([c[2], c[3], c[2], c[3], c[2], c[3], c[2], c[3]]))
+    let d = m.to_array()
+    std.num.min(d[0], d[1]).to_i32()
+}
+
+/// `sum / count`, truncated, for the channel sum of `1..=16` pixels.
+@inline(always)
+@overflow(wrap)
+priv fn mean_of(sum: i32, count: i32) -> i32 { (sum * RECIPROCAL[count.to_u64() & 31]) >> 16 }
+
+/// `ceil(2^16 / n)`, exact for sums below `2^16 / 15`.
+priv const RECIPROCAL: [i32; 32] = [
+    0, 65_536, 32_768, 21_846, 16_384, 13_108, 10_923, 9_363, 8_192, 7_282, 6_554, 5_958, 5_462, 5_042, 4_682,
+    4_370, 4_096, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+
+/// The tile's two dominant colours in 4 bits, like the scalar `two_colours`.
+@inline(always)
+@overflow(wrap)
+priv fn two_colours_simd(planes: [simd<u8, 16>; 3], halves: [Pixels; 2], iterations: u8) -> ([i32; 3], [i32; 3]) {
+    let (r, g, b) = (planes[0].to_array(), planes[1].to_array(), planes[2].to_array())
+    // Luma is below 2^12, so `luma * 16 + index` orders by luma, then index, in 16 bits. The
+    // offset moves it into the signed range.
+    let luma = std.simd.i16x16.widen_u8(planes[0]) * splat16(3) + std.simd.i16x16.widen_u8(planes[1]) * splat16(5)
+        + std.simd.i16x16.widen_u8(planes[2]) * splat16(2)
+    let index = std.simd.i16x16.from_array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15])
+    let darkest = (lowest((luma << splat16(4)) + index + splat16(-32_768)) & 15).to_u64()
+    let brightest = (lowest(((splat16(2_550) - luma) << splat16(4)) + index + splat16(-32_768)) & 15).to_u64()
+    let lo = [r[darkest].to_i32(), g[darkest].to_i32(), b[darkest].to_i32()]
+    let hi = [r[brightest].to_i32(), g[brightest].to_i32(), b[brightest].to_i32()]
+
+    // `R | G << 16` and `B | 1 << 16` lanes add up without carries, so one reduction gives two
+    // channel sums and the other the blue sum with the pixel count.
+    let counted = splat32(1 << 16)
+    let (rg_0, rg_1) = (as_i32(halves[0].rg), as_i32(halves[1].rg))
+    let (bn_0, bn_1) = (as_i32(halves[0].b) | counted, as_i32(halves[1].b) | counted)
+    let (all_rg, all_bn) = ((rg_0 + rg_1).reduce_add(), (bn_0 + bn_1).reduce_add())
+    for _ in 0..iterations {
+        // Nearer to `hi` when dot(2 * w * (hi - lo), p) > energy(hi) - energy(lo).
+        let toward_rg = splat_pair(6 * (hi[0] - lo[0]), 10 * (hi[1] - lo[1]))
+        let toward_b = splat_pair(4 * (hi[2] - lo[2]), 0)
+        let bar = splat32(energy_of(hi) - energy_of(lo))
+        let near_0 = halves[0].rg.madd(toward_rg) + halves[0].b.madd(toward_b) > bar
+        let near_1 = halves[1].rg.madd(toward_rg) + halves[1].b.madd(toward_b) > bar
+        let zero = splat32(0)
+        let hi_rg = (std.simd.i32x8.select(near_0, rg_0, zero) + std.simd.i32x8.select(near_1, rg_1, zero)).reduce_add()
+        let hi_bn = (std.simd.i32x8.select(near_0, bn_0, zero) + std.simd.i32x8.select(near_1, bn_1, zero)).reduce_add()
+        let (lo_rg, lo_bn) = (all_rg - hi_rg, all_bn - hi_bn)
+        if lo_bn != 0 { lo = means_of(lo_rg, lo_bn) }
+        if hi_bn != 0 { hi = means_of(hi_rg, hi_bn) }
+    }
+    (quant_rgb4(lo), quant_rgb4(hi))
+}
+
+@inline(always)
+priv fn energy_of(c: [i32; 3]) -> i32 { weighted_error(c, [0, 0, 0]) }
+
+/// Mean colour from packed `R | G << 16` and `B | count << 16` sums.
+@inline(always)
+priv fn means_of(rg: i32, bn: i32) -> [i32; 3] {
+    let n = bn >> 16
+    [mean_of(rg & 0xffff, n), mean_of(rg >> 16, n), mean_of(bn & 0xffff, n)]
+}
+
+@inline(always)
+priv fn min_of(a: Colours, b: Colours, p: Pixels) -> simd<i32, 8> { std.simd.i32x8.min(a.error(p), b.error(p)) }
+
+/// Scores every T and H candidate at once, with the eight distances in the lanes. Ties resolve
+/// in the scalar order: T, T with the colours swapped, then H, each by ascending distance.
+@overflow(wrap)
+priv fn paint_simd(planes: [simd<u8, 16>; 3], kmeans_iters: u8, limit: i32) -> Option<BlockFit> {
+    let key = std.simd.u8x16.from_array(LEFT_RIGHT)
+    let ordered = [planes[0].swizzle(key), planes[1].swizzle(key), planes[2].swizzle(key)]
+    let halves = [Pixels.half(ordered, false), Pixels.half(ordered, true)]
+    let (q0, q1) = two_colours_simd(planes, halves, kmeans_iters)
+    let (c0, c1) = (extend_rgb4(q0), extend_rgb4(q1))
+
+    let up = std.simd.i32x8.from_array(DISTANCE_TABLE)
+    let down = splat32(0) - up
+    let (plus_0, minus_0) = (Colours.shifted(c0, up), Colours.shifted(c0, down))
+    let (plus_1, minus_1) = (Colours.shifted(c1, up), Colours.shifted(c1, down))
+    let (plain_0, plain_1) = (Colours.shifted(c0, splat32(0)), Colours.shifted(c1, splat32(0)))
+    let (t_01, t_10, h) = (splat32(0), splat32(0), splat32(0))
+    for half in 0..2 {
+        // Both T palettes hold the two plain colours, whatever the distance.
+        let plain = min_of(plain_0, plain_1, halves[half]).to_array()
+        for i in 0..8 {
+            let p = halves[half].repeat(i)
+            let (near_0, near_1) = (min_of(plus_0, minus_0, p), min_of(plus_1, minus_1, p))
+            let fixed = splat32(plain[i])
+            t_01 += std.simd.i32x8.min(fixed, near_1)
+            t_10 += std.simd.i32x8.min(fixed, near_0)
+            h += std.simd.i32x8.min(near_0, near_1)
+        }
+    }
+
+    let own = (halves[0].energy() + halves[1].energy()).reduce_add()
+    let totals = [t_01.to_array(), t_10.to_array(), h.to_array()]
+    // The colours' order carries H's lowest distance bit, so equal colours cannot use it.
+    let modes: u64 = if q0[0] == q1[0] && q0[1] == q1[1] && q0[2] == q1[2] { 2 } else { 3 }
+    let (err, mode, distance) = (limit, 3u64, 0u64)
+    for m in 0..modes {
+        let d = first_min(totals[m], 8)
+        if own + totals[m][d] < err {
+            err = own + totals[m][d]
+            mode = m
+            distance = d
+        }
+    }
+    if mode == 3 { return .None }
+
+    let shift = DISTANCE_TABLE[distance]
+    let in_order = if mode == 2 { rgb4_above(q0, q1) == (distance & 1 != 0) } else { mode == 0 }
+    let (qa, qb) = if in_order { (q0, q1) } else { (q1, q0) }
+    let (ca, cb) = if in_order { (c0, c1) } else { (c1, c0) }
+    let offsets: [i32; 4] = if mode == 2 { [shift, -shift, shift, -shift] } else { [0, shift, 0, -shift] }
+    let palette = [
+        Colours.shifted(ca, splat32(offsets[0])),
+        Colours.shifted(if mode == 2 { ca } else { cb }, splat32(offsets[1])),
+        Colours.shifted(cb, splat32(offsets[2])),
+        Colours.shifted(cb, splat32(offsets[3])),
+    ]
+    let (low_0, high_0) = select_colours(palette, halves[0])
+    let (low_1, high_1) = select_colours(palette, halves[1])
+    let selectors = (low_0 | low_1 << 8).to_u64() | (high_0 | high_1 << 8).to_u64() << 16
+    .Some(BlockFit {
+        bits: if mode == 2 { pack_h(qa, qb, distance, selectors) } else { pack_t(qa, qb, distance, selectors) }
+        err
+    })
+}
+
+/// Encodes one full tile.
+@inline(always)
+priv fn encode_simd(tile: TileRows, tuning: Etc2Tuning, mut stats: Etc2Stats) -> u64 {
+    let wide = tile.widen()
+    let plane = wide.fit_plane()
+    // The most common exit, taken before the search needs its channel planes.
+    if plane.err.to_i64() <= tuning.planar_exit * 16 { return pack_planar(plane.planar()) }
+    let search = SimdTile { planes: tile.planes(), top: wide.top, columns: wide.columns }
+    search_modes(search, plane.err, tuning, mut stats) ?? pack_planar(plane.planar())
+}

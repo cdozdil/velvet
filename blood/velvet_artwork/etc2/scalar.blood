@@ -1,0 +1,284 @@
+/// The scalar reference encoder. It keeps Blood's checked arithmetic, so every run also shows
+/// that no intermediate overflows, and it is the only path for partly out-of-bounds tiles.
+namespace velvet.artwork
+
+/// A tile's row-major RGB bytes. Bit `y * 4 + x` of `mask` marks an in-bounds pixel.
+@derive(Copy)
+priv struct ScalarTile { priv rgb: [u8; 48], priv mask: u32 }
+
+priv const FULL_MASK: u32 = 0xffff
+
+@inline
+priv fn ScalarTile.has(t: ScalarTile, i: u64) -> bool { (t.mask >> i.to_u32()) & 1 != 0 }
+
+@inline
+priv fn ScalarTile.at(t: ScalarTile, i: u64) -> [i32; 3] {
+    [t.rgb[i * 3].to_i32(), t.rgb[i * 3 + 1].to_i32(), t.rgb[i * 3 + 2].to_i32()]
+}
+
+/// Whether pixel `i` belongs to the second half.
+@inline
+priv fn in_second_half(i: u64, flip: bool) -> bool { if flip { i >= 8 } else { i % 4 >= 2 } }
+
+/// Selector `s` (`0..=3`) of pixel `i`, in place in a block.
+@inline
+priv fn selector_bits(s: u64, i: u64) -> u64 {
+    let bit = (i % 4 * 4 + i / 4).to_u32()
+    (s & 1) << bit | (s >> 1) << (bit + 16)
+}
+
+@inline
+priv fn add_rgb(a: [i32; 3], d: i32) -> [i32; 3] {
+    [std.num.clamp(a[0] + d, 0, 255), std.num.clamp(a[1] + d, 0, 255), std.num.clamp(a[2] + d, 0, 255)]
+}
+
+@derive(Copy)
+priv struct PaletteFit { priv err: i32, priv selectors: u64 }
+
+/// Assigns each pixel of one half (or of the whole tile) its nearest colour.
+priv fn fit_palette(t: ScalarTile, half: Option<(bool, bool)>, palette: [[i32; 3]; 4]) -> PaletteFit {
+    let fit = PaletteFit { err: 0, selectors: 0 }
+    for i in 0..16 {
+        if !t.has(i) { continue }
+        if half is .Some(h) && in_second_half(i, h.0) != h.1 { continue }
+        let p = t.at(i)
+        let (best, nearest) = (weighted_error(p, palette[0]), 0u64)
+        for k in 1..4 {
+            let e = weighted_error(p, palette[k])
+            if e < best {
+                best = e
+                nearest = k
+            }
+        }
+        fit.err += best
+        fit.selectors |= selector_bits(nearest, i)
+    }
+    fit
+}
+
+@derive(Copy)
+priv struct TableFit { priv table: u64, priv fit: PaletteFit }
+
+priv fn score_half(t: ScalarTile, flip: bool, second: bool, base: [i32; 3], tables: u64) -> TableFit {
+    let best = TableFit { table: 0, fit: PaletteFit { err: NO_LIMIT, selectors: 0 } }
+    for table in 0..tables {
+        let m = MODIFIER_TABLES[table]
+        let fit = fit_palette(t, .Some((flip, second)), [
+            add_rgb(base, m[0]), add_rgb(base, m[1]), add_rgb(base, m[2]), add_rgb(base, m[3]),
+        ])
+        if fit.err < best.fit.err { best = TableFit { table, fit } }
+    }
+    best
+}
+
+priv impl SearchTile for ScalarTile {
+    fn pixels(t: Self) -> i64 { t.mask.popcount().to_i64() }
+
+    fn means(t: Self, flip: bool) -> [[i32; 3]; 2] {
+        let sums = [[0i32; 3]; 2]
+        let counts = [0i32; 2]
+        for i in 0..16 {
+            if !t.has(i) { continue }
+            let half: u64 = if in_second_half(i, flip) { 1 } else { 0 }
+            let p = t.at(i)
+            for c in 0..3 { sums[half][c] += p[c] }
+            counts[half] += 1
+        }
+        for half in 0..2 {
+            let n = counts[half]
+            if n == 0 { continue }
+            for c in 0..3 { sums[half][c] = (sums[half][c] + n / 2) / n }
+        }
+        sums
+    }
+
+    fn score_pair(t: Self, flip: bool, a: [i32; 3], b: [i32; 3], narrow: bool, limit: i32) -> PairFit {
+        let tables: u64 = if narrow { 2 } else { 8 }
+        let one = score_half(t, flip, false, a, tables)
+        if one.fit.err >= limit { return PairFit { table_0: 0, table_1: 0, err: limit, selectors: 0 } }
+        let two = score_half(t, flip, true, b, tables)
+        PairFit {
+            table_0: one.table
+            table_1: two.table
+            err: one.fit.err + two.fit.err
+            selectors: one.fit.selectors | two.fit.selectors
+        }
+    }
+
+    fn paint(t: Self, kmeans_iters: u8, limit: i32) -> Option<BlockFit> {
+        let (q0, q1) = two_colours(t, kmeans_iters)
+        let (c0, c1) = (extend_rgb4(q0), extend_rgb4(q1))
+        let best: Option<BlockFit> = .None
+        let err = limit
+        // T mode: one colour alone, the other also shifted by the distance both ways.
+        for swapped in 0..2 {
+            let (qa, qb) = if swapped == 0 { (q0, q1) } else { (q1, q0) }
+            let (ca, cb) = if swapped == 0 { (c0, c1) } else { (c1, c0) }
+            for d in 0..8 {
+                let shift = DISTANCE_TABLE[d]
+                let fit = fit_palette(t, .None, [ca, add_rgb(cb, shift), cb, add_rgb(cb, -shift)])
+                if fit.err < err {
+                    err = fit.err
+                    best = .Some(BlockFit { bits: pack_t(qa, qb, d, fit.selectors), err })
+                }
+            }
+        }
+        // H mode: both shifted. The colours' order is the distance's low bit, so equal colours
+        // cannot use it.
+        if q0[0] == q1[0] && q0[1] == q1[1] && q0[2] == q1[2] { return best }
+        for d in 0..8 {
+            let in_order = rgb4_above(q0, q1) == (d & 1 != 0)
+            let (qa, qb) = if in_order { (q0, q1) } else { (q1, q0) }
+            let (ca, cb) = if in_order { (c0, c1) } else { (c1, c0) }
+            let shift = DISTANCE_TABLE[d]
+            let fit = fit_palette(t, .None, [
+                add_rgb(ca, shift), add_rgb(ca, -shift), add_rgb(cb, shift), add_rgb(cb, -shift),
+            ])
+            if fit.err < err {
+                err = fit.err
+                best = .Some(BlockFit { bits: pack_h(qa, qb, d, fit.selectors), err })
+            }
+        }
+        best
+    }
+}
+
+/// Whether 4-bit colour `a` sorts after `b`, red first.
+@inline
+priv fn rgb4_above(a: [i32; 3], b: [i32; 3]) -> bool {
+    (a[0] << 8 | a[1] << 4 | a[2]) > (b[0] << 8 | b[1] << 4 | b[2])
+}
+
+/// The tile's two dominant colours in 4 bits: 2-means from the darkest and brightest pixels.
+priv fn two_colours(t: ScalarTile, iterations: u8) -> ([i32; 3], [i32; 3]) {
+    let (lo, hi) = ([0i32; 3], [255i32; 3])
+    let (darkest, brightest) = (std.i32.MAX, std.i32.MIN)
+    for i in 0..16 {
+        if !t.has(i) { continue }
+        let p = t.at(i)
+        let luma = W_R * p[0] + W_G * p[1] + W_B * p[2]
+        if luma < darkest {
+            darkest = luma
+            lo = p
+        }
+        if luma > brightest {
+            brightest = luma
+            hi = p
+        }
+    }
+    for _ in 0..iterations {
+        let sums = [[0i32; 3]; 2]
+        let counts = [0i32; 2]
+        for i in 0..16 {
+            if !t.has(i) { continue }
+            let p = t.at(i)
+            let near: u64 = if weighted_error(p, lo) <= weighted_error(p, hi) { 0 } else { 1 }
+            for c in 0..3 { sums[near][c] += p[c] }
+            counts[near] += 1
+        }
+        if counts[0] > 0 { lo = [sums[0][0] / counts[0], sums[0][1] / counts[0], sums[0][2] / counts[0]] }
+        if counts[1] > 0 { hi = [sums[1][0] / counts[1], sums[1][1] / counts[1], sums[1][2] / counts[1]] }
+    }
+    (quant_rgb4(lo), quant_rgb4(hi))
+}
+
+@derive(Copy)
+priv struct PlanarFit { priv planar: Planar, priv err: i32 }
+
+/// Quantized `R6 G7 B6` of a colour.
+@inline
+priv fn quant_676(c: [i32; 3]) -> [i32; 3] { [quant(c[0], 63), quant(c[1], 127), quant(c[2], 63)] }
+
+@inline
+priv fn extend_676(q: [i32; 3]) -> [i32; 3] { [extend_6to8(q[0]), extend_7to8(q[1]), extend_6to8(q[2])] }
+
+/// Quantizes the three corners and measures the plane the decoder will draw.
+priv fn planar_fit(t: ScalarTile, o: [i32; 3], h: [i32; 3], v: [i32; 3]) -> PlanarFit {
+    let planar = Planar { o: quant_676(o), h: quant_676(h), v: quant_676(v) }
+    let (o, h, v) = (extend_676(planar.o), extend_676(planar.h), extend_676(planar.v))
+    let err: i32 = 0
+    for i in 0..16 {
+        if !t.has(i) { continue }
+        let (x, y) = ((i % 4).to_i32(), (i / 4).to_i32())
+        let plane = [0i32; 3]
+        for c in 0..3 { plane[c] = std.num.clamp(planar_at(o[c], h[c], v[c], x, y), 0, 255) }
+        err += weighted_error(t.at(i), plane)
+    }
+    PlanarFit { planar, err }
+}
+
+/// Least-squares plane of a full tile, in integers. Centred coordinates are orthogonal, so each
+/// slope is a dot product with `[-3, -1, 1, 3]` over 40, and corners share the denominator 80.
+priv fn fit_plane_full(t: ScalarTile) -> PlanarFit {
+    let (sum, dx, dy) = ([0i32; 3], [0i32; 3], [0i32; 3])
+    for i in 0..16 {
+        let (x, y) = (2 * (i % 4).to_i32() - 3, 2 * (i / 4).to_i32() - 3)
+        let p = t.at(i)
+        for c in 0..3 {
+            sum[c] += p[c]
+            dx[c] += x * p[c]
+            dy[c] += y * p[c]
+        }
+    }
+    let (o, h, v) = ([0i32; 3], [0i32; 3], [0i32; 3])
+    for c in 0..3 {
+        let origin = 5 * sum[c] - 3 * (dx[c] + dy[c]) + 40
+        o[c] = std.num.max(origin, 0) / 80
+        h[c] = std.num.max(origin + 8 * dx[c], 0) / 80
+        v[c] = std.num.max(origin + 8 * dy[c], 0) / 80
+    }
+    planar_fit(t, o, h, v)
+}
+
+/// Least-squares plane over the in-bounds pixels only.
+priv fn fit_plane_masked(t: ScalarTile) -> PlanarFit {
+    let (s1, sx, sy, sxx, syy, sxy) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64)
+    let (sc, sxc, syc) = ([0.0f64; 3], [0.0f64; 3], [0.0f64; 3])
+    for i in 0..16 {
+        if !t.has(i) { continue }
+        let (x, y) = ((i % 4).to_f64(), (i / 4).to_f64())
+        s1 += 1.0
+        sx += x
+        sy += y
+        sxx += x * x
+        syy += y * y
+        sxy += x * y
+        for c in 0..3 {
+            let v = t.rgb[i * 3 + c].to_f64()
+            sc[c] += v
+            sxc[c] += x * v
+            syc[c] += y * v
+        }
+    }
+    let (o, h, v) = ([0i32; 3], [0i32; 3], [0i32; 3])
+    let det = s1 * (sxx * syy - sxy * sxy) - sx * (sx * syy - sxy * sy) + sy * (sx * sxy - sxx * sy)
+    if det.abs() > 0.000001 {
+        let inv = 1.0 / det
+        let a00 = (sxx * syy - sxy * sxy) * inv
+        let a01 = (sxy * sy - sx * syy) * inv
+        let a02 = (sx * sxy - sxx * sy) * inv
+        let a11 = (s1 * syy - sy * sy) * inv
+        let a12 = (sx * sy - s1 * sxy) * inv
+        let a22 = (s1 * sxx - sx * sx) * inv
+        for c in 0..3 {
+            let c0 = a00 * sc[c] + a01 * sxc[c] + a02 * syc[c]
+            let cx = a01 * sc[c] + a11 * sxc[c] + a12 * syc[c]
+            let cy = a02 * sc[c] + a12 * sxc[c] + a22 * syc[c]
+            o[c] = c0.round().to_i32()
+            h[c] = (c0 + 4.0 * cx).round().to_i32()
+            v[c] = (c0 + 4.0 * cy).round().to_i32()
+        }
+    } else if s1 > 0.0 {
+        // A single row, column or pixel: a flat colour.
+        for c in 0..3 { o[c] = (sc[c] / s1).round().to_i32() }
+        h = o
+        v = o
+    }
+    planar_fit(t, o, h, v)
+}
+
+/// Encodes one tile, looking only at its in-bounds pixels.
+priv fn encode_scalar(t: ScalarTile, tuning: Etc2Tuning, mut stats: Etc2Stats) -> u64 {
+    let plane = if t.mask == FULL_MASK { fit_plane_full(t) } else { fit_plane_masked(t) }
+    search_modes(t, plane.err, tuning, mut stats) ?? pack_planar(plane.planar)
+}

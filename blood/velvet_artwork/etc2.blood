@@ -1,0 +1,204 @@
+/// `VET2` containers of hardware-native ETC2 (`GL_COMPRESSED_RGB8_ETC2`) textures.
+///
+/// Layout (16-byte little-endian header, 8-byte aligned payload):
+/// - `0..4`:   magic `VET2`
+/// - `4`:      `version` ([[ETC2_CONTAINER_VERSION]])
+/// - `5`:      `format` ([[ETC2_FORMAT_RGB8_ETC2]], which is `GL_COMPRESSED_RGB8_ETC2 = 0x9274`)
+/// - `6`:      `levels` (`1..=13`; `1` for backdrops, else the full chain down to `1x1`)
+/// - `7`:      `flags` (`0`, reserved)
+/// - `8..10`:  `width` (`1..=4096`)
+/// - `10..12`: `height` (`1..=4096`)
+/// - `12..16`: `payload_len` (the exact sum of all level sizes)
+/// - `16..`:   ETC2 RGB8 mip levels, level 0 first
+namespace velvet.artwork
+
+pub const MAX_ARTWORK_DIMENSION: u32 = 4096
+pub const ETC2_MAGIC: [u8; 4] = b"VET2"
+pub const ETC2_CONTAINER_VERSION: u8 = 1
+pub const ETC2_FORMAT_RGB8_ETC2: u8 = 1
+pub const ETC2_HEADER_BYTES: u64 = 16
+pub const GL_COMPRESSED_RGB8_ETC2: u32 = 0x9274
+pub const ETC2_CONTENT_TYPE: str = "application/vnd.velvet.etc2"
+
+/// Individual and differential modifiers (Khronos ES 3.0 table C.2), by selector:
+/// `+small`, `+large`, `-small`, `-large`.
+pub const MODIFIER_TABLES: [[i32; 4]; 8] = [
+    [2, 8, -2, -8],
+    [5, 17, -5, -17],
+    [9, 29, -9, -29],
+    [13, 42, -13, -42],
+    [18, 60, -18, -60],
+    [24, 80, -24, -80],
+    [33, 106, -33, -106],
+    [47, 183, -47, -183],
+]
+
+/// T and H mode distances (Khronos ES 3.0 table C.3).
+pub const DISTANCE_TABLE: [i32; 8] = [3, 6, 11, 16, 23, 32, 41, 64]
+
+/// Luma-leaning weights of the squared RGB error: they keep red crisp and put luma first.
+pub const W_R: i32 = 3
+pub const W_G: i32 = 5
+pub const W_B: i32 = 2
+
+/// Block-search thresholds. Production callers use [[Etc2Tuning.DEFAULT]].
+///
+/// Errors are weighted squared errors (`3R + 5G + 2B`). The `*_exit` and `*_tier` values are
+/// per in-bounds pixel, `th_trigger` is per block.
+@derive(Copy, Eq, Show)
+pub struct Etc2Tuning {
+    /// Accept the planar fit outright at or below this error.
+    pub planar_exit: i64
+    /// At or below this planar error, search only the two narrowest modifier tables.
+    pub narrow_tier: i64
+    /// In the narrow tier, stop at a differential fit at or below this error.
+    pub diff_exit: i64
+    /// Try T and H modes when the best block error exceeds this.
+    pub th_trigger: i64
+    /// 2-means refinement passes for the T/H endpoints.
+    pub kmeans_iters: u8
+    /// When to skip the individual trial after an unclamped differential one.
+    pub skip_individual: SkipIndividual
+    /// Try one flip orientation only when its halves are further apart than the other's by more
+    /// than this percentage (`0` = always try both).
+    pub flip_margin_pct: u32
+    /// Apply `flip_margin_pct` only outside the narrow tier.
+    pub flip_wide_only: bool
+    /// Replicate edge pixels into the padding of border blocks, so they take the full-block path.
+    pub replicate_edges: bool
+    /// Use the scalar reference encoder instead of the SIMD kernels.
+    pub force_scalar: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum SkipIndividual { Never, Always, OutsideNarrowTier }
+
+/// Pareto pick from the Rust `etc2_bench` sweeps: faster than [[Etc2Tuning.LEGACY]] and at least
+/// as good on every quality metric of both corpora.
+pub const Etc2Tuning.DEFAULT: Etc2Tuning = Etc2Tuning {
+    planar_exit: 45
+    narrow_tier: 340
+    diff_exit: 70
+    th_trigger: 4_000
+    kmeans_iters: 2
+    skip_individual: .OutsideNarrowTier
+    flip_margin_pct: 300
+    flip_wide_only: true
+    replicate_edges: true
+    force_scalar: false
+}
+
+/// The exhaustive search the encoder first shipped with: the frozen baseline.
+pub const Etc2Tuning.LEGACY: Etc2Tuning = Etc2Tuning {
+    planar_exit: 40
+    narrow_tier: 160
+    diff_exit: 85
+    th_trigger: 12_000
+    kmeans_iters: 2
+    skip_individual: .Never
+    flip_margin_pct: 0
+    flip_wide_only: false
+    replicate_edges: false
+    force_scalar: false
+}
+
+/// Search-work counters. They depend only on the input and the tuning, so the scalar and SIMD
+/// encoders, sequential or parallel, must agree on them.
+@derive(Copy, Eq, Show)
+pub struct Etc2Stats {
+    /// Sub-block pair scorings (one per differential or individual trial).
+    pub pair_evals: u64 = 0
+    /// Blocks that went on to the T/H search.
+    pub th_blocks: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub struct Etc2Header {
+    pub version: u8
+    pub format: u8
+    pub levels: u8
+    pub flags: u8
+    pub width: u16
+    pub height: u16
+    pub payload_len: u32
+}
+
+/// Why an image could not be encoded.
+@derive(Copy, Eq, Show)
+pub enum Etc2Error {
+    /// A side is zero or above [[MAX_ARTWORK_DIMENSION]].
+    BadDimensions { width: u32, height: u32 }
+    /// The RGB buffer is not `width * height * 3` bytes.
+    LengthMismatch { expected: u64, actual: u64 }
+}
+
+/// Whether both sides are in `1..=MAX_ARTWORK_DIMENSION`.
+@inline
+priv fn dimensions_ok(width: u32, height: u32) -> bool {
+    width != 0 && height != 0 && width <= MAX_ARTWORK_DIMENSION && height <= MAX_ARTWORK_DIMENSION
+}
+
+@inline
+priv fn blocks_across(side: u32) -> u64 { (side.to_u64() + 3) / 4 }
+
+/// Levels in the chain: down to `1x1` with `mipmaps`, else one.
+pub fn etc2_level_count(width: u32, height: u32, mipmaps: bool) -> u8 {
+    if !mipmaps || width == 0 || height == 0 { return 1 }
+    (32 - std.num.max(width, height).leading_zeros()).to_u8()
+}
+
+/// Encoded size of one level, or `.None` for dimensions outside `1..=4096`.
+pub fn etc2_level_bytes(width: u32, height: u32) -> Option<u64> {
+    if !dimensions_ok(width, height) { return .None }
+    .Some(blocks_across(width) * blocks_across(height) * 8)
+}
+
+/// Encoded size of `levels` levels, or `.None` when the dimensions or the count are invalid.
+pub fn etc2_payload_len(width: u32, height: u32, levels: u8) -> Option<u64> {
+    if !dimensions_ok(width, height) { return .None }
+    if levels == 0 || levels > etc2_level_count(width, height, true) { return .None }
+    let total: u64 = 0
+    for level in 0..levels.to_u32() {
+        total += blocks_across(mip_side(width, level)) * blocks_across(mip_side(height, level)) * 8
+    }
+    .Some(total)
+}
+
+/// A side of mip `level` (halved and floored, at least 1).
+@inline
+priv fn mip_side(side: u32, level: u32) -> u32 { std.num.max(side >> level, 1) }
+
+/// The header of a well-formed container. Any other input, however short, gives `.None`.
+pub fn parse_container_header(bytes: [u8]) -> Option<Etc2Header> {
+    if bytes.len() < ETC2_HEADER_BYTES || !bytes[0..4].eq(ETC2_MAGIC) { return .None }
+    let header = Etc2Header {
+        version: bytes[4]
+        format: bytes[5]
+        levels: bytes[6]
+        flags: bytes[7]
+        width: std.bytes.load_u16_le(bytes, 8)
+        height: std.bytes.load_u16_le(bytes, 10)
+        payload_len: std.bytes.load_u32_le(bytes, 12)
+    }
+    if header.version != ETC2_CONTAINER_VERSION || header.format != ETC2_FORMAT_RGB8_ETC2 || header.flags != 0 {
+        return .None
+    }
+    let expected = etc2_payload_len(header.width.to_u32(), header.height.to_u32(), header.levels)?
+    if header.payload_len.to_u64() != expected || bytes.len() != ETC2_HEADER_BYTES + expected { return .None }
+    .Some(header)
+}
+
+/// Whether `bytes` is a complete, well-formed container.
+pub fn is_valid_container(bytes: [u8]) -> bool { parse_container_header(bytes).is_some() }
+
+/// The encoded bytes of mip `level`, borrowed from a container. `.None` when the container is
+/// malformed or has no such level.
+pub fn container_level(bytes: [u8], level: u8) -> Option<[u8]> {
+    let header = parse_container_header(bytes)?
+    if level >= header.levels { return .None }
+    let (width, height) = (header.width.to_u32(), header.height.to_u32())
+    let at = ETC2_HEADER_BYTES
+    if level != 0 { at += etc2_payload_len(width, height, level)? }
+    let len = etc2_level_bytes(mip_side(width, level.to_u32()), mip_side(height, level.to_u32()))?
+    .Some(bytes[at..at + len])
+}

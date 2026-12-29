@@ -1,0 +1,90 @@
+// Kernel: halve_row box-filters four RGB pixels per step with std.simd byte shuffles.
+// Reference: blood/velvet_artwork/etc2/mips.blood#halve_pixels
+// Test: blood/velvet_artwork/etc2_tests.blood#SIMD mip rows match the scalar box filter for every width
+namespace velvet.artwork
+
+/// A box-filtered level's RGB8 pixels.
+priv struct Mip { priv rgb: Vec<u8>, priv width: u64, priv height: u64 }
+
+/// Halves `rgb` `count` times, flooring odd sides like `glGenerateMipmap`.
+priv fn build_mips(rgb: [u8], width: u64, height: u64, count: u64, force_scalar: bool) -> Vec<Mip> {
+    let mips = Vec.with_capacity<Mip>(count)
+    for i in 0..count {
+        let next = if i == 0 {
+            halve(rgb, width, height, force_scalar)
+        } else {
+            let last = mips[i - 1]
+            halve(last.rgb, last.width, last.height, force_scalar)
+        }
+        mips.push(next)
+    }
+    mips
+}
+
+priv fn halve(src: [u8], width: u64, height: u64, force_scalar: bool) -> Mip {
+    let mip = Mip { rgb: [], width: std.num.max(width / 2, 1), height: std.num.max(height / 2, 1) }
+    let (stride, row_len) = (width * 3, mip.width * 3)
+    mip.rgb = Vec.filled(row_len * mip.height, 0u8)
+    for y in 0..mip.height {
+        let top = src[y * 2 * stride..(y * 2 + 1) * stride]
+        let second = std.num.min(y * 2 + 1, height - 1)
+        let bottom = src[second * stride..(second + 1) * stride]
+        let dst = mip.rgb.slice_mut(y * row_len, (y + 1) * row_len)
+        let done = if force_scalar { 0 } else { halve_row(top, bottom, mut dst) }
+        halve_pixels(top, bottom, done, mut dst)
+    }
+    mip
+}
+
+/// The scalar filter, from output pixel `from` on. A one-pixel-wide source repeats its column.
+priv fn halve_pixels(top: [u8], bottom: [u8], from: u64, mut dst: [u8]) {
+    for x in from..dst.len() / 3 {
+        let left = x * 6
+        let right = std.num.min(left + 3, top.len() - 3)
+        for c in 0..3 {
+            let sum = top[left + c].to_u32() + top[right + c].to_u32() + bottom[left + c].to_u32() + bottom[right + c].to_u32()
+            dst[x * 3 + c] = ((sum + 2) >> 2).to_u8()
+        }
+    }
+}
+
+/// Filters as many leading pixels as whole vector steps cover and returns their count.
+@overflow(wrap)
+priv fn halve_row(top: [u8], bottom: [u8], mut dst: [u8]) -> u64 {
+    // The even and the odd pixels of each 12-byte half, one channel per 16-bit lane.
+    let even = std.simd.u8x32.from_array([
+        0, 255, 1, 255, 2, 255, 6, 255, 7, 255, 8, 255, 255, 255, 255, 255,
+        0, 255, 1, 255, 2, 255, 6, 255, 7, 255, 8, 255, 255, 255, 255, 255,
+    ])
+    let odd = std.simd.u8x32.from_array([
+        3, 255, 4, 255, 5, 255, 9, 255, 10, 255, 11, 255, 255, 255, 255, 255,
+        3, 255, 4, 255, 5, 255, 9, 255, 10, 255, 11, 255, 255, 255, 255, 255,
+    ])
+    let close = std.simd.u8x32.from_array([
+        0, 2, 4, 6, 8, 10, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+        255, 255, 255, 255, 255, 255, 0, 2, 4, 6, 8, 10, 255, 255, 255, 255,
+    ])
+    let done: u64 = 0
+    // Each step reads 28 bytes of both rows and writes 16 bytes, 12 of them final.
+    while done * 6 + 28 <= top.len() && done * 6 + 28 <= bottom.len() && done * 3 + 16 <= dst.len() {
+        let a = load_halves(top, done * 6)
+        let b = load_halves(bottom, done * 6)
+        let sum = u8_as_i16(a.swizzle(even)) + u8_as_i16(a.swizzle(odd))
+            + u8_as_i16(b.swizzle(even)) + u8_as_i16(b.swizzle(odd))
+        let packed = i16_as_u8((sum + splat16(2)) >> splat16(2)).swizzle(close).to_array()
+        let low = std.simd.u8x16.load(packed, 0)
+        let high = std.simd.u8x16.load(packed, 16)
+        (low | high).store(mut dst, done * 3)
+        done += 4
+    }
+    done
+}
+
+/// Bytes `at..at + 16` and `at + 12..at + 28`: four pixels from the start of each half.
+@inline(always)
+priv fn load_halves(row: [u8], at: u64) -> simd<u8, 32> {
+    let raw = [0u8; 32]
+    std.simd.u8x16.load(row, at).store(mut raw, 0)
+    std.simd.u8x16.load(row, at + 12).store(mut raw, 16)
+    std.simd.u8x32.load(raw, 0)
+}

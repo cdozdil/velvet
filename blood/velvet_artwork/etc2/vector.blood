@@ -1,0 +1,94 @@
+/// Small `simd` helpers for the ETC2 kernels. The casts keep the raw bits and compile to nothing.
+namespace velvet.artwork
+
+@inline(always)
+priv fn splat16(v: i32) -> simd<i16, 16> { std.simd.i16x16.splat(v.to_i16()) }
+
+@inline(always)
+priv fn splat32(v: i32) -> simd<i32, 8> { std.simd.i32x8.splat(v) }
+
+/// `low` and `high` in every 32-bit lane, for `madd`.
+@inline(always)
+@overflow(wrap)
+priv fn splat_pair(low: i32, high: i32) -> simd<i16, 16> { as_i16(splat32((high << 16) | (low & 0xffff))) }
+
+@inline(always)
+priv fn as_i16(v: simd<i32, 8>) -> simd<i16, 16> {
+    let raw = [0u8; 32]
+    v.store(mut raw, 0)
+    std.simd.i16x16.load(raw, 0)
+}
+
+@inline(always)
+priv fn i32_as_u8(v: simd<i32, 8>) -> simd<u8, 32> {
+    let raw = [0u8; 32]
+    v.store(mut raw, 0)
+    std.simd.u8x32.load(raw, 0)
+}
+
+@inline(always)
+priv fn i16_as_u8(v: simd<i16, 16>) -> simd<u8, 32> {
+    let raw = [0u8; 32]
+    v.store(mut raw, 0)
+    std.simd.u8x32.load(raw, 0)
+}
+
+@inline(always)
+priv fn u8_as_i16(v: simd<u8, 32>) -> simd<i16, 16> {
+    let raw = [0u8; 32]
+    v.store(mut raw, 0)
+    std.simd.i16x16.load(raw, 0)
+}
+
+/// Bytes `at..at + 8` as eight `i32` lanes.
+@inline(always)
+priv fn widen_half(v: simd<u8, 16>, second: bool) -> simd<i32, 8> {
+    let b = v.to_array()
+    let at: u64 = if second { 8 } else { 0 }
+    std.simd.i32x8.from_array([
+        b[at].to_i32(), b[at + 1].to_i32(), b[at + 2].to_i32(), b[at + 3].to_i32(),
+        b[at + 4].to_i32(), b[at + 5].to_i32(), b[at + 6].to_i32(), b[at + 7].to_i32(),
+    ])
+}
+
+/// Even lanes: `a[2k] + a[2k + 1]`. Odd lanes: the same of `b`.
+@inline(always)
+@overflow(wrap)
+priv fn pair_sums(a: simd<i32, 8>, b: simd<i32, 8>) -> simd<i32, 8> {
+    let (x, y) = (a.to_array(), b.to_array())
+    std.simd.i32x8.from_array([x[0], y[0], x[2], y[2], x[4], y[4], x[6], y[6]])
+        + std.simd.i32x8.from_array([x[1], y[1], x[3], y[3], x[5], y[5], x[7], y[7]])
+}
+
+/// The sum of each 128-bit half, in all four of its lanes.
+@inline(always)
+@overflow(wrap)
+priv fn half_sums(v: simd<i32, 8>) -> simd<i32, 8> {
+    let a = v.to_array()
+    let pairs = v + std.simd.i32x8.from_array([a[2], a[3], a[0], a[1], a[6], a[7], a[4], a[5]])
+    let b = pairs.to_array()
+    pairs + std.simd.i32x8.from_array([b[1], b[0], b[3], b[2], b[5], b[4], b[7], b[6]])
+}
+
+/// `a` in the first eight lanes, `b` in the last eight.
+@inline(always)
+priv fn halves16(a: i32, b: i32) -> simd<i16, 16> {
+    std.simd.i16x16.select(std.simd.boolx16.from_array([
+        true, true, true, true, true, true, true, true,
+        false, false, false, false, false, false, false, false,
+    ]), splat16(a), splat16(b))
+}
+
+/// Products of lanes that fit in `i16`: one `vpmaddwd` instead of a two-step `vpmulld`.
+@inline(always)
+priv fn mul_small(a: simd<i32, 8>, b: simd<i32, 8>) -> simd<i32, 8> { as_i16(a).madd(as_i16(b)) }
+
+@inline(always)
+priv fn clamp_255_i16(v: simd<i16, 16>) -> simd<i16, 16> {
+    std.simd.i16x16.min(std.simd.i16x16.max(v, splat16(0)), splat16(255))
+}
+
+@inline(always)
+priv fn clamp_255_i32(v: simd<i32, 8>) -> simd<i32, 8> {
+    std.simd.i32x8.min(std.simd.i32x8.max(v, splat32(0)), splat32(255))
+}

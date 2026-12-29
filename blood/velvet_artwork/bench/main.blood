@@ -1,0 +1,303 @@
+/// `VET2` encoder benchmark: speed, quality and burst throughput, with the metrics and pinned
+/// corpus of `crates/velvet-artwork/examples/etc2_bench.rs`.
+///
+/// Flags: `--scalar` (the reference encoder), `--legacy` (the frozen exhaustive search),
+/// `--sequential` (no parallelism inside an image), `--samples N` (timed repetitions, default 9),
+/// `--no-burst` and `--per-image`. `BLOOD_THREADS` sets the pool's width.
+namespace velvet.artwork.bench
+
+priv struct Corpus { priv specs: Vec<Spec>, priv images: Vec<Vec<u8>> }
+
+priv struct Options {
+    priv tuning: velvet.artwork.Etc2Tuning
+    priv samples: u64
+    priv sequential: bool
+    priv burst: bool
+    priv per_image: bool
+    priv legacy: bool
+}
+
+priv fn load_corpus(move specs: Vec<Spec>) -> Corpus needs { std.tasks.Tasks } {
+    let images = std.tasks.par_map_dynamic(specs, 1) { sp => generate(sp) }
+    Corpus { specs, images }
+}
+
+/// One container, checked. The corpus only has valid sizes, so a failure is a bug.
+priv fn encode(
+    sp: Spec, rgb: [u8], tuning: velvet.artwork.Etc2Tuning, sequential: bool, mut stats: velvet.artwork.Etc2Stats,
+) -> Vec<u8> needs { std.tasks.Tasks } {
+    let (w, h) = sp.format.size()
+    let mipmaps = sp.format != .Backdrop
+    let out = try {
+        if sequential {
+            velvet.artwork.build_container_tuned(rgb, w, h, mipmaps, tuning, mut stats)?
+        } else {
+            velvet.artwork.build_container_parallel(rgb, w, h, mipmaps, tuning, mut stats)?
+        }
+    } catch {
+        velvet.artwork.Etc2Error.BadDimensions { .. } | velvet.artwork.Etc2Error.LengthMismatch { .. } => []
+    }
+    assert out.len() != 0
+    out
+}
+
+/// Level-0 quality of one image: RGB PSNR and the mean squared error of every 4x4 block.
+priv struct Quality { priv psnr: f64, priv block_mse: Vec<f32> }
+
+priv fn quality(rgb: [u8], size: (u32, u32), container: [u8]) -> Quality {
+    let (w, h) = (size.0.to_u64(), size.1.to_u64())
+    let level = velvet.artwork.container_level(container, 0) ?? container[0..0]
+    let decoded = velvet.artwork.decode_level(level, size.0, size.1) ?? []
+    assert decoded.len() == rgb.len()
+    let across = (w + 3) / 4
+    let sse = Vec.filled(across * ((h + 3) / 4), 0u32)
+    let count = Vec.filled(sse.len(), 0u32)
+    let total: u64 = 0
+    for y in 0..h {
+        for x in 0..w {
+            let block = y / 4 * across + x / 4
+            for c in 0..3 {
+                let at = (y * w + x) * 3 + c
+                let d = rgb[at].to_i32() - decoded[at].to_i32()
+                sse[block] += (d * d).to_u32()
+                total += (d * d).to_u64()
+            }
+            count[block] += 3
+        }
+    }
+    let mse = total.to_f64() / (w * h * 3).to_f64()
+    Quality {
+        psnr: 10.0 * (255.0 * 255.0 / std.f64.max(mse, 0.000000001)).log10()
+        block_mse: [sse[i].to_f32() / count[i].to_f32() for i in 0..sse.len()]
+    }
+}
+
+@derive(Copy)
+priv struct Summary { priv mean: f64, priv p5: f64, priv min: f64, priv max_block: f64, priv p999_block: f64 }
+
+/// The images of `qualities` that `picks` names.
+priv fn summarize(qualities: Vec<Quality>, picks: Vec<u64>) -> Summary {
+    let psnr = sorted([qualities[i].psnr for i in picks])
+    let blocks: Vec<f64> = []
+    let sum: f64 = 0.0
+    for i in picks {
+        sum += qualities[i].psnr
+        for mse in qualities[i].block_mse { blocks.push(mse.to_f64()) }
+    }
+    blocks = sorted(move blocks)
+    let n = psnr.len()
+    // Interpolated (type 7), so that p5 of twenty images is not just the minimum.
+    let pos = 0.05 * (n - 1).to_f64()
+    let (at, frac) = (pos.floor().to_u64(), pos.fract())
+    Summary {
+        mean: sum / n.to_f64()
+        p5: psnr[at] * (1.0 - frac) + psnr[std.num.min(at + 1, n - 1)] * frac
+        min: psnr[0]
+        max_block: blocks[blocks.len() - 1]
+        p999_block: blocks[(blocks.len().to_f64() * 0.999).to_u64()]
+    }
+}
+
+priv fn sorted(move v: Vec<f64>) -> Vec<f64> {
+    v.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    v
+}
+
+priv fn median(v: Vec<f64>) -> f64 { sorted(v.clone())[v.len() / 2] }
+
+/// Median absolute deviation, as a percentage of the median.
+priv fn noise_pct(v: Vec<f64>) -> f64 {
+    let m = median(v)
+    100.0 * median([(x - m).abs() for x in v]) / m
+}
+
+/// One warm-up call, then the milliseconds of each of `reps` calls.
+priv fn samples_ms(reps: u64, f: () -> () from { f }) -> Vec<f64> {
+    f()
+    let out = Vec.with_capacity<f64>(reps)
+    for _ in 0..reps {
+        let start = std.perf.now_ns()
+        f()
+        out.push((std.perf.now_ns() - start).to_f64() / 1_000_000.0)
+    }
+    out
+}
+
+priv fn encode_corpus(corpus: Corpus, options: Options, mut stats: velvet.artwork.Etc2Stats) -> Vec<Vec<u8>> needs { std.tasks.Tasks } {
+    [
+        encode(corpus.specs[i], corpus.images[i], options.tuning, options.sequential, mut stats)
+        for i in 0..corpus.specs.len()
+    ]
+}
+
+priv fn corpus_quality(corpus: Corpus, containers: Vec<Vec<u8>>) -> Vec<Quality> {
+    [quality(corpus.images[i], corpus.specs[i].format.size(), containers[i]) for i in 0..containers.len()]
+}
+
+/// Milliseconds to encode twenty posters on `workers` threads, one image per thread.
+priv fn burst20(corpus: Corpus, options: Options, workers: u64, runs: u64) -> f64 needs { std.tasks.Tasks } {
+    let posters = [i for i in 0..corpus.specs.len() if corpus.specs[i].format == .Poster]
+    median(samples_ms(runs) {
+        let sizes = std.tasks.for_n_bounded(20, workers) { n =>
+            let i = posters[n % posters.len()]
+            let stats = velvet.artwork.Etc2Stats {}
+            encode(corpus.specs[i], corpus.images[i], options.tuning, true, mut stats).len()
+        }
+        assert sizes.len() == 20
+    })
+}
+
+/// `v` with `places` decimals.
+priv fn fixed(v: f64, places: u64) -> str {
+    let scale: u64 = 1
+    for _ in 0..places { scale *= 10 }
+    let n = (v * scale.to_f64()).round().to_u64()
+    let frac = "${n % scale}"
+    while frac.len() < places { frac = "0$frac" }
+    "${n / scale}.$frac"
+}
+
+priv fn hex(v: u64) -> str {
+    let out: Vec<u8> = []
+    out.push_hex(v, 16, .Lower)
+    out.to_str() ?? ""
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$line\n")? }
+
+priv fn metric(name: str, v: f64, places: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    say("METRIC $name=${fixed(v, places)}")?
+}
+
+priv fn parse_options(args: Vec<str>) -> Options {
+    let options = Options {
+        tuning: velvet.artwork.Etc2Tuning.DEFAULT, samples: 9,
+        sequential: false, burst: true, per_image: false, legacy: false,
+    }
+    for i in 0..args.len() {
+        match args[i] {
+            "--legacy" => {
+                options.legacy = true
+                options.tuning = velvet.artwork.Etc2Tuning.LEGACY
+            }
+            "--sequential" => options.sequential = true
+            "--no-burst" => options.burst = false
+            "--per-image" => options.per_image = true
+            "--samples" => {
+                if i + 1 < args.len() { options.samples = std.num.max(std.num.parse_u64(args[i + 1]) ?? 9, 1) }
+            }
+            _ => ()
+        }
+    }
+    if args.contains("--scalar") { options.tuning.force_scalar = true }
+    options
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let options = parse_options(std.os.args())
+    provide { std.tasks.PoolTasks } { run(options)? }
+}
+
+priv fn run(options: Options) -> u8 needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let primary = load_corpus(primary_specs())
+    let heldout = load_corpus(heldout_specs())
+    let (fp, fh) = (fnv_of(primary.images), fnv_of(heldout.images))
+    say("corpus_fnv primary=${hex(fp)} heldout=${hex(fh)}")?
+    if fp != PRIMARY_FNV || fh != HELDOUT_FNV {
+        std.sys.Stdio.eprintln("corpus drifted from the pinned fingerprints; metrics are not comparable")
+        return 2
+    }
+
+    // Quality and work, untimed.
+    let stats = velvet.artwork.Etc2Stats {}
+    let containers = encode_corpus(primary, options, mut stats)
+    let held_containers = encode_corpus(heldout, options, mut stats)
+    let qualities = corpus_quality(primary, containers)
+    let held_qualities = corpus_quality(heldout, held_containers)
+    containers.append_move(move held_containers)
+    let whole = summarize(qualities, [i for i in 0..qualities.len()])
+    let smooth = summarize(qualities, [i for i in 0..qualities.len() if primary.specs[i].arch is .Grain | .Bokeh])
+    let held = summarize(held_qualities, [i for i in 0..held_qualities.len()])
+    let fingerprint = fnv_of(containers)
+    if !options.legacy {
+        // `build_container` must give the default tuning's exact bytes, whichever encoder ran.
+        let public = encode_public(primary)
+        public.append_move(encode_public(heldout))
+        assert fnv_of(public) == fingerprint
+    }
+
+    // Per-image times, by variant.
+    let all: Vec<f64> = []
+    let posters: Vec<f64> = []
+    let landscapes: Vec<f64> = []
+    let backdrops: Vec<f64> = []
+    for i in 0..primary.specs.len() {
+        let sp = primary.specs[i]
+        let reps = if sp.format is .Backdrop { (options.samples + 1) / 2 } else { options.samples }
+        let ms = median(samples_ms(reps) {
+            let work = velvet.artwork.Etc2Stats {}
+            let _ = encode(sp, primary.images[i], options.tuning, options.sequential, mut work).len().black_box()
+        })
+        if options.per_image { say("${sp.name} ${fixed(ms, 3)} ms")? }
+        all.push(ms)
+        match sp.format {
+            .Poster => posters.push(ms)
+            .Landscape => landscapes.push(ms)
+            .Backdrop => backdrops.push(ms)
+        }
+    }
+    let passes = samples_ms(options.samples) {
+        let work = velvet.artwork.Etc2Stats {}
+        let _ = encode_corpus(primary, options, mut work).len().black_box()
+    }
+
+    metric("corpus_ms", median(passes), 2)?
+    metric("corpus_min_ms", sorted(passes.clone())[0], 2)?
+    metric("median_encode_ms", median(all), 3)?
+    metric("poster_ms", median(posters), 3)?
+    metric("landscape_ms", median(landscapes), 3)?
+    metric("backdrop_ms", median(backdrops), 3)?
+    metric("noise_pct", noise_pct(passes), 2)?
+    metric("mean_psnr_db", whole.mean, 3)?
+    metric("p5_psnr_db", whole.p5, 3)?
+    metric("min_psnr_db", whole.min, 3)?
+    metric("smooth_mean_psnr_db", smooth.mean, 3)?
+    metric("smooth_min_psnr_db", smooth.min, 3)?
+    metric("heldout_mean_psnr_db", held.mean, 3)?
+    metric("heldout_p5_psnr_db", held.p5, 3)?
+    metric("max_block_mse", whole.max_block, 2)?
+    metric("p999_block_mse", whole.p999_block, 2)?
+    metric("heldout_max_block_mse", held.max_block, 2)?
+    metric("heldout_p999_block_mse", held.p999_block, 2)?
+    if options.burst { report_burst(primary, options)? }
+    say("METRIC backend_id=${if options.tuning.force_scalar { 0u64 } else { 1 }}")?
+    say("METRIC pair_evals=${stats.pair_evals}")?
+    say("METRIC th_blocks=${stats.th_blocks}")?
+    say("METRIC container_fnv=${hex(fingerprint)}")?
+    0
+}
+
+priv fn encode_public(corpus: Corpus) -> Vec<Vec<u8>> {
+    let containers: Vec<Vec<u8>> = []
+    for i in 0..corpus.specs.len() {
+        let (w, h) = corpus.specs[i].format.size()
+        let mipmaps = corpus.specs[i].format != .Backdrop
+        containers.push(velvet.artwork.build_container(corpus.images[i], w, h, mipmaps) ?? [])
+    }
+    containers
+}
+
+priv fn report_burst(primary: Corpus, options: Options) needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let (best, best_k) = (std.f64.INFINITY, 0u64)
+    let widths: [u64; 6] = [1, 2, 3, 4, 6, 8]
+    for k in widths {
+        let ms = burst20(primary, options, k, std.num.max(options.samples, 5))
+        if ms < best {
+            best = ms
+            best_k = k
+        }
+        if k == 2 || k == 4 { metric("burst20_k${k}_ms", ms, 2)? } else { say("burst20 k=$k: ${fixed(ms, 2)} ms")? }
+    }
+    metric("burst20_best_ms", best, 2)?
+    say("METRIC burst20_best_k=$best_k")?
+}

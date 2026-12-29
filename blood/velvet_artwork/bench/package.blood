@@ -1,0 +1,9 @@
+Package {
+    name: "velvet.artwork.bench"
+    version: "0.6.0"
+    entry: "velvet.artwork.bench.main"
+    caps: [.Stdio, .Env, .Scheduler]
+    deps: [
+        Dep { name: "velvet.artwork", source: .Path { path: ".." }, caps: [] }
+    ]
+}

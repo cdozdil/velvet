@@ -1,0 +1,148 @@
+/// The mode search after the planar fit, shared by the scalar reference and the SIMD kernels.
+namespace velvet.artwork
+
+/// A block's weighted squared error: at most `16 * 10 * 255 * 255`, so `i32` never overflows.
+priv const NO_LIMIT: i32 = std.i32.MAX
+
+/// Both sub-blocks scored against one pair of base colours.
+@derive(Copy)
+priv struct PairFit {
+    priv table_0: u64
+    priv table_1: u64
+    priv err: i32
+    priv selectors: u64
+}
+
+/// A finished block and its error.
+@derive(Copy)
+priv struct BlockFit { priv bits: u64, priv err: i32 }
+
+/// One 4x4 tile, as the mode search sees it. An orientation is `flip`: the halves are left and
+/// right when `false`, top and bottom when `true`. All ties go to the earlier candidate.
+priv trait SearchTile {
+    /// In-bounds pixels, `1..=16`.
+    fn pixels(t: Self) -> i64
+
+    /// Rounded mean colours of the two halves.
+    fn means(t: Self, flip: bool) -> [[i32; 3]; 2]
+
+    /// The best modifier table and selectors for each half around bases `a` and `b`, among the
+    /// two narrowest tables or all eight. An error of `limit` or more need not be exact.
+    fn score_pair(t: Self, flip: bool, a: [i32; 3], b: [i32; 3], narrow: bool, limit: i32) -> PairFit
+
+    /// The best T or H block with an error below `limit`.
+    fn paint(t: Self, kmeans_iters: u8, limit: i32) -> Option<BlockFit>
+}
+
+@inline
+priv fn weighted_error(a: [i32; 3], b: [i32; 3]) -> i32 {
+    let (r, g, b) = (a[0] - b[0], a[1] - b[1], a[2] - b[2])
+    W_R * r * r + W_G * g * g + W_B * b * b
+}
+
+@inline
+priv fn extend_rgb4(q: [i32; 3]) -> [i32; 3] { [extend_4to8(q[0]), extend_4to8(q[1]), extend_4to8(q[2])] }
+
+@inline
+priv fn extend_rgb5(q: [i32; 3]) -> [i32; 3] { [extend_5to8(q[0]), extend_5to8(q[1]), extend_5to8(q[2])] }
+
+@inline
+priv fn quant_rgb4(c: [i32; 3]) -> [i32; 3] { [quant_4(c[0]), quant_4(c[1]), quant_4(c[2])] }
+
+@inline
+priv fn quant_rgb5(c: [i32; 3]) -> [i32; 3] { [quant_5(c[0]), quant_5(c[1]), quant_5(c[2])] }
+
+/// The delta nearest to `v` that three signed bits can hold.
+@inline
+priv fn clamp_delta(v: i32) -> i32 { std.num.clamp(v, -4, 3) }
+
+@inline
+priv fn subblock_bits(fit: PairFit, flip: bool) -> u64 {
+    fit.table_0 << 37 | fit.table_1 << 34 | bit_if(flip, 32) | fit.selectors
+}
+
+/// The only orientation worth trying, when its halves are apart by more than `margin_pct` over
+/// the other's.
+@inline
+priv fn clearer_flip(across: [[i32; 3]; 2], down: [[i32; 3]; 2], margin_pct: u32) -> Option<bool> {
+    let across = weighted_error(across[0], across[1]).to_i64()
+    let down = weighted_error(down[0], down[1]).to_i64()
+    let scale = 100 + margin_pct.to_i64()
+    if across * 100 > down * scale { .Some(false) }
+    else if down * 100 > across * scale { .Some(true) }
+    else { .None }
+}
+
+/// The best block that beats a planar fit with error `planar_err`, or `.None` to keep the plane.
+/// Each caller passes one concrete tile type, so the kernels inline into their own copy.
+@inline(always)
+priv fn search_modes<T: SearchTile>(tile: T, planar_err: i32, tuning: Etc2Tuning, mut stats: Etc2Stats) -> Option<u64> {
+    let n = tile.pixels()
+    // A plane within about 2 RMS levels per channel is visually exact.
+    if planar_err.to_i64() <= tuning.planar_exit * n { return .None }
+
+    // Near a good plane, the narrow tables still encode low-amplitude residuals such as grain.
+    let narrow = planar_err.to_i64() <= tuning.narrow_tier * n
+    let best = BlockFit { bits: 0, err: planar_err }
+    let beaten = false
+    let means = [tile.means(false), tile.means(true)]
+    let only: Option<bool> = if tuning.flip_margin_pct != 0 && !(narrow && tuning.flip_wide_only) {
+        clearer_flip(means[0], means[1], tuning.flip_margin_pct)
+    } else {
+        .None
+    }
+    let skip_after_exact = tuning.skip_individual is .Always
+        || (tuning.skip_individual is .OutsideNarrowTier && !narrow)
+    for orientation in 0..2 {
+        let flip = orientation == 1
+        if only is .Some(one) && one != flip { continue }
+        let (first, second) = (means[orientation][0], means[orientation][1])
+
+        // Differential mode: a 5-bit base and 3-bit signed deltas.
+        let base = quant_rgb5(first)
+        let other = quant_rgb5(second)
+        let want = [other[0] - base[0], other[1] - base[1], other[2] - base[2]]
+        let delta = [clamp_delta(want[0]), clamp_delta(want[1]), clamp_delta(want[2])]
+        let end = [base[0] + delta[0], base[1] + delta[1], base[2] + delta[2]]
+        // Both ends are quantized, so clamping the delta toward 0 keeps `end` in 0..=31.
+        stats.pair_evals += 1
+        let fit = tile.score_pair(flip, extend_rgb5(base), extend_rgb5(end), narrow, best.err)
+        if fit.err < best.err {
+            best = BlockFit {
+                bits: bits_at(base[0], 59) | bits_at(delta[0] & 7, 56)
+                    | bits_at(base[1], 51) | bits_at(delta[1] & 7, 48)
+                    | bits_at(base[2], 43) | bits_at(delta[2] & 7, 40)
+                    | 1 << 33 | subblock_bits(fit, flip)
+                err: fit.err
+            }
+            beaten = true
+            // Unlike the bare plane, this models texture, so it may stop at a higher error.
+            if narrow && best.err.to_i64() <= tuning.diff_exit * n { return .Some(best.bits) }
+        }
+        // Unclamped 5-bit ends are at least as fine as the 4-bit pair.
+        let exact = want[0] == delta[0] && want[1] == delta[1] && want[2] == delta[2]
+        if exact && skip_after_exact { continue }
+
+        // Individual mode: two 4-bit bases.
+        let (one, two) = (quant_rgb4(first), quant_rgb4(second))
+        stats.pair_evals += 1
+        let fit = tile.score_pair(flip, extend_rgb4(one), extend_rgb4(two), narrow, best.err)
+        if fit.err < best.err {
+            best = BlockFit {
+                bits: bits_at(one[0], 60) | bits_at(two[0], 56)
+                    | bits_at(one[1], 52) | bits_at(two[1], 48)
+                    | bits_at(one[2], 44) | bits_at(two[2], 40)
+                    | subblock_bits(fit, flip)
+                err: fit.err
+            }
+            beaten = true
+        }
+    }
+
+    // High-contrast blocks such as text and hard edges: two free colours and a distance.
+    if best.err.to_i64() > tuning.th_trigger {
+        stats.th_blocks += 1
+        if tile.paint(tuning.kmeans_iters, best.err) is .Some(fit) { return .Some(fit.bits) }
+    }
+    if beaten { .Some(best.bits) } else { .None }
+}
