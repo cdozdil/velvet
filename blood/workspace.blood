@@ -10,5 +10,11 @@ Workspace {
         "velvet_parse",
         "velvet_readahead",
         "velvet_mcp",
+        "velvet_native/crypto",
+        "velvet_native/sqlite",
+        "velvet_native/wasm",
+        "velvet_native/stream",
+        "velvet_native/killtests",
+        "velvet_store",
     ]
 }
