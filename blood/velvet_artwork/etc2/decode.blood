@@ -1,40 +1,50 @@
 /// Spec-exact ETC2 RGB8 decoding (Khronos ES 3.0 appendix C): all five block modes.
 namespace velvet.artwork
 
-@inline
+@inline(always)
+@overflow(wrap)
 priv fn clamp_u8(v: i32) -> u8 { std.num.clamp(v, 0, 255).to_u8() }
 
 /// Bits `at..at + len` of `bits`.
-@inline
+@inline(always)
+@overflow(wrap)
 priv fn field(bits: u64, at: u64, len: u64) -> i32 { ((bits >> at) & ((1 << len) - 1)).to_i32() }
 
-@inline
+@inline(always)
+@overflow(wrap)
 priv fn extend_4to8(v: i32) -> i32 { v * 17 }
 
-@inline
+@inline(always)
+@overflow(wrap)
 priv fn extend_5to8(v: i32) -> i32 { (v << 3) | (v >> 2) }
 
-@inline
+@inline(always)
+@overflow(wrap)
 priv fn extend_6to8(v: i32) -> i32 { (v << 2) | (v >> 4) }
 
-@inline
+@inline(always)
+@overflow(wrap)
 priv fn extend_7to8(v: i32) -> i32 { (v << 1) | (v >> 6) }
 
 /// A 3-bit two's complement value.
-@inline
+@inline(always)
+@overflow(wrap)
 priv fn sign_extend_3(v: i32) -> i32 { (v ^ 4) - 4 }
 
-@inline
+@inline(always)
+@overflow(wrap)
 priv fn is_5bit(v: i32) -> bool { v >= 0 && v <= 31 }
 
 /// The 2-bit selector of pixel `(x, y)`.
-@inline
+@inline(always)
+@overflow(wrap)
 priv fn selector(bits: u64, x: u64, y: u64) -> u64 {
     let bit = x * 4 + y
     ((bits >> (bit + 16)) & 1) << 1 | ((bits >> bit) & 1)
 }
 
-@inline
+@inline(always)
+@overflow(wrap)
 priv fn put_rgb(mut out: [u8; 48], pixel: u64, r: i32, g: i32, b: i32) {
     out[pixel * 3] = clamp_u8(r)
     out[pixel * 3 + 1] = clamp_u8(g)
@@ -145,7 +155,8 @@ priv fn decode_planar(bits: u64) -> [u8; 48] {
 }
 
 /// One channel of a plane through `o` at the origin, `h` at `x = 4` and `v` at `y = 4`.
-@inline
+@inline(always)
+@overflow(wrap)
 priv fn planar_at(o: i32, h: i32, v: i32, x: i32, y: i32) -> i32 {
     (x * (h - o) + y * (v - o) + 4 * o + 2) >> 2
 }

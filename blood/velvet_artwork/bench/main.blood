@@ -134,14 +134,15 @@ priv fn corpus_quality(corpus: Corpus, containers: Vec<Vec<u8>>) -> Vec<Quality>
     [quality(corpus.images[i], corpus.specs[i].format.size(), containers[i]) for i in 0..containers.len()]
 }
 
-/// Milliseconds to encode twenty posters on `workers` threads, one image per thread.
+/// Milliseconds to encode twenty posters, `workers` at a time. Unless `--sequential`, each one
+/// also spreads over the pool, like the Rust encoder's shared worker pool.
 priv fn burst20(corpus: Corpus, options: Options, workers: u64, runs: u64) -> f64 needs { std.tasks.Tasks } {
     let posters = [i for i in 0..corpus.specs.len() if corpus.specs[i].format == .Poster]
     median(samples_ms(runs) {
         let sizes = std.tasks.for_n_bounded(20, workers) { n =>
             let i = posters[n % posters.len()]
             let stats = velvet.artwork.Etc2Stats {}
-            encode(corpus.specs[i], corpus.images[i], options.tuning, true, mut stats).len()
+            encode(corpus.specs[i], corpus.images[i], options.tuning, options.sequential, mut stats).len()
         }
         assert sizes.len() == 20
     })

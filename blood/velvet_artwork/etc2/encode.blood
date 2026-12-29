@@ -15,7 +15,7 @@ priv struct Raster { priv rgb: [u8], priv width: u64, priv height: u64 }
 priv fn encode_run(level: Raster, first: u64, mut out: [u8], tuning: Etc2Tuning, mut stats: Etc2Stats) {
     let across = (level.width + 3) / 4
     let stride = level.width * 3
-    // Whole tiles in bounds; the padding bytes of the first column's loads need six pixels.
+    // Whole tiles in bounds. The first one's 16-byte loads need six pixels in a row.
     let (full_x, full_y) = (level.width / 4, level.height / 4)
     let fast = !tuning.force_scalar && level.width >= 6
     let done: u64 = 0
@@ -25,12 +25,9 @@ priv fn encode_run(level: Raster, first: u64, mut out: [u8], tuning: Etc2Tuning,
         let end = std.num.min(count, done + across - bx)
         let stop = if fast && by < full_y { std.num.min(end, done + std.num.max(full_x, bx) - bx) } else { done }
         let at = by * 4 * stride + bx * 12
-        while done < stop {
-            let skip: u64 = if at % stride == 0 { 0 } else { 4 }
-            let bits = encode_simd(load_tile(level.rgb, at, stride, skip), tuning, mut stats)
-            std.bytes.store_u64_be_slice(mut out, done * 8, bits)
-            done += 1
-            at += 12
+        if done < stop {
+            encode_tiles(level.rgb, at, stride, mut out[done * 8..stop * 8], tuning, mut stats)
+            done = stop
         }
         while done < end {
             let bits = encode_copied(level, (first + done) % across * 4, by * 4, tuning, mut stats)
@@ -55,7 +52,9 @@ priv fn encode_copied(level: Raster, x: u64, y: u64, tuning: Etc2Tuning, mut sta
     if tuning.force_scalar || tile.mask != FULL_MASK { return encode_scalar(tile, tuning, mut stats) }
     let padded = [0u8; 64]
     for i in 0..48 { padded[i / 12 * 16 + i % 12] = tile.rgb[i] }
-    encode_simd(load_tile(padded, 0, 16, 0), tuning, mut stats)
+    let bits = [0u8; 8]
+    encode_tiles(padded, 0, 16, mut bits, tuning, mut stats)
+    std.bytes.load_u64_be(bits, 0)
 }
 
 /// The levels of one container, ready to encode.

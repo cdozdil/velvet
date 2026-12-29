@@ -10,13 +10,13 @@ priv struct TileRows { priv rows: [simd<u8, 16>; 4] }
 priv const TILE_AT_0: [u8; 16] = [0, 3, 6, 9, 1, 4, 7, 10, 2, 5, 8, 11, 255, 255, 255, 255]
 priv const TILE_AT_4: [u8; 16] = [4, 7, 10, 13, 5, 8, 11, 14, 6, 9, 12, 15, 255, 255, 255, 255]
 
-/// Loads the tile whose top-left byte is `rgb[at]`. Each row's 16-byte load starts `skip` bytes
-/// earlier (0 or 4), which keeps the last tile of an image inside the buffer.
+/// Loads the tile whose top-left byte is `rgb[at]`. A row is 12 bytes and a load 16, so all but
+/// an image's first tile start 4 bytes early, which keeps its last tile inside the buffer.
 @inline(always)
 @overflow(wrap)
-priv fn load_tile(rgb: [u8], at: u64, stride: u64, skip: u64) -> TileRows {
-    let key = std.simd.u8x16.from_array(if skip == 0 { TILE_AT_0 } else { TILE_AT_4 })
-    let from = at - skip
+priv fn load_tile(rgb: [u8], at: u64, stride: u64) -> TileRows {
+    let key = std.simd.u8x16.from_array(if at < 4 { TILE_AT_0 } else { TILE_AT_4 })
+    let from = if at < 4 { at } else { at - 4 }
     TileRows { rows: [
         std.simd.u8x16.load(rgb, from).swizzle(key),
         std.simd.u8x16.load(rgb, from + stride).swizzle(key),
@@ -194,9 +194,9 @@ priv impl SearchTile for SimdTile {
         let planes = t.regroup(flip)
         if narrow && score_narrow(planes, flip, a, b) is .Some(fit) { return fit }
         let tables: u64 = if narrow { 2 } else { 8 }
-        let one = score_wide(planes, false, a, tables)
+        let one = score_wide(Pixels.half(planes, false), a, tables)
         if one.err >= limit { return PairFit { table_0: 0, table_1: 0, err: limit, selectors: 0 } }
-        let two = score_wide(planes, true, b, tables)
+        let two = score_wide(Pixels.half(planes, true), b, tables)
         PairFit {
             table_0: one.table
             table_1: two.table
@@ -378,6 +378,13 @@ priv fn Colours.shifted(c: [i32; 3], d: simd<i32, 8>) -> Colours {
     Colours.of(clamp_255_i32(splat32(c[0]) + d), clamp_255_i32(splat32(c[1]) + d), clamp_255_i32(splat32(c[2]) + d))
 }
 
+/// The colour of lane `i`, in every lane.
+@inline(always)
+priv fn Colours.repeat(q: Colours, i: u64) -> Colours {
+    let weights = Pixels { rg: q.rg, b: q.b }.repeat(i)
+    Colours { rg: weights.rg, b: weights.b, energy: splat32(q.energy.to_array()[i]) }
+}
+
 /// Weighted squared error, short of the pixels' own energy.
 @inline(always)
 @overflow(wrap)
@@ -415,8 +422,7 @@ priv struct HalfFit { priv table: u64, priv err: i32, priv low: u32, priv high: 
 /// One half against the first `tables` modifier tables. Every lane scores one table while the
 /// pixels take turns, so there is nothing to add across lanes and clipping costs nothing extra.
 @overflow(wrap)
-priv fn score_wide(planes: [simd<u8, 16>; 3], second: bool, base: [i32; 3], tables: u64) -> HalfFit {
-    let pixels = Pixels.half(planes, second)
+priv fn score_wide(pixels: Pixels, base: [i32; 3], tables: u64) -> HalfFit {
     let a = Colours.shifted(base, std.simd.i32x8.from_array(SELECTOR_MODIFIERS[0]))
     let b = Colours.shifted(base, std.simd.i32x8.from_array(SELECTOR_MODIFIERS[1]))
     let c = Colours.shifted(base, std.simd.i32x8.from_array(SELECTOR_MODIFIERS[2]))
@@ -431,11 +437,7 @@ priv fn score_wide(planes: [simd<u8, 16>; 3], second: bool, base: [i32; 3], tabl
     }
     let lanes = totals.to_array()
     let table = first_min(lanes, tables)
-    let m = MODIFIER_TABLES[table]
-    let (low, high) = select_colours([
-        Colours.shifted(base, splat32(m[0])), Colours.shifted(base, splat32(m[1])),
-        Colours.shifted(base, splat32(m[2])), Colours.shifted(base, splat32(m[3])),
-    ], pixels)
+    let (low, high) = select_colours([a.repeat(table), b.repeat(table), c.repeat(table), d.repeat(table)], pixels)
     HalfFit { table, err: pixels.energy().reduce_add() + lanes[table], low, high }
 }
 
@@ -581,13 +583,33 @@ priv fn paint_simd(planes: [simd<u8, 16>; 3], kmeans_iters: u8, limit: i32) -> O
     })
 }
 
-/// Encodes one full tile.
+/// The block for a tile whose plane is already fitted.
 @inline(always)
-priv fn encode_simd(tile: TileRows, tuning: Etc2Tuning, mut stats: Etc2Stats) -> u64 {
-    let wide = tile.widen()
-    let plane = wide.fit_plane()
+priv fn finish_tile(tile: TileRows, plane: PlaneFit, tuning: Etc2Tuning, mut stats: Etc2Stats) -> u64 {
     // The most common exit, taken before the search needs its channel planes.
     if plane.err.to_i64() <= tuning.planar_exit * 16 { return pack_planar(plane.planar()) }
+    let wide = tile.widen()
     let search = SimdTile { planes: tile.planes(), top: wide.top, columns: wide.columns }
     search_modes(search, plane.err, tuning, mut stats) ?? pack_planar(plane.planar())
+}
+
+/// Tiles fitted together. Whether a plane is good enough is hard to predict, so a batch settles
+/// all its planes before the first such branch: their latencies overlap, and a wrong guess about
+/// one tile does not throw away the next one's fit.
+priv const BATCH: u64 = 8
+
+/// Encodes `out.len() / 8` adjacent full tiles, the first at byte `at` of `rgb`.
+priv fn encode_tiles(rgb: [u8], at: u64, stride: u64, mut out: [u8], tuning: Etc2Tuning, mut stats: Etc2Stats) {
+    let count = out.len() / 8
+    let fits = [PlaneFit { oh: splat32(0), v: splat32(0), err: 0 }; 8]
+    let done: u64 = 0
+    while done < count {
+        let batch = std.num.min(count - done, BATCH)
+        for i in 0..batch { fits[i] = load_tile(rgb, at + (done + i) * 12, stride).widen().fit_plane() }
+        for i in 0..batch {
+            let tile = load_tile(rgb, at + (done + i) * 12, stride)
+            std.bytes.store_u64_be_slice(mut out, (done + i) * 8, finish_tile(tile, fits[i], tuning, mut stats))
+        }
+        done += batch
+    }
 }

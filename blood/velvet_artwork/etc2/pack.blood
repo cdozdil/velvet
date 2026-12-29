@@ -3,20 +3,25 @@
 namespace velvet.artwork
 
 /// `v` in `0..=255` rounded to `0..=levels`, for `levels` of 15, 31, 63 or 127.
-@inline
+@inline(always)
+@overflow(wrap)
 priv fn quant(v: i32, levels: i32) -> i32 { (std.num.clamp(v, 0, 255) * levels + 128) / 255 }
 
-@inline
+@inline(always)
+@overflow(wrap)
 priv fn quant_4(v: i32) -> i32 { quant(v, 15) }
 
-@inline
+@inline(always)
+@overflow(wrap)
 priv fn quant_5(v: i32) -> i32 { quant(v, 31) }
 
 /// `v` shifted to bit `at` of a block. `v` must not be negative.
-@inline
+@inline(always)
+@overflow(wrap)
 priv fn bits_at(v: i32, at: u64) -> u64 { v.to_u64() << at }
 
-@inline
+@inline(always)
+@overflow(wrap)
 priv fn bit_if(cond: bool, at: u64) -> u64 { if cond { 1 << at } else { 0 } }
 
 /// Quantized planar endpoints: `R6 G7 B6` at the origin, at `x = 4` and at `y = 4`.
@@ -24,6 +29,7 @@ priv fn bit_if(cond: bool, at: u64) -> u64 { if cond { 1 << at } else { 0 } }
 priv struct Planar { priv o: [i32; 3], priv h: [i32; 3], priv v: [i32; 3] }
 
 /// Planar block: `B + dB` must overflow `0..=31` while `R + dR` and `G + dG` stay inside.
+@overflow(wrap)
 priv fn pack_planar(p: Planar) -> u64 {
     let (r, g, b) = (p.o[0], p.o[1], p.o[2])
     let fields = bits_at(r, 57)
@@ -44,12 +50,14 @@ priv fn pack_planar(p: Planar) -> u64 {
 
 /// Bits that push a 5-bit base plus its 3-bit signed delta outside `0..=31`, given the two low
 /// bits of each: base bits 2..=4 set from `base_at`, or the delta's sign bit at `sign_at`.
-@inline
+@inline(always)
+@overflow(wrap)
 priv fn force_overflow(base_low: i32, delta_low: i32, base_at: u64, sign_at: u64) -> u64 {
     if base_low + delta_low < 4 { 1u64 << sign_at } else { 7 << base_at }
 }
 
 /// T-mode block, signalled by an overflowing `R + dR`.
+@overflow(wrap)
 priv fn pack_t(one: [i32; 3], two: [i32; 3], distance: u64, selectors: u64) -> u64 {
     let (r_high, r_low) = (one[0] >> 2, one[0] & 3)
     force_overflow(r_high, r_low, 61, 58)
@@ -60,6 +68,7 @@ priv fn pack_t(one: [i32; 3], two: [i32; 3], distance: u64, selectors: u64) -> u
 }
 
 /// H-mode block, signalled by an overflowing `G + dG`; `R + dR` must stay in range.
+@overflow(wrap)
 priv fn pack_h(one: [i32; 3], two: [i32; 3], distance: u64, selectors: u64) -> u64 {
     let g_high = one[1] >> 1
     let g_low = (one[1] & 1) << 1 | one[2] >> 3

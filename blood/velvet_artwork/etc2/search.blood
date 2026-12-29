@@ -34,36 +34,44 @@ priv trait SearchTile {
     fn paint(t: Self, kmeans_iters: u8, limit: i32) -> Option<BlockFit>
 }
 
-@inline
+@inline(always)
+@overflow(wrap)
 priv fn weighted_error(a: [i32; 3], b: [i32; 3]) -> i32 {
     let (r, g, b) = (a[0] - b[0], a[1] - b[1], a[2] - b[2])
     W_R * r * r + W_G * g * g + W_B * b * b
 }
 
-@inline
+@inline(always)
+@overflow(wrap)
 priv fn extend_rgb4(q: [i32; 3]) -> [i32; 3] { [extend_4to8(q[0]), extend_4to8(q[1]), extend_4to8(q[2])] }
 
-@inline
+@inline(always)
+@overflow(wrap)
 priv fn extend_rgb5(q: [i32; 3]) -> [i32; 3] { [extend_5to8(q[0]), extend_5to8(q[1]), extend_5to8(q[2])] }
 
-@inline
+@inline(always)
+@overflow(wrap)
 priv fn quant_rgb4(c: [i32; 3]) -> [i32; 3] { [quant_4(c[0]), quant_4(c[1]), quant_4(c[2])] }
 
-@inline
+@inline(always)
+@overflow(wrap)
 priv fn quant_rgb5(c: [i32; 3]) -> [i32; 3] { [quant_5(c[0]), quant_5(c[1]), quant_5(c[2])] }
 
 /// The delta nearest to `v` that three signed bits can hold.
-@inline
+@inline(always)
+@overflow(wrap)
 priv fn clamp_delta(v: i32) -> i32 { std.num.clamp(v, -4, 3) }
 
-@inline
+@inline(always)
+@overflow(wrap)
 priv fn subblock_bits(fit: PairFit, flip: bool) -> u64 {
     fit.table_0 << 37 | fit.table_1 << 34 | bit_if(flip, 32) | fit.selectors
 }
 
 /// The only orientation worth trying, when its halves are apart by more than `margin_pct` over
 /// the other's.
-@inline
+@inline(always)
+@overflow(wrap)
 priv fn clearer_flip(across: [[i32; 3]; 2], down: [[i32; 3]; 2], margin_pct: u32) -> Option<bool> {
     let across = weighted_error(across[0], across[1]).to_i64()
     let down = weighted_error(down[0], down[1]).to_i64()
@@ -76,6 +84,7 @@ priv fn clearer_flip(across: [[i32; 3]; 2], down: [[i32; 3]; 2], margin_pct: u32
 /// The best block that beats a planar fit with error `planar_err`, or `.None` to keep the plane.
 /// Each caller passes one concrete tile type, so the kernels inline into their own copy.
 @inline(always)
+@overflow(wrap)
 priv fn search_modes<T: SearchTile>(tile: T, planar_err: i32, tuning: Etc2Tuning, mut stats: Etc2Stats) -> Option<u64> {
     let n = tile.pixels()
     // A plane within about 2 RMS levels per channel is visually exact.
