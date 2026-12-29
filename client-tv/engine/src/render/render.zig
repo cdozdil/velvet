@@ -154,7 +154,7 @@ pub const CardInstance = extern struct {
     light: [4]f32,
     accent: [3]f32,
     decor: [4]f32,
-    texture: [2]f32, // slot, watched badge
+    texture: [2]f32, // slot, marks (1 watched + 2 saved)
 };
 
 const CardTexEntry = struct {
@@ -982,7 +982,7 @@ pub const GlesRenderer = struct {
             .light = .{ card.luminance, card.halo, if (breathing) 1.0 else 0.0, scrim },
             .accent = .{ card.focus_rgb.r, card.focus_rgb.g, card.focus_rgb.b },
             .decor = .{ card.progress, if (card.hairline) 1.0 else 0.0, card.bar_inset, card.alpha },
-            .texture = .{ @floatFromInt(slot), if (card.watched) 1.0 else 0.0 },
+            .texture = .{ @floatFromInt(slot), @as(f32, if (card.watched) 1.0 else 0.0) + @as(f32, if (card.saved) 2.0 else 0.0) },
         };
 
         // Pre-reserve before queueing so an OOM can never desync `card_draw_cursor` from `PassRun`.

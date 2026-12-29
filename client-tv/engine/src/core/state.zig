@@ -1016,6 +1016,8 @@ pub const DetailFrame = struct {
     action_idx: usize,
     conns: [types.MAX_DETAIL_CONNECTIONS]types.ConnectionRef,
     conn_count: usize,
+    cast_buf: [256]u8,
+    cast_len: usize,
     conn_idx: usize,
     conn_return_action: usize,
     trailer_muted: bool,
@@ -1089,6 +1091,9 @@ pub const AppState = struct {
     /// Connection Strip (Wave 3A): up to four `DIRECTED BY / MUSIC BY / STUDIO / PART OF` slots.
     detail_conns: [types.MAX_DETAIL_CONNECTIONS]types.ConnectionRef = undefined,
     detail_conn_count: usize = 0,
+    /// `Tom Holland, Zendaya`: the open Detail's first-billed actors.
+    detail_cast_buf: [256]u8 = undefined,
+    detail_cast_len: usize = 0,
     detail_conn_idx: usize = 0,
     /// The action button Up returns to from the strip.
     detail_conn_return_action: usize = 0,
@@ -6916,6 +6921,7 @@ pub const AppState = struct {
     fn beginDetailConnections(self: *AppState) void {
         self.detail_conn_count = 0;
         self.detail_conn_idx = 0;
+        self.detail_cast_len = 0;
         self.detail_conn_return_action = 0;
         self.detail_conns_want = true;
     }
@@ -6960,6 +6966,8 @@ pub const AppState = struct {
         const payload = try json_parse.parseConnectionsPayload(self.allocator, json_bytes);
         const item = if (self.detail_item) |*d| d else return;
         if (!mediaIdsMatch(item.id, payload.mediaId())) return;
+        self.detail_cast_buf = payload.cast_buf;
+        self.detail_cast_len = payload.cast_len;
         var n: usize = 0;
         for (payload.slice()) |c| {
             if (c.titles < MIN_CONNECTION_TITLES) continue;
@@ -6974,6 +6982,10 @@ pub const AppState = struct {
         } else if (self.detail_conn_idx >= n) {
             self.detail_conn_idx = n - 1;
         }
+    }
+
+    pub fn detailCast(self: *const AppState) []const u8 {
+        return self.detail_cast_buf[0..self.detail_cast_len];
     }
 
     pub fn detailConnections(self: *const AppState) []const types.ConnectionRef {
@@ -7029,6 +7041,8 @@ pub const AppState = struct {
             .action_idx = self.detail_action_idx,
             .conns = self.detail_conns,
             .conn_count = self.detail_conn_count,
+            .cast_buf = self.detail_cast_buf,
+            .cast_len = self.detail_cast_len,
             .conn_idx = idx,
             .conn_return_action = self.detail_conn_return_action,
             .trailer_muted = self.trailer_muted,
@@ -7392,6 +7406,8 @@ pub const AppState = struct {
         self.detail_action_idx = f.action_idx;
         self.detail_conns = f.conns;
         self.detail_conn_count = f.conn_count;
+        self.detail_cast_buf = f.cast_buf;
+        self.detail_cast_len = f.cast_len;
         self.detail_conn_idx = @min(f.conn_idx, f.conn_count -| 1);
         self.detail_conn_return_action = f.conn_return_action;
         self.trailer_muted = f.trailer_muted;

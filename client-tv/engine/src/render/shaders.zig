@@ -344,7 +344,7 @@ const CARD_VARYINGS =
     \\flat VARYING mediump vec3 vAccent;
     \\flat VARYING highp vec4 vDecor;
     \\flat VARYING mediump int vTexture;
-    \\flat VARYING mediump float vWatched;
+    \\flat VARYING mediump float vMarks;
     \\
 ;
 
@@ -354,7 +354,7 @@ pub const MEDIA_CARD_VERT_SRC = "#version 300 es\nprecision highp float;\n#defin
     \\layout(location=2) in vec4 aLight;    // luminance, halo, breathing enabled, scrim
     \\layout(location=3) in vec3 aAccent;
     \\layout(location=4) in vec4 aDecor;    // progress, hairline, inset, alpha
-    \\layout(location=5) in vec2 aTexture;  // texture slot, watched badge
+    \\layout(location=5) in vec2 aTexture;  // texture slot, marks (1 watched + 2 saved)
     \\uniform vec2 uVirtualRes;
     \\uniform float uHaloBreath;
     \\const vec2 CORNER[6] = vec2[](vec2(0,0), vec2(1,0), vec2(1,1), vec2(0,0), vec2(1,1), vec2(0,1));
@@ -367,7 +367,7 @@ pub const MEDIA_CARD_VERT_SRC = "#version 300 es\nprecision highp float;\n#defin
     \\    vAccent = aAccent;
     \\    vDecor = aDecor;
     \\    vTexture = int(aTexture.x);
-    \\    vWatched = aTexture.y;
+    \\    vMarks = aTexture.y;
     \\}
 ;
 
@@ -479,7 +479,7 @@ fn mediaCardFragSrc(comptime spoiler_blur: bool) []const u8 {
         \\
         \\    // Quiet "seen it" mark, top-right: obsidian disc, faint ivory rim, ivory check
         \\    // (the same vocabulary as the Seasons & Episodes watched check).
-        \\    if (vWatched > 0.5) {
+        \\    if (abs(vMarks - 1.0) < 0.5 || vMarks > 2.5) {
         \\        float br = 13.0;
         \\        highp vec2 q = local - vec2(uBoxSize.x - 12.0 - br, 12.0 + br);
         \\        float dd = length(q) - br;
@@ -490,6 +490,17 @@ fn mediaCardFragSrc(comptime spoiler_blur: bool) []const u8 {
         \\        float dc = min(sdSeg(q, vec2(-5.2, 0.4), vec2(-1.6, 4.0)), sdSeg(q, vec2(-1.6, 4.0), vec2(5.4, -3.6)));
         \\        float tick = 1.0 - smoothstep(0.55, 1.45, dc);
         \\        rgb = mix(rgb, INK, tick * disc * 0.92);
+        \\    }
+        \\
+        \\    // Saved: the same disc top-left, with a Quiet Champagne bookmark.
+        \\    if (vMarks > 1.5) {
+        \\        highp vec2 q = local - vec2(25.0);
+        \\        float dd = length(q) - 13.0;
+        \\        float disc = 1.0 - smoothstep(-0.7, 0.7, dd);
+        \\        rgb = mix(rgb, CANVAS, disc * 0.78);
+        \\        rgb = mix(rgb, INK, (1.0 - smoothstep(0.35, 1.05, abs(dd + 0.6))) * 0.22);
+        \\        float bm = max(max(abs(q.x) - 4.5, abs(q.y) - 6.5), (q.y - 2.5 - abs(q.x) * 0.9) * 0.743);
+        \\        rgb = mix(rgb, LAMP, 1.0 - smoothstep(-0.5, 0.5, bm));
         \\    }
         \\
         \\    vec4 col = vec4(rgb, cardMask);
@@ -1255,7 +1266,7 @@ fn liteCardFragSrc(comptime sample: []const u8) []const u8 {
         \\flat in vec3 vShape;   // half size, radius
         \\flat in vec4 vLight;   // luminance, halo, unused, scrim
         \\flat in vec4 vDecor;   // progress, hairline, inset, alpha
-        \\flat in vec2 vTexture; // slot, watched
+        \\flat in vec2 vTexture; // slot, marks (1 watched + 2 saved)
         \\out vec4 fragColor;
         \\const vec3 INK = vec3(242.0, 239.0, 234.0) / 255.0;
         \\const vec3 LAMP = vec3(233.0, 218.0, 187.0) / 255.0;
@@ -1298,7 +1309,7 @@ fn liteCardFragSrc(comptime sample: []const u8) []const u8 {
         \\        float done = clamp(half_w * (2.0 * vDecor.x - 1.0) - vPos.x + 0.5, 0.0, 1.0);
         \\        rgb = mix(rgb, mix(mix(rgb * 0.35, INK, 0.16), LAMP, done), bar * mix(0.82, 1.0, done));
         \\    }
-        \\    if (vTexture.y > 0.5) {
+        \\    if (abs(vTexture.y - 1.0) < 0.5 || vTexture.y > 2.5) {
         \\        vec2 c = vPos - vec2(vShape.x - 25.0, 25.0 - vShape.y);
         \\        float r = length(c) - 13.0;
         \\        if (r < 1.0) {
@@ -1307,6 +1318,16 @@ fn liteCardFragSrc(comptime sample: []const u8) []const u8 {
         \\            rgb = mix(rgb, INK, clamp(1.5 - abs(r + 0.6), 0.0, 1.0) * 0.22);
         \\            float tick = min(segment(c, vec2(-5.2, 0.4), vec2(-1.6, 4.0)), segment(c, vec2(-1.6, 4.0), vec2(5.4, -3.6)));
         \\            rgb = mix(rgb, INK, clamp(1.5 - tick, 0.0, 1.0) * disc * 0.92);
+        \\        }
+        \\    }
+        \\    if (vTexture.y > 1.5) {
+        \\        vec2 c = vPos + vShape.xy - 25.0;
+        \\        float r = length(c) - 13.0;
+        \\        if (r < 1.0) {
+        \\            rgb = mix(rgb, CANVAS, clamp(0.5 - r, 0.0, 1.0) * 0.78);
+        \\            rgb = mix(rgb, INK, clamp(1.5 - abs(r + 0.6), 0.0, 1.0) * 0.22);
+        \\            float bm = max(max(abs(c.x) - 4.5, abs(c.y) - 6.5), (c.y - 2.5 - abs(c.x) * 0.9) * 0.743);
+        \\            rgb = mix(rgb, LAMP, clamp(0.5 - bm, 0.0, 1.0));
         \\        }
         \\    }
         \\    vec4 col = vec4(rgb, mask);

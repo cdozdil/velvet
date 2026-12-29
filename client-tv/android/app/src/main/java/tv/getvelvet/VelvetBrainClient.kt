@@ -1071,6 +1071,12 @@ class VelvetBrainClient(
         execute(api, Request.Builder().url(url).build(), parse = ::JSONArray, done = done)
     }
 
+    /** Names of the first-billed actors of one title. */
+    fun fetchMediaCast(mediaId: String, done: (Result<JSONArray>) -> Unit) {
+        val url = apiUrl("media", mediaId, "cast") ?: return done(Result.failure(IOException("Bad brain URL")))
+        execute(api, Request.Builder().url(url).build(), parse = ::JSONArray, done = done)
+    }
+
     /**
      * `ConnectionWall` for `kind`/`id` (`person` + `tmdb:person:137427`). [localOnly] answers from
      * the brain's own graph for the first paint; the full answer adds provider titles.

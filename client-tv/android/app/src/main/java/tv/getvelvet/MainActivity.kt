@@ -419,6 +419,7 @@ class MainActivity :
     private var streamStatsFor: String? = null
     private var streamStatsAt = 0L
     private var streamStatsPending = false
+    private var streamStatsMisses = 0
     private var clockMinute = 0L
 
     /** Playback info (contract §1): chapters of the playing item, for movies and episodes. */
@@ -3503,10 +3504,15 @@ class MainActivity :
                     read()
                     return@fetchMediaConnections
                 }
-                result.onSuccess { list ->
-                    engine?.setConnectionsJson(
-                        JSONObject().put("media_id", mediaId).put("connections", list).toString(),
-                    )
+                val payload = JSONObject().put("media_id", mediaId).put("connections", result.getOrNull() ?: JSONArray())
+                if (result.isSuccess) engine?.setConnectionsJson(payload.toString())
+                // After the connections: both come from the same credits, which the Brain has cached by now.
+                brain.fetchMediaCast(mediaId) { cast ->
+                    val names = cast.getOrNull() ?: return@fetchMediaCast
+                    if (owner !== brain.viewer || saved != brain.savedRevision) return@fetchMediaCast
+                    val line = (0 until names.length()).map { TrackCatalog.sanitizeForEngine(names.optString(it)) }
+                        .filter { it.isNotBlank() }.joinToString(", ")
+                    engine?.setConnectionsJson(payload.put("cast", line).toString())
                 }
             }
         }
@@ -7539,13 +7545,20 @@ class MainActivity :
         scheduleTicker(snapshot.mode, osdVisible)
     }
 
-    /** Asks for the torrent's numbers every two seconds while someone can see them. */
+    /** Asks for the torrent's numbers every two seconds while someone can see them, rarely once a source has none. */
     private fun pollStreamStats(playbackId: String?, now: Long) {
-        if (playbackId.isNullOrBlank() || streamStatsPending || now - streamStatsAt < STREAM_STATS_MS) return
+        if (playbackId.isNullOrBlank() || streamStatsPending) return
+        val silent = playbackId == streamStatsFor && streamStatsMisses >= STREAM_STATS_MAX_MISSES
+        if (now - streamStatsAt < if (silent) STREAM_STATS_SILENT_MS else STREAM_STATS_MS) return
         streamStatsAt = now
         streamStatsPending = true
         brain.fetchStreamStats(playbackId) { result ->
             streamStatsPending = false
+            streamStatsMisses = when {
+                result.isSuccess -> 0
+                playbackId == streamStatsFor -> streamStatsMisses + 1
+                else -> 1
+            }
             streamStatsFor = playbackId
             streamStats = result.getOrNull()?.let(PlaybackInfoPayloads::streamStats)
         }
@@ -7739,6 +7752,9 @@ class MainActivity :
         private const val TRAILER_TICK_MS = 1_000L
         private const val IDLE_TICK_MS = 10_000L
         private const val STREAM_STATS_MS = 2_000L
+        private const val STREAM_STATS_MAX_MISSES = 5
+        // Not a full stop: a slow torrent can take minutes to open.
+        private const val STREAM_STATS_SILENT_MS = 30_000L
         private const val OSD_MS = 4_000L
         private const val NOTICE_MS = 3_000L
         private const val PROGRESS_INTERVAL_MS = 15_000L

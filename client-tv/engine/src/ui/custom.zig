@@ -123,6 +123,8 @@ pub const MediaCard = struct {
     title_caption: bool = false,
     /// Quiet top-right check: the title is watched (movie finished / show caught up).
     watched: bool = false,
+    /// Quiet top-left bookmark: the title is in Saved.
+    saved: bool = false,
     /// Spoiler veil: heavy GPU Gaussian blur on unwatched episode thumbnails.
     blur: bool = false,
 };

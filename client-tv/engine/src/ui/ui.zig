@@ -1273,6 +1273,8 @@ pub const VelvetUi = struct {
     fn posterCardElem(app: *const core.AppState, item: *const core.MediaItem, idx: usize, cols: usize, art_key: []const u8, fallback_px: u16, progress: f32) custom.CustomElement {
         var card = mediaCardElem(app, item, idx, cols, art_key, false, fallback_px, 0.0, progress);
         card.payload.media_card.watched = item.watched;
+        // Everything in the Saved section is saved, so the mark would say nothing there.
+        card.payload.media_card.saved = item.saved and app.section != .saved;
         if (item.needsPosterCaption()) {
             card.payload.media_card.title_caption = true;
             card.payload.media_card.bottom_scrim = POSTER_CAPTION_SCRIM;
@@ -3954,9 +3956,18 @@ pub const VelvetUi = struct {
         space(1, if (is_dense) 16 else 24);
         self.buildMetaLine(app, item, theme.SIZE_BUTTON, true);
         space(1, if (is_dense) 12 else 14);
-        const syn_lines: usize = if (with_radar) 2 else if (is_dense) 3 else 4;
-        open(.{ .layout = .{ .sizing = fixed(left_w, if (with_radar) 68 else if (is_dense) 102 else 136) }, .clip = .{ .vertical = true } });
-        textWrap(self.clampLines(item.overview, theme.FONT_REGULAR, theme.SIZE_BODY, left_w, syn_lines), theme.FONT_REGULAR, theme.SIZE_BODY, theme.COLOR_BODY, 33);
+        // The synopsis takes what the rest of the 830px column leaves. While history is being removed the
+        // vanished "From Beginning" still counts, so the text above the focused button keeps its length.
+        const saved_resume = if (app.detail_history_saved_progress) |sp| (!sp.watched and sp.percent >= 1.0) else false;
+        const lost_resume = app.detail_history_state != .idle and !item.hasResume() and saved_resume;
+        const fit_rows: f32 = @floatFromInt((grid_count + @intFromBool(lost_resume) + 1) / 2);
+        const top_h: f32 = if (with_radar) 162 else if (is_dense) 198 else 222;
+        const status_h: f32 = if (item.hasResume() or lost_resume) 70 else if (item.isWatched() or app.detail_history_state != .idle) 52 else 0;
+        const spare = 830.0 - top_h - status_h - 30.0 - fit_rows * 76.0 - (if (has_remove) @as(f32, 132) else 0) - 52.0;
+        const syn_min: f32 = if (with_radar) 2 else if (is_dense) 3 else 4;
+        const syn_lines = std.math.clamp(@floor(spare / 34.0), syn_min, 8.0);
+        open(.{ .layout = .{ .sizing = .{ .width = clay_wrap.sizingFixed(left_w), .height = clay_wrap.sizingFit() } } });
+        textWrap(self.clampLines(item.overview, theme.FONT_REGULAR, theme.SIZE_BODY, left_w, @intFromFloat(syn_lines)), theme.FONT_REGULAR, theme.SIZE_BODY, theme.COLOR_BODY, 33);
         close();
 
         if (app.detail_history_state == .removed or app.detail_history_state == .restoring) {
@@ -4156,6 +4167,13 @@ pub const VelvetUi = struct {
         }
         close();
 
+        if (app.detailCast().len > 0) {
+            openAbs(r[0], r[1] + r[3] + 84, r[2], 30, 10, clay.CLAY_LEFT_TO_RIGHT, 10);
+            text("Starring", theme.FONT_REGULAR, theme.SIZE_BODY, theme.COLOR_PEWTER, 30);
+            text(self.clampLines(app.detailCast(), theme.FONT_REGULAR, theme.SIZE_BODY, r[2] - 100, 1), theme.FONT_REGULAR, theme.SIZE_BODY, theme.COLOR_BODY, 30);
+            close();
+        }
+
         self.buildConnectionStrip(app, item);
 
         const ok_hint: []const u8 = if (app.focus_zone == .detail_connections)
@@ -4182,7 +4200,7 @@ pub const VelvetUi = struct {
         }
     }
 
-    /// Connection Strip: up to four slots in the band under the trailer stage (x=750, y=880,
+    /// Connection Strip: up to four slots in the band under the trailer stage (x=750, y=880, or 896 under a cast line,
     /// w=1080). Micro-caps role in Pewter over the name in Newsreader 30 (Stone at rest, Ivory
     /// focused). Words only, no headshots.
     fn buildConnectionStrip(self: *VelvetUi, app: *const core.AppState, item: *const core.MediaItem) void {
@@ -4190,7 +4208,7 @@ pub const VelvetUi = struct {
         const conns = app.detailConnections();
         if (conns.len == 0) return;
         const band_x: f32 = 750.0;
-        const band_y: f32 = 880.0;
+        const band_y: f32 = if (app.detailCast().len > 0) 896.0 else 880.0;
         const band_w: f32 = 1080.0;
         const gap: f32 = 48.0;
         const slot_w = (band_w - gap * @as(f32, @floatFromInt(conns.len - 1))) / @as(f32, @floatFromInt(conns.len));

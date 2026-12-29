@@ -548,8 +548,17 @@ struct CrewMember {
     job: String,
 }
 
+/// TMDb lists the cast in billing order.
+#[derive(Debug, Default, Deserialize)]
+struct CastMember {
+    #[serde(default)]
+    name: String,
+}
+
 #[derive(Debug, Default, Deserialize)]
 struct Credits {
+    #[serde(default)]
+    cast: Vec<CastMember>,
     #[serde(default)]
     crew: Vec<CrewMember>,
 }
@@ -574,6 +583,8 @@ struct AggregateCrew {
 
 #[derive(Debug, Default, Deserialize)]
 struct AggregateCredits {
+    #[serde(default)]
+    cast: Vec<CastMember>,
     #[serde(default)]
     crew: Vec<AggregateCrew>,
 }
@@ -1394,6 +1405,30 @@ pub async fn media_connections(state: &Arc<BrainState>, media_id: &str) -> Vec<W
     }
     append_similar(&mut connections, chip);
     connections
+}
+
+/// The first-billed actors, from the credits the title's graph fetch already caches.
+pub async fn media_cast(state: &BrainState, media_id: &str) -> Vec<String> {
+    let (prefix, raw) = media_id.split_once(':').unwrap_or(("", media_id));
+    let Some(id) = raw.parse::<u64>().ok().filter(|n| *n > 0) else {
+        return Vec::new();
+    };
+    let cast = match prefix {
+        "movie" => fetch_movie_graph(state, id).await.map(|g| g.credits.cast),
+        "series" | "tv" | "show" => fetch_tv_graph(state, id)
+            .await
+            .map(|g| g.aggregate_credits.cast),
+        _ => None,
+    };
+    first_billed(cast.unwrap_or_default())
+}
+
+fn first_billed(cast: Vec<CastMember>) -> Vec<String> {
+    cast.into_iter()
+        .map(|c| c.name.trim().to_string())
+        .filter(|name| !name.is_empty())
+        .take(5)
+        .collect()
 }
 
 /// Connections already in the graph (no provider calls), plus a background
@@ -2397,7 +2432,8 @@ mod tests {
             "poster_path":"/p.jpg","backdrop_path":"/b.jpg","genres":[{"id":878,"name":"Science Fiction"}],
             "production_companies":[{"id":923,"name":"Legendary Pictures"},{"id":1,"name":"Other"}],
             "belongs_to_collection":{"id":726871,"name":"Dune Collection"},
-            "credits":{"crew":[
+            "credits":{"cast":[{"id":1190668,"name":"Timothée Chalamet","order":0},{"id":2,"name":" "},
+              {"id":505710,"name":"Zendaya","order":1}],"crew":[
               {"id":137427,"name":"Denis Villeneuve","job":"Director"},
               {"id":137427,"name":"Denis Villeneuve","job":"Screenplay"},
               {"id":947,"name":"Hans Zimmer","job":"Original Music Composer"},
@@ -2432,6 +2468,7 @@ mod tests {
         );
         assert_eq!(touched.len(), 5);
         assert_eq!(g.director().as_deref(), Some("Denis Villeneuve"));
+        assert_eq!(first_billed(g.credits.cast), ["Timothée Chalamet", "Zendaya"]);
     }
 
     #[test]

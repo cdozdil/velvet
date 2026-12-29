@@ -231,6 +231,7 @@ pub fn create_router(state: Arc<BrainState>) -> Router {
         )
         .route("/api/v1/media/{id}", get(media_detail))
         .route("/api/v1/media/{id}/connections", get(media_connections))
+        .route("/api/v1/media/{id}/cast", get(media_cast))
         .route("/api/v1/streams/resolve", post(resolve_stream))
         .route(
             "/api/v1/streams/play",
@@ -1330,6 +1331,18 @@ async fn media_connections(
     Ok(Json(
         crate::connections::media_connections(&state, &id).await,
     ))
+}
+
+/// Names of the first-billed actors; empty when the provider lists none.
+async fn media_cast(
+    State(state): State<Arc<BrainState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<Vec<String>>, ApiError> {
+    if id.trim().is_empty() || id.len() > 256 {
+        return Err(api_error(StatusCode::BAD_REQUEST, "invalid media id"));
+    }
+    state.check_media(&id).await?;
+    Ok(Json(crate::connections::media_cast(&state, &id).await))
 }
 
 async fn anime_discovery(
