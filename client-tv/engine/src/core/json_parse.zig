@@ -316,6 +316,8 @@ pub const ConnectionsPayload = struct {
     count: usize = 0,
     cast_buf: [256]u8 = undefined,
     cast_len: usize = 0,
+    scores_buf: [96]u8 = undefined,
+    scores_len: usize = 0,
 
     pub fn mediaId(self: *const ConnectionsPayload) []const u8 {
         return self.media_id_buf[0..self.media_id_len];
@@ -326,14 +328,14 @@ pub const ConnectionsPayload = struct {
     }
 };
 
-/// `GET /api/v1/media/{id}/connections`, wrapped by the shell as `{media_id, connections, cast?}`.
+/// `GET /api/v1/media/{id}/connections`, wrapped by the shell as `{media_id, connections, cast?, scores?}`.
 pub fn parseConnectionsPayload(a: Allocator, bytes: []const u8) !ConnectionsPayload {
     var r = try start(a, bytes, error.InvalidConnectionsPayload);
     var out = ConnectionsPayload{};
     var id: wire.String = .{};
     var obj = Object{};
     defer obj.deinit(a);
-    while (try r.field(enum { media_id, connections, cast }, &obj)) |key| switch (key) {
+    while (try r.field(enum { media_id, connections, cast, scores }, &obj)) |key| switch (key) {
         .media_id => id = try r.text(),
         .connections => out.count = try readConnections(&r, &out.items),
         .cast => {
@@ -341,6 +343,13 @@ pub fn parseConnectionsPayload(a: Allocator, bytes: []const u8) !ConnectionsPayl
             if (names.len <= out.cast_buf.len) {
                 names.copy(out.cast_buf[0..names.len]);
                 out.cast_len = names.len;
+            }
+        },
+        .scores => {
+            const line = try r.text();
+            if (line.len <= out.scores_buf.len) {
+                line.copy(out.scores_buf[0..line.len]);
+                out.scores_len = line.len;
             }
         },
     };

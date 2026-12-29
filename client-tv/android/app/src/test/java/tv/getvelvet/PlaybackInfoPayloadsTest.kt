@@ -11,6 +11,17 @@ class PlaybackInfoPayloadsTest {
         MkvChapterReader.Chapter(startSecs = start, titles = titles.toList(), depth = depth)
 
     @Test
+    fun scoresShowTheThreeBestKnownSources() {
+        val items = """{"source":"rt_critics","value":91.0},{"source":"letterboxd","value":3.9},
+            {"source":"ebert","value":3.0},{"source":"imdb","value":7.84}"""
+        assertEquals(
+            "IMDb 7.8 · RT 91% · Letterboxd 3.9",
+            PlaybackInfoPayloads.scores(org.json.JSONObject("""{"scores":{"items":[$items]}}""")),
+        )
+        assertEquals("", PlaybackInfoPayloads.scores(org.json.JSONObject("""{"scores_configured":false}""")))
+    }
+
+    @Test
     fun streamStatsReadAsOneShortLine() {
         val stats = org.json.JSONObject(
             """{"download_speed":4200000.0,"active_peers":12,"total_peers":48,"seeders":6,"buffered_bytes":180500000}""",

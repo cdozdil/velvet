@@ -3963,7 +3963,7 @@ pub const VelvetUi = struct {
         const fit_rows: f32 = @floatFromInt((grid_count + @intFromBool(lost_resume) + 1) / 2);
         const top_h: f32 = if (with_radar) 162 else if (is_dense) 198 else 222;
         const status_h: f32 = if (item.hasResume() or lost_resume) 70 else if (item.isWatched() or app.detail_history_state != .idle) 52 else 0;
-        const spare = 830.0 - top_h - status_h - 30.0 - fit_rows * 76.0 - (if (has_remove) @as(f32, 132) else 0) - 52.0;
+        const spare = 830.0 - top_h - status_h - 30.0 - fit_rows * 76.0 - (if (has_remove) @as(f32, 132) else 0) - 52.0 - 36.0;
         const syn_min: f32 = if (with_radar) 2 else if (is_dense) 3 else 4;
         const syn_lines = std.math.clamp(@floor(spare / 34.0), syn_min, 8.0);
         open(.{ .layout = .{ .sizing = .{ .width = clay_wrap.sizingFixed(left_w), .height = clay_wrap.sizingFit() } } });
@@ -4074,6 +4074,11 @@ pub const VelvetUi = struct {
                 text(g, theme.FONT_REGULAR, theme.SIZE_HINT, theme.COLOR_STONE, 30);
             }
             close();
+        }
+        // Last in the column (36px, reserved above): it arrives late and must not move the buttons.
+        if (app.detail_scores.get().len > 0) {
+            space(1, 6);
+            text(app.detail_scores.get(), theme.FONT_REGULAR, theme.SIZE_HINT, theme.COLOR_BODY, 30);
         }
         close();
 

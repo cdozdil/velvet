@@ -3514,6 +3514,11 @@ class MainActivity :
                         .filter { it.isNotBlank() }.joinToString(", ")
                     engine?.setConnectionsJson(payload.put("cast", line).toString())
                 }
+                brain.fetchMediaReception(mediaId) { reception ->
+                    val scores = reception.getOrNull()?.let(PlaybackInfoPayloads::scores).orEmpty()
+                    if (scores.isEmpty() || owner !== brain.viewer || saved != brain.savedRevision) return@fetchMediaReception
+                    engine?.setConnectionsJson(payload.put("scores", scores).toString())
+                }
             }
         }
         read()

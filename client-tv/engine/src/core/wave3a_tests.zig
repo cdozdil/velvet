@@ -167,12 +167,12 @@ test "Detail strip: Down from the bottom row or Right from the right column focu
     try t.expect(app.focus_zone == .detail_actions);
 }
 
-test "Detail cast: only the open title takes it, and Back from a wall brings it back" {
+test "Detail cast and scores: only the open title takes it, and Back from a wall brings it back" {
     var app = state.AppState.init(t.allocator);
     defer app.deinit();
     try openFilmDetail(&app);
     try t.expectEqualStrings("", app.detailCast());
-    const with_cast = "{\"cast\":\"Timoth\\u00e9e Chalamet, Zendaya\"," ++ CONNECTIONS[1..];
+    const with_cast = "{\"scores\":\"IMDb 8.5\",\"cast\":\"Timoth\\u00e9e Chalamet, Zendaya\"," ++ CONNECTIONS[1..];
     try app.setConnectionsJson(with_cast);
     try app.setConnectionsJson("{\"media_id\":\"movie:1\",\"connections\":[],\"cast\":\"Someone Else\"}");
     try t.expectEqualStrings("Timoth\u{e9}e Chalamet, Zendaya", app.detailCast());
@@ -180,9 +180,11 @@ test "Detail cast: only the open title takes it, and Back from a wall brings it 
     app.onDpad(.select);
     try t.expectEqual(types.ScreenMode.connection_wall, app.screen_mode);
     app.detail_cast_len = 0; // another title was opened from the wall
+    app.detail_scores = .{};
     app.onDpad(.back);
     try t.expectEqual(types.ScreenMode.detail, app.screen_mode);
     try t.expectEqualStrings("Timoth\u{e9}e Chalamet, Zendaya", app.detailCast());
+    try t.expectEqualStrings("IMDb 8.5", app.detail_scores.get());
 }
 
 test "Connection Wall: video hole first, merge keeps focus, Back trail restores exact focus, Home collapses" {

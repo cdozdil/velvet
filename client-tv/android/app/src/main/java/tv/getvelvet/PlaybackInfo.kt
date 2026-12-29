@@ -77,6 +77,24 @@ object PlaybackInfoPayloads {
         )
     }
 
+    private val SCORES = listOf(
+        "imdb" to "IMDb %.1f",
+        "rt_critics" to "RT %.0f%%",
+        "metacritic" to "Metacritic %.0f",
+        "rt_audience" to "RT audience %.0f%%",
+        "letterboxd" to "Letterboxd %.1f",
+        "trakt" to "Trakt %.0f%%",
+        "mal" to "MAL %.1f",
+    )
+
+    /** `IMDb 7.8 · RT 91% · Metacritic 74`: the three best-known scores of a `/reception` answer. */
+    fun scores(reception: JSONObject): String {
+        val items = reception.optJSONObject("scores")?.optJSONArray("items")?.objects().orEmpty()
+        return SCORES.mapNotNull { (source, format) ->
+            items.find { it.optString("source") == source }?.let { format.format(Locale.ROOT, it.optDouble("value")) }
+        }.take(3).joinToString(" · ")
+    }
+
     fun build(chapters: List<Chapter>, print: String?, printVerified: Boolean): String {
         val list = JSONArray()
         for (c in chapters.take(MAX_CHAPTERS)) {

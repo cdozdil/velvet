@@ -1018,6 +1018,7 @@ pub const DetailFrame = struct {
     conn_count: usize,
     cast_buf: [256]u8,
     cast_len: usize,
+    scores: TitleBuf,
     conn_idx: usize,
     conn_return_action: usize,
     trailer_muted: bool,
@@ -1094,6 +1095,8 @@ pub const AppState = struct {
     /// `Tom Holland, Zendaya`: the open Detail's first-billed actors.
     detail_cast_buf: [256]u8 = undefined,
     detail_cast_len: usize = 0,
+    /// `IMDb 7.8 · RT 91%`: the open Detail's scores.
+    detail_scores: TitleBuf = .{},
     detail_conn_idx: usize = 0,
     /// The action button Up returns to from the strip.
     detail_conn_return_action: usize = 0,
@@ -6922,6 +6925,7 @@ pub const AppState = struct {
         self.detail_conn_count = 0;
         self.detail_conn_idx = 0;
         self.detail_cast_len = 0;
+        self.detail_scores = .{};
         self.detail_conn_return_action = 0;
         self.detail_conns_want = true;
     }
@@ -6968,6 +6972,7 @@ pub const AppState = struct {
         if (!mediaIdsMatch(item.id, payload.mediaId())) return;
         self.detail_cast_buf = payload.cast_buf;
         self.detail_cast_len = payload.cast_len;
+        self.detail_scores.set(payload.scores_buf[0..payload.scores_len]);
         var n: usize = 0;
         for (payload.slice()) |c| {
             if (c.titles < MIN_CONNECTION_TITLES) continue;
@@ -7043,6 +7048,7 @@ pub const AppState = struct {
             .conn_count = self.detail_conn_count,
             .cast_buf = self.detail_cast_buf,
             .cast_len = self.detail_cast_len,
+            .scores = self.detail_scores,
             .conn_idx = idx,
             .conn_return_action = self.detail_conn_return_action,
             .trailer_muted = self.trailer_muted,
@@ -7408,6 +7414,7 @@ pub const AppState = struct {
         self.detail_conn_count = f.conn_count;
         self.detail_cast_buf = f.cast_buf;
         self.detail_cast_len = f.cast_len;
+        self.detail_scores = f.scores;
         self.detail_conn_idx = @min(f.conn_idx, f.conn_count -| 1);
         self.detail_conn_return_action = f.conn_return_action;
         self.trailer_muted = f.trailer_muted;
