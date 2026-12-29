@@ -1,0 +1,91 @@
+namespace velvet.native.sqlite
+
+test "values round-trip and columns are read strictly" {
+    provide { Sys } {
+        assert version() >= 3035000
+        let db = Db.open(":memory:", .{})?
+        defer db.close()
+        db.exec("CREATE TABLE t(a INTEGER, b REAL, c TEXT, d BLOB)")?
+        let long = std.text.repeat("血", 400)
+        let put = db.prepare("INSERT INTO t VALUES (?1, ?2, ?3, ?4)")?
+        defer put.finish(mut db)
+        put.bind_int(1, -9_007_199_254_740_993)?
+        put.bind_real(2, 0.1)?
+        put.bind_text(3, long)?
+        put.bind_blob(4, b"\0\xff")?
+        put.run()?
+        assert db.changes() == 1
+        // `run` cleared the bindings.
+        put.bind_text(3, "")?
+        put.run()?
+
+        let q = db.prepare("SELECT a, b, c, d FROM t ORDER BY rowid")?
+        defer q.finish(mut db)
+        assert q.step()?
+        assert q.int(0)? == -9_007_199_254_740_993
+        assert q.real(1)? == 0.1
+        assert q.text(2)? == long
+        assert q.blob(3) == b"\0\xff"
+        assert (try q.int(2)) is .Err(_)
+        assert q.step()?
+        assert q.int_or_null(0)? is .None
+        assert q.text(2)? == ""
+        assert (try q.int(0)) is .Err(_)
+        assert !q.step()?
+    }
+}
+
+test "errors carry SQLite's code and message" {
+    provide { Sys } {
+        let db = Db.open(":memory:", .{})?
+        defer db.close()
+        db.exec("CREATE TABLE t(a INTEGER PRIMARY KEY)")?
+        db.exec("INSERT INTO t VALUES (1)")?
+        let .Err(dup) = try db.exec("INSERT INTO t VALUES (1)") else { assert false; return }
+        assert dup.is_constraint() && dup.message == "UNIQUE constraint failed: t.a"
+        let .Err(two) = try db.query_int("SELECT 1; SELECT 2") else { assert false; return }
+        assert two.message == "expected exactly one statement"
+        let .Err(bad) = try db.query_int("SELECT nope") else { assert false; return }
+        assert bad.message == "no such column: nope"
+    }
+}
+
+priv fn insert_two(mut db: Db, second: i64) needs { Sys } fails { SqlError } {
+    db.write { mut db =>
+        let put = db.prepare("INSERT INTO t VALUES (?1)")?
+        defer put.finish(mut db)
+        put.bind_int(1, 1)?
+        put.run()?
+        put.bind_int(1, second)?
+        put.run()?
+    }?
+}
+
+test "a failed transaction leaves nothing behind" {
+    provide { Sys } {
+        let db = Db.open(":memory:", .{})?
+        defer db.close()
+        db.exec("CREATE TABLE t(a INTEGER PRIMARY KEY)")?
+        assert (try insert_two(mut db, 1)) is .Err(_)
+        assert !db.in_transaction()
+        assert db.query_int("SELECT count(*) FROM t")? == 0
+        insert_two(mut db, 2)?
+        assert db.query_int("SELECT count(*) FROM t")? == 2
+    }
+}
+
+test "statements are reused, and the cache is bounded" {
+    provide { Sys } {
+        let db = Db.open(":memory:", .{})?
+        defer db.close()
+        for i in 0u64..STATEMENT_CACHE + 10 {
+            assert db.query_int("SELECT $i")? == i.to_i64()
+        }
+        assert db.idle.len() == STATEMENT_CACHE
+        // The oldest are gone and the newest are found again.
+        let last = db.idle[STATEMENT_CACHE - 1].ptr
+        assert db.query_int("SELECT ${STATEMENT_CACHE + 9}")? == (STATEMENT_CACHE + 9).to_i64()
+        assert db.idle[STATEMENT_CACHE - 1].ptr == last
+        assert db.idle.len() == STATEMENT_CACHE
+    }
+}

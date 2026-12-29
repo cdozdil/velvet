@@ -1,0 +1,37 @@
+/// Bindings to `velvet_sqlite_shim.c`, private to this namespace. Others say `needs { Sys }`.
+namespace velvet.native.sqlite
+
+/// A `sqlite3 *`. The [[Db]] that holds it closes it.
+@derive(Copy, Eq)
+@repr(transparent)
+priv struct DbPtr { priv raw: u64 }
+
+/// A `sqlite3_stmt *`. The [[Stmt]] or statement cache that holds it finalizes it.
+@derive(Copy, Eq)
+@repr(transparent)
+priv struct StmtPtr { priv raw: u64 }
+
+pub shareable extern service Sys {
+    priv fn version() -> i32 = "vs_version"
+    priv fn open(path: std.ffi.CStr, mode: i32, busy_ms: i32, mut rc: i32) -> Option<DbPtr> = "vs_open"
+    priv fn close(db: DbPtr) = "vs_close"
+    priv fn exec(db: DbPtr, sql: std.ffi.CStr) -> i32 = "vs_exec"
+    priv fn backup(db: DbPtr, path: std.ffi.CStr) -> i32 = "vs_backup"
+    priv fn changes(db: DbPtr) -> i64 = "vs_changes"
+    priv fn in_transaction(db: DbPtr) -> i32 = "vs_in_transaction"
+    priv fn error(db: DbPtr, mut out: [u8]) -> i64 = "vs_error"
+
+    priv fn prepare(db: DbPtr, sql: [u8], mut rc: i32) -> Option<StmtPtr> = "vs_prepare"
+    priv fn finalize(stmt: StmtPtr) = "vs_finalize"
+    priv fn step(stmt: StmtPtr) -> i32 = "vs_step"
+    priv fn reset(stmt: StmtPtr) = "vs_reset"
+    priv fn bind_null(stmt: StmtPtr, at: i32) -> i32 = "vs_bind_null"
+    priv fn bind_int(stmt: StmtPtr, at: i32, value: i64) -> i32 = "vs_bind_int"
+    priv fn bind_real(stmt: StmtPtr, at: i32, value: f64) -> i32 = "vs_bind_real"
+    priv fn bind_text(stmt: StmtPtr, at: i32, text: [u8]) -> i32 = "vs_bind_text"
+    priv fn bind_blob(stmt: StmtPtr, at: i32, data: [u8]) -> i32 = "vs_bind_blob"
+    priv fn column_type(stmt: StmtPtr, at: i32) -> i32 = "vs_column_type"
+    priv fn column_int(stmt: StmtPtr, at: i32) -> i64 = "vs_column_int"
+    priv fn column_real(stmt: StmtPtr, at: i32) -> f64 = "vs_column_real"
+    priv fn column_bytes(stmt: StmtPtr, at: i32, mut out: [u8]) -> i64 = "vs_column_bytes"
+}

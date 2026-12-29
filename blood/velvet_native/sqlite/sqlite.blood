@@ -1,0 +1,303 @@
+/// Connections, statements and transactions.
+///
+/// All three are linear: a leaked connection, a statement that is never handed back and a
+/// transaction that is neither committed nor rolled back are compile errors on every path,
+/// including the ones `?` takes. [[Db.write]] is the usual way to run a transaction.
+namespace velvet.native.sqlite
+
+/// A SQLite failure: the extended result code and SQLite's own message.
+@derive(Eq, Show)
+pub struct SqlError { code: i32, message: str }
+
+pub fn SqlError.is_busy(e: SqlError) -> bool { e.code & 0xff == 5 }
+pub fn SqlError.is_constraint(e: SqlError) -> bool { e.code & 0xff == 19 }
+
+priv const OK: i32 = 0
+priv const MISMATCH: i32 = 20
+priv const MISUSE: i32 = 21
+priv const ROW: i32 = 100
+priv const DONE: i32 = 101
+
+priv const TYPE_INTEGER: i32 = 1
+priv const TYPE_FLOAT: i32 = 2
+priv const TYPE_TEXT: i32 = 3
+priv const TYPE_NULL: i32 = 5
+
+/// Prepared statements a connection keeps for reuse.
+priv const STATEMENT_CACHE: u64 = 64
+
+@derive(Copy)
+pub enum Mode { ReadOnly, ReadWrite, Create }
+
+@derive(Copy)
+pub struct Options { mode: Mode = .Create, busy_ms: u32 = 5000 }
+
+pub linear struct Db {
+    priv ptr: DbPtr
+    /// Idle statements, least recently used first.
+    priv idle: Vec<Idle>
+}
+
+priv struct Idle { sql: str, ptr: StmtPtr }
+
+/// Library version, as `3054001`.
+pub fn version() -> i32 needs { Sys } { Sys.version() }
+
+pub fn Db.open(path: str, options: Options) -> Db needs { Sys } fails { SqlError } {
+    let mode: i32 = match options.mode { .ReadOnly => 0, .ReadWrite => 1, .Create => 2 }
+    let busy = std.num.min(options.busy_ms, 2_147_483_647).to_i32()
+    let rc: i32 = 0
+    let opened = provide { std.mem.Arena } {
+        Sys.open(c_text(path)?, mode, busy, mut rc)
+    }
+    let .Some(ptr) = opened else { fail SqlError { code: rc, message: "cannot open $path" } }
+    Db { ptr, idle: [] }
+}
+
+pub fn Db.close(move db: Db) needs { Sys } {
+    let Db { ptr, idle } = move db
+    for s in idle { Sys.finalize(s.ptr) }
+    Sys.close(ptr)
+}
+
+priv fn c_text(s: str) -> std.ffi.CStr needs { std.mem.Arena } fails { SqlError } {
+    std.ffi.CStr.from_str(s) catch { std.Malformed { .. } => fail SqlError { code: MISUSE, message: "text holds a NUL" } }
+}
+
+priv fn check(db: DbPtr, rc: i32) needs { Sys } fails { SqlError } {
+    if rc != OK { fail error_of(db, rc) }
+}
+
+priv fn error_of(db: DbPtr, rc: i32) -> SqlError needs { Sys } {
+    let text: [u8; 512] = [0; 512]
+    let n = std.num.min(Sys.error(db, mut text).to_u64(), 512)
+    SqlError { code: rc, message: std.text.from_utf8_lossy(text[0..n]) }
+}
+
+/// Run a script and discard its rows.
+pub fn Db.exec(mut db: Db, sql: str) needs { Sys } fails { SqlError } {
+    let rc = provide { std.mem.Arena } { Sys.exec(db.ptr, c_text(sql)?) }
+    check(db.ptr, rc)?
+}
+
+/// Rows the last statement inserted, updated or deleted.
+pub fn Db.changes(mut db: Db) -> u64 needs { Sys } { Sys.changes(db.ptr).to_u64() }
+
+pub fn Db.in_transaction(mut db: Db) -> bool needs { Sys } { Sys.in_transaction(db.ptr) != 0 }
+
+/// Write a consistent copy of the database, its WAL included, to `path`.
+pub fn Db.backup_to(mut db: Db, path: str) needs { Sys } fails { SqlError } {
+    let rc = provide { std.mem.Arena } { Sys.backup(db.ptr, c_text(path)?) }
+    if rc != OK { fail SqlError { code: rc, message: "cannot back up to $path" } }
+}
+
+/// The single integer that `sql` returns: a `PRAGMA`, a `count(*)`.
+pub fn Db.query_int(mut db: Db, sql: str) -> i64 needs { Sys } fails { SqlError } {
+    let q = db.prepare(sql)?
+    defer q.finish(mut db)
+    if !q.step()? { fail SqlError { code: MISMATCH, message: "no row from: $sql" } }
+    q.int(0)?
+}
+
+// ---------------------------------------------------------------------------
+// Transactions
+// ---------------------------------------------------------------------------
+
+/// An open write transaction. [[Tx.commit]] or [[Tx.rollback]] ends it.
+pub linear struct Tx { priv db: DbPtr }
+
+/// `BEGIN IMMEDIATE`: takes the write lock now, so a later statement cannot find out that it lost.
+pub fn Db.begin(mut db: Db) -> Tx needs { Sys } fails { SqlError } {
+    db.exec("BEGIN IMMEDIATE")?
+    Tx { db: db.ptr }
+}
+
+/// Run `f` in one write transaction: committed when it returns, rolled back when it fails.
+pub fn Db.write<R>(mut db: Db, f: (mut Db) -> R from { f } fails E) -> R needs { Sys } fails { SqlError, E } {
+    let tx = db.begin()?
+    let out = {
+        errdefer tx.rollback(mut db)
+        f(mut db)?
+    }
+    tx.commit(mut db)?
+    out
+}
+
+/// A commit that fails is rolled back.
+pub fn Tx.commit(move tx: Tx, mut db: Db) needs { Sys } fails { SqlError } {
+    let Tx { db: ptr } = move tx
+    assert ptr == db.ptr
+    try {
+        db.exec("COMMIT")?
+    } catch {
+        e => {
+            roll_back(mut db)
+            fail e
+        }
+    }
+}
+
+pub fn Tx.rollback(move tx: Tx, mut db: Db) needs { Sys } {
+    let Tx { db: ptr } = move tx
+    assert ptr == db.ptr
+    roll_back(mut db)
+}
+
+/// Some errors (a full disk, an I/O failure) already ended the transaction.
+priv fn roll_back(mut db: Db) needs { Sys } {
+    if db.in_transaction() { let _ = try db.exec("ROLLBACK") }
+}
+
+// ---------------------------------------------------------------------------
+// Statements
+// ---------------------------------------------------------------------------
+
+/// One prepared statement, checked out of the connection's cache until [[Stmt.finish]].
+/// Parameters count from 1 and columns from 0, as in SQLite.
+pub linear struct Stmt { priv db: DbPtr, priv ptr: StmtPtr, priv sql: str }
+
+pub fn Db.prepare(mut db: Db, sql: str) -> Stmt needs { Sys } fails { SqlError } {
+    let i = db.idle.len()
+    while i > 0 {
+        i -= 1
+        if db.idle[i].sql == sql {
+            let .Ok(hit) = try std.Vec.remove(mut db.idle, i) else { break }
+            return Stmt { db: db.ptr, ptr: hit.ptr, sql: hit.sql }
+        }
+    }
+    let rc: i32 = OK
+    let .Some(ptr) = Sys.prepare(db.ptr, sql, mut rc) else {
+        if rc == MISUSE { fail SqlError { code: rc, message: "expected exactly one statement" } }
+        fail error_of(db.ptr, rc)
+    }
+    Stmt { db: db.ptr, ptr, sql: sql.clone() }
+}
+
+/// Reset the statement and give it back for reuse.
+pub fn Stmt.finish(move s: Stmt, mut db: Db) needs { Sys } {
+    let Stmt { db: owner, ptr, sql } = move s
+    if owner != db.ptr {
+        Sys.finalize(ptr)
+        return
+    }
+    Sys.reset(ptr)
+    db.idle.push(Idle { sql, ptr })
+    if db.idle.len() > STATEMENT_CACHE {
+        if (try std.Vec.remove(mut db.idle, 0)) is .Ok(oldest) { Sys.finalize(oldest.ptr) }
+    }
+}
+
+/// Advance to the next row; `false` when there are no more.
+pub fn Stmt.step(mut s: Stmt) -> bool needs { Sys } fails { SqlError } {
+    let rc = Sys.step(s.ptr)
+    if rc == ROW { return true }
+    if rc == DONE { return false }
+    fail error_of(s.db, rc)
+}
+
+/// Run a statement that returns no rows, and make it ready to be bound again.
+pub fn Stmt.run(mut s: Stmt) needs { Sys } fails { SqlError } {
+    let rc = Sys.step(s.ptr)
+    if rc != DONE && rc != ROW {
+        let e = error_of(s.db, rc)
+        Sys.reset(s.ptr)
+        fail e
+    }
+    Sys.reset(s.ptr)
+}
+
+pub fn Stmt.reset(mut s: Stmt) needs { Sys } { Sys.reset(s.ptr) }
+
+pub fn Stmt.bind_null(mut s: Stmt, at: i32) needs { Sys } fails { SqlError } {
+    check(s.db, Sys.bind_null(s.ptr, at))?
+}
+
+pub fn Stmt.bind_int(mut s: Stmt, at: i32, value: i64) needs { Sys } fails { SqlError } {
+    check(s.db, Sys.bind_int(s.ptr, at, value))?
+}
+
+pub fn Stmt.bind_bool(mut s: Stmt, at: i32, value: bool) needs { Sys } fails { SqlError } {
+    s.bind_int(at, if value { 1 } else { 0 })?
+}
+
+pub fn Stmt.bind_real(mut s: Stmt, at: i32, value: f64) needs { Sys } fails { SqlError } {
+    check(s.db, Sys.bind_real(s.ptr, at, value))?
+}
+
+pub fn Stmt.bind_text(mut s: Stmt, at: i32, value: str) needs { Sys } fails { SqlError } {
+    check(s.db, Sys.bind_text(s.ptr, at, value))?
+}
+
+pub fn Stmt.bind_blob(mut s: Stmt, at: i32, value: [u8]) needs { Sys } fails { SqlError } {
+    check(s.db, Sys.bind_blob(s.ptr, at, value))?
+}
+
+pub fn Stmt.bind_int_or_null(mut s: Stmt, at: i32, value: Option<i64>) needs { Sys } fails { SqlError } {
+    match value { .Some(v) => s.bind_int(at, v)?, .None => s.bind_null(at)? }
+}
+
+pub fn Stmt.bind_real_or_null(mut s: Stmt, at: i32, value: Option<f64>) needs { Sys } fails { SqlError } {
+    match value { .Some(v) => s.bind_real(at, v)?, .None => s.bind_null(at)? }
+}
+
+pub fn Stmt.bind_text_or_null(mut s: Stmt, at: i32, value: Option<str>) needs { Sys } fails { SqlError } {
+    match value { .Some(v) => s.bind_text(at, v)?, .None => s.bind_null(at)? }
+}
+
+/// Columns are read strictly: SQLite would turn a `NULL` or a text into 0 without a word.
+priv fn Stmt.expect(s: Stmt, at: i32, ok: bool, want: str) fails { SqlError } {
+    if !ok { fail SqlError { code: MISMATCH, message: "column $at is not $want in: ${s.sql}" } }
+}
+
+pub fn Stmt.is_null(s: Stmt, at: i32) -> bool needs { Sys } { Sys.column_type(s.ptr, at) == TYPE_NULL }
+
+pub fn Stmt.int(s: Stmt, at: i32) -> i64 needs { Sys } fails { SqlError } {
+    s.expect(at, Sys.column_type(s.ptr, at) == TYPE_INTEGER, "an integer")?
+    Sys.column_int(s.ptr, at)
+}
+
+pub fn Stmt.bool(s: Stmt, at: i32) -> bool needs { Sys } fails { SqlError } { s.int(at)? != 0 }
+
+pub fn Stmt.real(s: Stmt, at: i32) -> f64 needs { Sys } fails { SqlError } {
+    let kind = Sys.column_type(s.ptr, at)
+    s.expect(at, kind == TYPE_FLOAT || kind == TYPE_INTEGER, "a number")?
+    Sys.column_real(s.ptr, at)
+}
+
+pub fn Stmt.text(s: Stmt, at: i32) -> str needs { Sys } fails { SqlError } {
+    s.expect(at, Sys.column_type(s.ptr, at) == TYPE_TEXT, "text")?
+    let small: [u8; 256] = [0; 256]
+    let len = Sys.column_bytes(s.ptr, at, mut small).to_u64()
+    let text = if len <= 256 {
+        try std.text.from_utf8_slice(small[0..len])
+    } else {
+        try std.text.from_utf8(s.bytes(at, len))
+    }
+    match move text {
+        .Ok(value) => value
+        .Err(_) => fail SqlError { code: MISMATCH, message: "column $at is not UTF-8 in: ${s.sql}" }
+    }
+}
+
+pub fn Stmt.blob(s: Stmt, at: i32) -> Vec<u8> needs { Sys } {
+    let none: [u8; 0] = []
+    s.bytes(at, Sys.column_bytes(s.ptr, at, mut none).to_u64())
+}
+
+priv fn Stmt.bytes(s: Stmt, at: i32, len: u64) -> Vec<u8> needs { Sys } {
+    let out = std.Vec.zeroed_u8(len)
+    let _ = Sys.column_bytes(s.ptr, at, mut out.view_of_mut())
+    out
+}
+
+pub fn Stmt.int_or_null(s: Stmt, at: i32) -> Option<i64> needs { Sys } fails { SqlError } {
+    if s.is_null(at) { .None } else { .Some(s.int(at)?) }
+}
+
+pub fn Stmt.real_or_null(s: Stmt, at: i32) -> Option<f64> needs { Sys } fails { SqlError } {
+    if s.is_null(at) { .None } else { .Some(s.real(at)?) }
+}
+
+pub fn Stmt.text_or_null(s: Stmt, at: i32) -> Option<str> needs { Sys } fails { SqlError } {
+    if s.is_null(at) { .None } else { .Some(s.text(at)?) }
+}

@@ -1,0 +1,38 @@
+/// `velvet.native.sqlite`: the system `libsqlite3` through `velvet_sqlite_shim.c`, with linear
+/// connections, statements and transactions.
+Package {
+    name: "velvet.native.sqlite"
+    version: "0.6.0"
+    caps: []
+    test_caps: [.Fs, .Env]
+    ffi: Ffi {
+        symbols: [
+            "vs_open",
+            "vs_close",
+            "vs_exec",
+            "vs_backup",
+            "vs_changes",
+            "vs_in_transaction",
+            "vs_error",
+            "vs_prepare",
+            "vs_finalize",
+            "vs_step",
+            "vs_reset",
+            "vs_bind_null",
+            "vs_bind_int",
+            "vs_bind_real",
+            "vs_bind_text",
+            "vs_bind_blob",
+            "vs_column_type",
+            "vs_column_int",
+            "vs_column_real",
+            "vs_column_bytes",
+            "vs_version",
+        ]
+        linux: Link {
+            c_sources: ["velvet_sqlite_shim.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-Werror", "-O2"]
+            libs: ["sqlite3"]
+        }
+    }
+}
