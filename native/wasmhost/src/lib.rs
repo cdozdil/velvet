@@ -139,7 +139,9 @@ pub unsafe extern "C" fn vwh_engine_free(engine: u64) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vwh_engine_identity(engine: u64, out_buf: &mut u64) -> i32 {
     // SAFETY: the ABI contract.
-    export(out_buf, || Ok((DONE, unsafe { borrowed::<Host>(engine) }?.identity())))
+    export(out_buf, || {
+        Ok((DONE, unsafe { borrowed::<Host>(engine) }?.identity()))
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -151,7 +153,10 @@ pub unsafe extern "C" fn vwh_compile(
 ) -> i32 {
     // SAFETY: the ABI contract.
     export(out_buf, || unsafe {
-        Ok((DONE, borrowed::<Host>(engine)?.compile(slice(wasm, wasm_len))?))
+        Ok((
+            DONE,
+            borrowed::<Host>(engine)?.compile(slice(wasm, wasm_len))?,
+        ))
     })
 }
 

@@ -79,7 +79,11 @@ pub struct Failure {
 
 impl Failure {
     pub fn new(fault: Fault, message: impl Into<String>) -> Self {
-        Self { fault, trap: -1, message: message.into() }
+        Self {
+            fault,
+            trap: -1,
+            message: message.into(),
+        }
     }
 
     /// Classify an error out of instantiation or a guest call.
@@ -87,7 +91,13 @@ impl Failure {
         let message = format!("{error:#}");
         let limited = match error.downcast_ref::<Trap>() {
             Some(Trap::HostcallFuelExhausted | Trap::AllocationTooLarge) => true,
-            Some(trap) => return Self { fault: Fault::Trap, trap: *trap as i32, message },
+            Some(trap) => {
+                return Self {
+                    fault: Fault::Trap,
+                    trap: *trap as i32,
+                    message,
+                };
+            }
             None => {
                 error.is::<wasmtime::PoolConcurrencyLimitError>()
                     || message.contains("resource limit exceeded")
@@ -202,13 +212,22 @@ impl Host {
         let mut linker = Linker::new(&engine);
         v1::http::add_to_linker::<_, HasSelf<State>>(&mut linker, |s| s).map_err(start)?;
         v2::http::add_to_linker::<_, HasSelf<State>>(&mut linker, |s| s).map_err(start)?;
-        let ticker = Arc::new(Ticker { state: Mutex::default(), wake: Condvar::new() });
+        let ticker = Arc::new(Ticker {
+            state: Mutex::default(),
+            wake: Condvar::new(),
+        });
         let (worker, clock) = (ticker.clone(), engine.clone());
         let thread = std::thread::Builder::new()
             .name("velvet-epoch".into())
             .spawn(move || worker.run(&clock))
             .map_err(|e| Failure::new(Fault::Limit, format!("epoch thread: {e}")))?;
-        Ok(Self(Arc::new(Inner { engine, linker, flags, ticker, thread: Some(thread) })))
+        Ok(Self(Arc::new(Inner {
+            engine,
+            linker,
+            flags,
+            ticker,
+            thread: Some(thread),
+        })))
     }
 
     /// Everything that decides what a component compiles to, as length-prefixed
@@ -253,7 +272,10 @@ impl Host {
             .linker
             .instantiate_pre(&component)
             .map_err(|e| Failure::new(Fault::Link, format!("{e:#}")))?;
-        Ok(Loaded { pre, host: self.0.clone() })
+        Ok(Loaded {
+            pre,
+            host: self.0.clone(),
+        })
     }
 }
 
@@ -296,10 +318,17 @@ impl State {
 
 /// A response frame is `result<response, string>`; a frame that does not decode
 /// is the embedder's bug, reported to the guest as a failed request.
-fn reply<T>(frame: &[u8], ok: impl FnOnce(&mut Reader<'_>) -> codec::Result<T>) -> Result<T, String> {
+fn reply<T>(
+    frame: &[u8],
+    ok: impl FnOnce(&mut Reader<'_>) -> codec::Result<T>,
+) -> Result<T, String> {
     let mut r = Reader::new(frame);
     let decoded = (|| {
-        let value = if r.flag()? { Err(r.string()?) } else { Ok(ok(&mut r)?) };
+        let value = if r.flag()? {
+            Err(r.string()?)
+        } else {
+            Ok(ok(&mut r)?)
+        };
         r.finish()?;
         Ok::<_, String>(value)
     })();
@@ -328,7 +357,10 @@ impl v1::http::Host for State {
             Ok(v1::http::Response {
                 status: r.u16()?,
                 headers: r.list(|r| {
-                    Ok(v1::http::Header { name: r.string()?, value: r.string()? })
+                    Ok(v1::http::Header {
+                        name: r.string()?,
+                        value: r.string()?,
+                    })
                 })?,
                 body: r.bytes()?,
             })
@@ -359,7 +391,10 @@ impl v2::http::Host for State {
             Ok(v2::http::Response {
                 status: r.u16()?,
                 headers: r.list(|r| {
-                    Ok(v2::http::Header { name: r.string()?, value: r.string()? })
+                    Ok(v2::http::Header {
+                        name: r.string()?,
+                        value: r.string()?,
+                    })
                 })?,
                 body: r.bytes()?,
                 etag: r.option(Reader::string)?,
@@ -424,10 +459,15 @@ impl Loaded {
             store.epoch_deadline_async_yield_and_update(1);
 
             let missing = || {
-                Failure::new(Fault::Link, format!("component does not export {interface}#{function}"))
+                Failure::new(
+                    Fault::Link,
+                    format!("component does not export {interface}#{function}"),
+                )
             };
-            let instance =
-                pre.instantiate_async(&mut store).await.map_err(|e| Failure::guest(&e))?;
+            let instance = pre
+                .instantiate_async(&mut store)
+                .await
+                .map_err(|e| Failure::guest(&e))?;
             let outer = instance.get_export_index(&mut store, None, &interface);
             let index = outer
                 .and_then(|i| instance.get_export_index(&mut store, Some(&i), &function))
@@ -467,7 +507,10 @@ impl Call {
     /// Run the guest for at most about `slice` (rounded up to an epoch tick).
     pub fn step(&mut self, slice: Duration) -> Result<Step, Failure> {
         if self.waiting {
-            return Err(Failure::new(Fault::State, "the guest is waiting for a response"));
+            return Err(Failure::new(
+                Fault::State,
+                "the guest is waiting for a response",
+            ));
         }
         // Taken out while it runs: a panic leaves the call finished.
         let mut guest = self
@@ -502,7 +545,10 @@ impl Call {
 
     pub fn respond(&mut self, frame: Vec<u8>) -> Result<(), Failure> {
         if !self.waiting {
-            return Err(Failure::new(Fault::State, "the guest is not waiting for a response"));
+            return Err(Failure::new(
+                Fault::State,
+                "the guest is not waiting for a response",
+            ));
         }
         lock(&self.mailbox).response = Some(frame);
         self.waiting = false;

@@ -1,0 +1,70 @@
+/// The TLS client on a real socket: `tls ADDR HOST CA.pem|-` sends `GET /` to ADDR (`ip:port`) as
+/// HOST and prints the TLS version and how many plaintext bytes came back. It exits 2 when the
+/// certificate is refused and 3 when the stream is broken.
+namespace velvet.native.killtests.tls
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host, velvet.native.crypto.Sys } {
+        let a = std.os.args()
+        let ca = if a[2] == "-" { [] } else { std.sys.Fs.read(a[2])? }
+        let socket = std.sys.Net.connect(std.sys.SocketAddr.parse(a[0])?, .None)?
+        defer std.sys.Net.close_quiet(move socket)
+        try {
+            let (version, bytes) = get(socket, a[1], ca)?
+            std.sys.Stdio.write_out("$version $bytes\n")?
+            0
+        } catch {
+            velvet.native.crypto.TlsError.Untrusted { reason } => {
+                std.sys.Stdio.eprintln("untrusted: $reason")
+                2
+            }
+            velvet.native.crypto.TlsError.Protocol | velvet.native.crypto.TlsError.Setup => 3
+            std.sys.IoError { .. } => 4
+        }
+    }
+}
+
+priv fn get(socket: std.os.Fd, host: str, ca: [u8]) -> (velvet.native.crypto.TlsVersion, u64)
+    needs { velvet.native.crypto.Sys, std.sys.Net }
+    fails { velvet.native.crypto.TlsError, std.sys.IoError }
+{
+    let roots = velvet.native.crypto.TlsRoots.with_extra_ca(ca)?
+    defer roots.close()
+    let c = velvet.native.crypto.TlsClient.open(roots, host)?
+    defer c.close()
+    while c.handshake()? is .WantIo { pump(socket, c)? }
+    let request = std.bytes.of_str("GET / HTTP/1.0\r\nHost: $host\r\n\r\n")
+    let sent: u64 = 0
+    while sent < request.len() {
+        match c.write(request.view_of()[sent..])? {
+            .Ready(n) => sent += n
+            .WantIo => pump(socket, c)?
+            .Closed => fail velvet.native.crypto.TlsError.Protocol
+        }
+    }
+    let plain: [u8; 4096] = [0; 4096]
+    let total: u64 = 0
+    while true {
+        match c.read(mut plain)? {
+            .Ready(n) => total += n
+            .WantIo => pump(socket, c)?
+            .Closed => break
+        }
+    }
+    (c.version(), total)
+}
+
+/// Send what the client has queued, then wait for more from the peer.
+priv fn pump(socket: std.os.Fd, c: velvet.native.crypto.TlsClient)
+    needs { velvet.native.crypto.Sys, std.sys.Net }
+    fails { velvet.native.crypto.TlsError, std.sys.IoError }
+{
+    let out: [u8; 16384] = [0; 16384]
+    while true {
+        let n = c.take(mut out)?
+        if n == 0 { break }
+        std.sys.Net.send(socket, out[0..n])?
+    }
+    let got = std.bytes.Bytes.new()
+    if std.sys.Net.recv_upto(socket, mut got, 16384)? == 0 { c.put_eof() } else { c.put(got)? }
+}

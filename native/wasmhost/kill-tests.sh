@@ -25,6 +25,13 @@ die() { printf '   FAIL %s\n' "$*" >&2; exit 1; }
 same() { [[ "$1" == "$2" ]] || die "$3: '$1' is not '$2'"; ok "$3"; }
 field() { python3 -Ic 'import json,sys; print(json.loads(sys.argv[1])[sys.argv[2]])' "$1" "$2"; }
 
+stop() {
+  kill -9 "$server"
+  wait "$server" 2>/dev/null || true
+  server=""
+  : > "$work/port"
+}
+
 say "Build"
 "$here/stage.sh"
 cargo build --release --locked --manifest-path "$here/Cargo.toml" -p parity
@@ -44,7 +51,7 @@ WS
 cd "$ws"
 blood check
 blood test
-for kt in kt1 kt2 kt3 kt4; do
+for kt in kt1 kt2 kt3 kt4 tls; do
   blood build "velvet.native.killtests.$kt.main" -o "$work/$kt"
 done
 
@@ -76,11 +83,69 @@ kill_test_1() {
   theirs="$("$parity" identity-sign "$work/from-blood" "$nonce" 1)"
   "$work/kt1" verify "$(field "$theirs" public_key)" "$nonce" 1 "$(field "$theirs" signature)"
   ok "Blood verifies Rust's signature"
+  tls
+}
+
+# `tls_case PORT HOST CA STATUS WHAT`: the TLS client's exit status and output.
+tls_case() {
+  local got=0 text
+  text="$("$work/tls" "127.0.0.1:$1" "$2" "$3" 2>&1)" || got=$?
+  same "$got" "$4" "TLS: $5${text:+ ($text)}"
+}
+
+tls_server() {
+  openssl s_server -quiet -www -accept "127.0.0.1:$port" -cert "$work/leaf.pem" -key "$work/leaf.key" "$@" >/dev/null 2>&1 &
+  server=$!
+  for _ in {1..200}; do (: < "/dev/tcp/127.0.0.1/$port") 2>/dev/null && return; sleep 0.01; done
+  die "openssl s_server did not start"
+}
+
+tls() {
+  local port=$((20000 + RANDOM % 20000)) v
+  for v in ca leaf other; do openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$work/$v.key" 2>/dev/null; done
+  openssl req -x509 -new -key "$work/ca.key" -subj /CN=velvet-test-ca -days 2 -out "$work/ca.pem"
+  openssl req -x509 -new -key "$work/other.key" -subj /CN=other-ca -days 2 -out "$work/other.pem"
+  openssl req -new -key "$work/leaf.key" -subj /CN=leaf |
+    openssl x509 -req -CA "$work/ca.pem" -CAkey "$work/ca.key" -days 2 -out "$work/leaf.pem" \
+      -extfile <(echo 'subjectAltName=DNS:tv.velvet.test,IP:127.0.0.1') 2>/dev/null
+  for v in 2 3; do
+    tls_server "-tls1_$v"
+    tls_case "$port" tv.velvet.test "$work/ca.pem" 0 "1.$v handshake, request, answer, close_notify"
+    stop
+  done
+  tls_server
+  tls_case "$port" 127.0.0.1 "$work/ca.pem" 0 "an IP literal matches the certificate's address"
+  tls_case "$port" evil.velvet.test "$work/ca.pem" 2 "another host name is refused"
+  tls_case "$port" 127.0.0.2 "$work/ca.pem" 2 "another address is refused"
+  tls_case "$port" tv.velvet.test - 2 "an unknown CA is refused"
+  tls_case "$port" tv.velvet.test "$work/other.pem" 2 "and so is the wrong one"
+  stop
+  python3 -I "$here/truncate.py" "$work/leaf.pem" "$work/leaf.key" > "$work/port" &
+  server=$!
+  while [[ ! -s "$work/port" ]]; do sleep 0.01; done
+  tls_case "$(cat "$work/port")" tv.velvet.test "$work/ca.pem" 3 "an answer cut off without close_notify is an error, not an end"
+  stop
 }
 
 sound() {
   same "$(sqlite3 "$1" 'PRAGMA integrity_check')" ok "$2: integrity_check"
   same "$(sqlite3 "$1" 'PRAGMA foreign_key_check')" "" "$2: foreign_key_check"
+}
+
+# A connection, statement or transaction that a function forgets must not compile.
+leaks_refused() {
+  local leak report
+  for leak in 'let s = db.prepare("SELECT 1")?' 'let tx = db.begin()?' \
+    'let tx = db.begin()?
+    db.exec("DELETE FROM t")?
+    tx.commit(mut db)?' 'let other = velvet.native.sqlite.Db.open(":memory:", .{})?'; do
+    printf 'namespace velvet.native.killtests.leak\nfn leak(mut db: velvet.native.sqlite.Db) needs { velvet.native.sqlite.Sys } fails { velvet.native.sqlite.SqlError } {\n    %s\n}\n' \
+      "$leak" > "$ws/velvet_native/killtests/leak.blood"
+    if report="$(blood check 2>&1)"; then die "this compiled: $leak"; fi
+    grep -q linear_not_consumed <<<"$report" || die "refused for another reason: $report"
+    ok "does not compile: ${leak//$'\n' /;}"
+  done
+  rm "$ws/velvet_native/killtests/leak.blood"
 }
 
 kill_test_2() {
@@ -103,6 +168,7 @@ kill_test_2() {
   same "$((stamp >> 16))" "$((0x560B))" "its epoch is 0x560B"
   sound "$fresh" "Blood's own"
 
+  leaks_refused
   disk="$(mktemp -d "$here/target/bench-XXXXXX")"
   echo "   bench on $(df --output=fstype "$disk" | tail -n1), 10000 rows; a commit is durable (synchronous = FULL)"
   "$work/kt2" bench "$disk/blood.db" 10000
@@ -147,13 +213,6 @@ serve() {
     sleep 0.01
   done
   die "kt4 did not start"
-}
-
-stop() {
-  kill -9 "$server"
-  wait "$server" 2>/dev/null || true
-  server=""
-  : > "$work/port"
 }
 
 kill_test_4() {

@@ -61,7 +61,11 @@ impl<'a> Reader<'a> {
     }
 
     pub fn option<T>(&mut self, read: impl FnOnce(&mut Self) -> Result<T>) -> Result<Option<T>> {
-        if self.flag()? { read(self).map(Some) } else { Ok(None) }
+        if self.flag()? {
+            read(self).map(Some)
+        } else {
+            Ok(None)
+        }
     }
 
     /// The items of a list. Each item takes at least one byte of the frame, so
@@ -127,12 +131,18 @@ pub fn decode(r: &mut Reader<'_>, ty: &Type) -> Result<Val> {
                 .map(|f| Ok((f.name.to_owned(), decode(r, &f.ty)?)))
                 .collect::<Result<_>>()?,
         ),
-        Type::Tuple(tuple) => {
-            Val::Tuple(tuple.types().map(|t| decode(r, &t)).collect::<Result<_>>()?)
-        }
+        Type::Tuple(tuple) => Val::Tuple(
+            tuple
+                .types()
+                .map(|t| decode(r, &t))
+                .collect::<Result<_>>()?,
+        ),
         Type::Variant(variant) => {
             let index = r.u32()? as usize;
-            let case = variant.cases().nth(index).ok_or("variant case out of range")?;
+            let case = variant
+                .cases()
+                .nth(index)
+                .ok_or("variant case out of range")?;
             let payload = case.ty.map(|t| decode(r, &t)).transpose()?.map(Box::new);
             Val::Variant(case.name.to_owned(), payload)
         }
@@ -141,9 +151,7 @@ pub fn decode(r: &mut Reader<'_>, ty: &Type) -> Result<Val> {
             let name = names.names().nth(index).ok_or("enum case out of range")?;
             Val::Enum(name.to_owned())
         }
-        Type::Option(option) => {
-            Val::Option(r.option(|r| decode(r, &option.ty()))?.map(Box::new))
-        }
+        Type::Option(option) => Val::Option(r.option(|r| decode(r, &option.ty()))?.map(Box::new)),
         Type::Result(result) => {
             let failed = r.flag()?;
             let side = if failed { result.err() } else { result.ok() };

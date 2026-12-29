@@ -220,7 +220,6 @@ test "radar results are fenced by the request they answer" {
         let ready = r#"{"state":"ready","confidence":"confirmed","checked_at":1000,"source_tags":["aa","bb"]}"#
         assert s.radar_publish(m[0], "tv", "p", ready, .Some(1000))?
         assert s.radar_schedule(m[0], 5000, 0)? && s.radar_due(4999, 8)?.len() == 0
-        // Another spelling of the same work keeps its radar only while it stays saved.
         assert !s.radar_dismiss(HOUSEHOLD, "movie:1", m[0].revision, "tv", "p", 1000 + FRESH_SECS + 1)?
         assert !s.radar_dismiss(HOUSEHOLD, "movie:1", first[0].revision, "tv", "p", 1001)?
         assert s.radar_dismiss(HOUSEHOLD, "movie:1", m[0].revision, "tv", "p", 1001)?
@@ -229,8 +228,33 @@ test "radar results are fenced by the request they answer" {
         assert s.radar_withdraw("[\"zz\"]")?.len() == 0
         assert s.radar_withdraw("[\"zz\",\"bb\"]")? == ["household"]
         assert s.radar_entries(HOUSEHOLD, "tv", "p")?[0].result_json is .None
-        assert s.unsave_title(HOUSEHOLD, "movie:1")? && s.radar_entries(HOUSEHOLD, "tv", "p")?.len() == 0
+        assert s.unsave_title(HOUSEHOLD, "movie:1", .None)? && s.radar_entries(HOUSEHOLD, "tv", "p")?.len() == 0
     }
+}
+
+test "one work is saved once, whatever it is called" {
+    provide { Native, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("velvet-db-")?
+        defer dir.close()?
+        let s = Store.open(dir.join("velvet.db")?)?
+        defer s.close()
+        s.save_title(HOUSEHOLD, SavedTitle { media_id: "anime:7", kind: "anime", title: "", work_id: .Some(3) })?
+        assert s.watch_title(HOUSEHOLD, "show:7", "{}")?
+        let since = "SELECT saved_at FROM saved_items"
+        let first = first_text(mut s.db, since, [])?
+        s.save_title(HOUSEHOLD, SavedTitle { media_id: "al:99", kind: "anime", title: "Named", work_id: .Some(3) })?
+        assert s.saved_titles(HOUSEHOLD)? == ["anime:7"] && first_text(mut s.db, since, [])? == first
+        assert first_text(mut s.db, "SELECT title FROM saved_items", [])? is .Some("Named")
+        assert !s.unsave_title("profile:other", "al:99", .Some(3))?
+        assert s.unsave_title(HOUSEHOLD, "al:99", .Some(3))?
+        assert s.saved_titles(HOUSEHOLD)?.is_empty() && s.radar_due(0, 8)?.is_empty()
+    }
+}
+
+test "names from TVs are cut to 64 characters, not bytes" {
+    let long = std.text.repeat("血", 70)
+    assert capped(long) == std.text.repeat("血", 64)
+    assert capped(" ab ") == "ab" && capped(std.text.repeat("a", 64)).len() == 64
 }
 
 test "the warm catalog keeps display order" {

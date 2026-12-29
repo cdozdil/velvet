@@ -3,51 +3,67 @@ namespace velvet.store
 
 pub struct SavedTitle { media_id: str, kind: str, title: str, work_id: Option<i64> }
 
-/// Save a title. Saving it again keeps the first `saved_at`, and a title already saved under another
-/// spelling of the same work is replaced rather than doubled.
+/// Save a title. One that is already saved, under this key or as another spelling of the same work,
+/// keeps its key, id and `saved_at`: a Radar request hangs off that key.
 pub fn Store.save_title(mut s: Store, viewer: str, t: SavedTitle)
     needs { Native, std.sys.Clock }
     fails { velvet.native.sqlite.SqlError, ViewerError, velvet.native.crypto.Error }
 {
     check_viewer(mut s.db, viewer)?
     let now = stamp_fixed(std.sys.Clock.wall(), 9)
-    let key = canonical_key(t.media_id)
+    let wanted = canonical_key(t.media_id)
     s.db.write { mut db =>
-        let since = saved_since(mut db, viewer, key, t.work_id)?
-        if t.work_id is .Some(id) {
-            let work_id = "$id"
-            let _ = run(mut db, "DELETE FROM saved_items WHERE viewer_id = ?1 AND canonical_key != ?2 AND work_id = CAST(?3 AS INTEGER)", [viewer, key, work_id])?
-        }
+        let saved = saved_keys(mut db, viewer, wanted, t.work_id)?
+        let key = if saved.is_empty() { wanted.clone() } else { saved[0].clone() }
+        // Older builds could leave the same work saved twice.
+        for i in 1..std.num.max(saved.len(), 1) { let _ = drop_saved(mut db, viewer, saved[i])? }
+        let title = if t.title.trim().is_empty() && saved.is_empty() { t.media_id.clone() } else { t.title.trim().clone() }
         let put = db.prepare("INSERT INTO saved_items(canonical_key, media_id, kind, title, work_id, saved_at, viewer_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT(viewer_id, canonical_key) DO UPDATE SET title = CASE WHEN excluded.title <> '' THEN excluded.title ELSE saved_items.title END, work_id = COALESCE(excluded.work_id, saved_items.work_id)")?
         defer put.finish(mut db)
         put.bind_text(1, key)?
         put.bind_text(2, t.media_id)?
         put.bind_text(3, t.kind)?
-        put.bind_text(4, t.title)?
+        put.bind_text(4, title)?
         put.bind_int_or_null(5, t.work_id)?
-        put.bind_text(6, since ?? now)?
+        put.bind_text(6, now)?
         put.bind_text(7, viewer)?
         put.run()?
     }?
 }
 
-/// When the title was first saved, under any spelling of the same work.
-priv fn saved_since(mut db: velvet.native.sqlite.Db, viewer: str, key: str, work_id: Option<i64>) -> Option<str> needs { Native } fails { velvet.native.sqlite.SqlError } {
-    let q = db.prepare("SELECT min(saved_at) FROM saved_items WHERE viewer_id = ?1 AND (canonical_key = ?2 OR work_id = ?3)")?
+/// Remove a title from Saved, whatever spelling it was saved under, and stop watching for it.
+pub fn Store.unsave_title(mut s: Store, viewer: str, media_id: str, work_id: Option<i64>) -> bool
+    needs { Native }
+    fails { velvet.native.sqlite.SqlError }
+{
+    let wanted = canonical_key(media_id)
+    s.db.write { mut db =>
+        let saved = saved_keys(mut db, viewer, wanted, work_id)?
+        for key in saved {
+            let _ = stop_radar(mut db, viewer, key)?
+            let _ = drop_saved(mut db, viewer, key)?
+        }
+        !saved.is_empty()
+    }?
+}
+
+/// The keys a title is saved under: its own first, then other spellings of the same work.
+priv fn saved_keys(mut db: velvet.native.sqlite.Db, viewer: str, key: str, work_id: Option<i64>) -> Vec<str>
+    needs { Native }
+    fails { velvet.native.sqlite.SqlError }
+{
+    let q = db.prepare("SELECT canonical_key FROM saved_items WHERE viewer_id = ?1 AND (canonical_key = ?2 OR work_id = ?3) ORDER BY canonical_key != ?2, saved_at")?
     defer q.finish(mut db)
     q.bind_text(1, viewer)?
     q.bind_text(2, key)?
     q.bind_int_or_null(3, work_id)?
-    if q.step()? { q.text_or_null(0)? } else { .None }
+    let out: Vec<str> = []
+    while q.step()? { out.push(q.text(0)?) }
+    out
 }
 
-/// Remove a title from Saved, and stop watching for it.
-pub fn Store.unsave_title(mut s: Store, viewer: str, media_id: str) -> bool needs { Native } fails { velvet.native.sqlite.SqlError } {
-    let key = canonical_key(media_id)
-    s.db.write { mut db =>
-        let _ = stop_radar(mut db, viewer, key)?
-        run(mut db, "DELETE FROM saved_items WHERE viewer_id = ?1 AND canonical_key = ?2", [viewer, key])? > 0
-    }?
+priv fn drop_saved(mut db: velvet.native.sqlite.Db, viewer: str, key: str) -> u64 needs { Native } fails { velvet.native.sqlite.SqlError } {
+    run(mut db, "DELETE FROM saved_items WHERE viewer_id = ?1 AND canonical_key = ?2", [viewer, key])?
 }
 
 /// `media_id`s, most recently saved first.

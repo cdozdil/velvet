@@ -48,13 +48,31 @@ ON CONFLICT(info_hash, file_idx) DO UPDATE SET
 WHERE excluded.probed_at >= release_facts.probed_at"
 
 /// Info hashes are stored trimmed and lowercase.
-priv fn normal_hash(raw: str) -> str { std.text.ascii_lower_str(raw.trim()) }
+priv fn normal_hash(raw: str) -> str fails { velvet.native.sqlite.SqlError } {
+    let hash = std.text.ascii_lower_str(raw.trim())
+    if hash.is_empty() { fail velvet.native.sqlite.SqlError { code: 20, message: "missing info hash" } }
+    hash
+}
+
+/// The first 64 characters: what TVs call themselves and their errors is not trusted to be short.
+priv fn capped(raw: str) -> str {
+    let s = raw.trim()
+    let chars: u64 = 0
+    for i in 0..s.len() {
+        if s.byte(i) & 0xc0 == 0x80 { continue }
+        if chars == 64 { return s[..i].trim() }
+        chars += 1
+    }
+    s
+}
+
+priv fn tracks(json: str) -> str { if json.trim().is_empty() { "[]" } else { json.trim() } }
 
 /// Store facts; `false` when a newer probe of the file is already there.
 pub fn Store.save_facts(mut s: Store, f: ReleaseFacts) -> bool needs { Native } fails { velvet.native.sqlite.SqlError } {
     let put = s.db.prepare("INSERT INTO release_facts ($FACTS_COLS) $UPSERT_FACTS")?
     defer put.finish(mut s.db)
-    put.bind_text(1, normal_hash(f.info_hash))?
+    put.bind_text(1, normal_hash(f.info_hash)?)?
     put.bind_int(2, f.file_idx)?
     put.bind_text(3, f.container)?
     put.bind_int_or_null(4, f.duration_ms)?
@@ -74,8 +92,8 @@ pub fn Store.save_facts(mut s: Store, f: ReleaseFacts) -> bool needs { Native } 
     put.bind_bool(18, f.has_ordered_chapters)?
     put.bind_text_or_null(19, f.os_file_hash)?
     put.bind_int_or_null(20, f.size_bytes)?
-    put.bind_text(21, f.audio_tracks_json)?
-    put.bind_text(22, f.sub_tracks_json)?
+    put.bind_text(21, tracks(f.audio_tracks_json))?
+    put.bind_text(22, tracks(f.sub_tracks_json))?
     put.bind_int(23, f.evidence)?
     put.bind_text(24, stamp_fixed(f.probed_at, 3))?
     put.run()?
@@ -85,7 +103,7 @@ pub fn Store.save_facts(mut s: Store, f: ReleaseFacts) -> bool needs { Native } 
 pub fn Store.facts(mut s: Store, info_hash: str, file_idx: i64) -> Option<ReleaseFacts> needs { Native } fails { velvet.native.sqlite.SqlError } {
     let q = s.db.prepare("SELECT $FACTS_COLS FROM release_facts WHERE info_hash = ?1 AND file_idx = ?2")?
     defer q.finish(mut s.db)
-    q.bind_text(1, normal_hash(info_hash))?
+    q.bind_text(1, normal_hash(info_hash)?)?
     q.bind_int(2, file_idx)?
     if !q.step()? { return .None }
     .Some(ReleaseFacts {
@@ -167,7 +185,7 @@ pub fn Store.record_play(mut s: Store, r: PlayReport) -> Outcome needs { Native 
     let ok = r.result is .Ok
     let q = s.db.prepare("$RECORD_PLAY$OUTCOME_COLS")?
     defer q.finish(mut s.db)
-    q.bind_text(1, normal_hash(r.info_hash))?
+    q.bind_text(1, normal_hash(r.info_hash)?)?
     q.bind_int(2, r.file_idx)?
     q.bind_text(3, normal_model(r.device_model))?
     q.bind_bool(4, ok)?
@@ -175,7 +193,7 @@ pub fn Store.record_play(mut s: Store, r: PlayReport) -> Outcome needs { Native 
     q.bind_bool(6, r.result is .NetworkError)?
     match r.ttff_ms { .Some(ms) if ok && ms >= 0 => q.bind_int(7, ms)?, _ => () }
     match r.drops_per_min { .Some(d) if d >= 0.0 && d < std.f64.INFINITY => q.bind_real(8, d)?, _ => () }
-    match r.error_code { .Some(code) if !ok => q.bind_text(9, code)?, _ => () }
+    match r.error_code { .Some(code) if !ok && !code.trim().is_empty() => q.bind_text(9, capped(code))?, _ => () }
     q.bind_text(10, stamp_fixed(r.at, 3))?
     if !q.step()? { fail velvet.native.sqlite.SqlError { code: 20, message: "RETURNING gave no row" } }
     let out = outcome_row(q)?
@@ -185,7 +203,7 @@ pub fn Store.record_play(mut s: Store, r: PlayReport) -> Outcome needs { Native 
 }
 
 priv fn normal_model(raw: str) -> str {
-    let model = raw.trim()
+    let model = capped(raw)
     if model.is_empty() { "unknown" } else { model }
 }
 
@@ -203,7 +221,7 @@ priv fn outcome_row(q: velvet.native.sqlite.Stmt) -> Outcome needs { Native } fa
 pub fn Store.outcome(mut s: Store, info_hash: str, file_idx: i64, device_model: str) -> Option<Outcome> needs { Native } fails { velvet.native.sqlite.SqlError } {
     let q = s.db.prepare("SELECT $OUTCOME_COLS FROM release_outcome WHERE info_hash = ?1 AND file_idx = ?2 AND device_model = ?3")?
     defer q.finish(mut s.db)
-    q.bind_text(1, normal_hash(info_hash))?
+    q.bind_text(1, normal_hash(info_hash)?)?
     q.bind_int(2, file_idx)?
     q.bind_text(3, normal_model(device_model))?
     if q.step()? { .Some(outcome_row(q)?) } else { .None }

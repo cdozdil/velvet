@@ -7,7 +7,7 @@ namespace velvet.native.killtests.kt2
 
 pub fn main()
     fails {
-        std.sys.IoError, std.Malformed, velvet.native.crypto.Error, velvet.native.sqlite.SqlError,
+        std.sys.IoError, velvet.native.crypto.Error, velvet.native.sqlite.SqlError,
         velvet.store.OpenError, velvet.store.ViewerError
     }
 {
@@ -28,7 +28,7 @@ priv const HOUSEHOLD: str = velvet.store.HOUSEHOLD
 /// The rows are `turso_create`'s and `turso_verify`'s in `native/wasmhost/parity`.
 priv fn interop(mut s: velvet.store.Store)
     needs { velvet.store.Native, std.sys.Clock, std.sys.Stdio }
-    fails { std.sys.IoError, velvet.native.crypto.Error, velvet.native.sqlite.SqlError, velvet.store.ViewerError }
+    fails { velvet.native.crypto.Error, velvet.native.sqlite.SqlError, velvet.store.ViewerError }
 {
     let .Some(movie) = s.progress(HOUSEHOLD, "movie:603", .None, .None)? else { std.sys.Stdio.eprintln("no movie:603"); assert false; return }
     assert movie.position_secs == 1234.5 && movie.title == "Title movie:603 — 日本"
@@ -111,7 +111,7 @@ priv fn reads_on_own_connection(path: str, rows: u64, n: u64) -> Vec<u64>
 
 priv fn bench(mut s: velvet.store.Store, path: str, rows: u64)
     needs { velvet.store.Native, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
-    fails { std.sys.IoError, velvet.native.crypto.Error, velvet.native.sqlite.SqlError, velvet.store.OpenError, velvet.store.ViewerError }
+    fails { std.sys.IoError, velvet.native.crypto.Error, velvet.native.sqlite.SqlError, velvet.store.ViewerError }
 {
     let batch: Vec<velvet.store.WatchProgress> = []
     for i in 0..rows { batch.push(row(i, i.to_f64())) }

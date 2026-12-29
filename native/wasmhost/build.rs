@@ -10,7 +10,11 @@ fn main() {
     let manifest = std::fs::read_to_string("Cargo.toml").expect("own manifest");
     let version = manifest
         .lines()
-        .find_map(|l| l.strip_prefix("wasmtime = { version = \"=")?.split('"').next())
+        .find_map(|l| {
+            l.strip_prefix("wasmtime = { version = \"=")?
+                .split('"')
+                .next()
+        })
         .expect("wasmtime is pinned with `=` in Cargo.toml");
     println!("cargo:rustc-env=VWH_WASMTIME={version}");
 }

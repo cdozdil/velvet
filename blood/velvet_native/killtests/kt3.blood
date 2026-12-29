@@ -6,7 +6,7 @@
 namespace velvet.native.killtests.kt3
 
 pub fn main()
-    fails { std.sys.IoError, std.Malformed, velvet.native.wasm.Error, velvet.native.crypto.Error }
+    fails { std.sys.IoError, velvet.native.wasm.Error, velvet.native.crypto.Error }
 {
     provide { std.sys.Host, velvet.native.wasm.Sys, velvet.native.crypto.Sys, std.tasks.PoolTasks } {
         let a = std.os.args()
