@@ -1,0 +1,49 @@
+namespace velvet.mcp
+
+test "mcp protocol version negotiation and batch rules" {
+    assert negotiate_version(.Some("2024-11-05")) == .V2024_11_05
+    assert negotiate_version(.Some("2025-03-26")) == .V2025_03_26
+    assert negotiate_version(.Some("2025-06-18")) == .V2025_06_18
+    assert negotiate_version(.Some("2025-11-25")) == .V2025_11_25
+    assert negotiate_version(.Some("2099-01-01")) == .V2025_03_26
+    assert negotiate_version(.None) == .V2025_03_26
+
+    assert ProtocolVersion.V2024_11_05.allows_batch()
+    assert ProtocolVersion.V2025_03_26.allows_batch()
+    assert !ProtocolVersion.V2025_06_18.allows_batch()
+    assert !ProtocolVersion.V2025_11_25.allows_batch()
+    assert ProtocolVersion.V2025_11_25.allows_idless_error()
+    assert !ProtocolVersion.V2025_03_26.allows_idless_error()
+}
+
+test "mcp bearer token validation rejects short, whitespace, and control chars" {
+    assert validate_token_syntax("").is_err()
+    assert validate_token_syntax("short-token").is_err()
+    assert validate_token_syntax("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa b").is_err()
+    assert validate_token_syntax("0123456789abcdef0123456789abcdef").is_ok()
+}
+
+test "mcp origin check allows strict loopback and rejects remote or spoofing origins" {
+    assert is_allowed_mcp_origin(.None)
+    assert is_allowed_mcp_origin(.Some("http://127.0.0.1:7420"))
+    assert is_allowed_mcp_origin(.Some("http://127.0.0.2"))
+    assert is_allowed_mcp_origin(.Some("http://localhost:3000"))
+    assert is_allowed_mcp_origin(.Some("https://[::1]:8443"))
+    assert !is_allowed_mcp_origin(.Some("http://192.168.1.50:7420"))
+    assert !is_allowed_mcp_origin(.Some("https://evil.example"))
+    assert !is_allowed_mcp_origin(.Some("http://localhost.evil.example"))
+    assert !is_allowed_mcp_origin(.Some("http://127.0.0.1@evil.example"))
+    assert !is_allowed_mcp_origin(.Some("http://127.0.0.1:99999"))
+    assert !is_allowed_mcp_origin(.Some("ftp://127.0.0.1"))
+}
+
+test "mcp catalog and json-rpc rendering" {
+    let tools = tool_catalog()
+    assert tools.len() == 21u64
+    let init = render_initialize_result("1", .V2025_03_26)
+    assert init.contains("\"protocolVersion\":\"2025-03-26\"")
+    assert init.contains("\"name\":\"velvet-brain\"")
+    let err = render_rpc_error("7", -32601i32, "method \"bad\" not found")
+    assert err.contains("\"code\":-32601")
+    assert err.contains("\\\"bad\\\"")
+}

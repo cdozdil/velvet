@@ -1,0 +1,134 @@
+namespace velvet.readahead
+
+test "linear memory permit conservation across dual-tv contention and cancel" {
+    let g = MemoryBudget.new(32u64 * 1024u64 * 1024u64)
+    g.add_active_stream()
+    g.add_active_stream()
+
+    let s1 = StreamBudget.new(24u64 * 1024u64 * 1024u64, 4u64 * 1024u64 * 1024u64)
+    let s2 = StreamBudget.new(24u64 * 1024u64 * 1024u64, 4u64 * 1024u64 * 1024u64)
+
+    let held1 = Vec.new_linear<MemoryPermit>()
+    let i: u64 = 0u64
+    while i < 20u64 {
+        if s1.try_reserve(mut g, 1024u64 * 1024u64, false) is .Some(p) {
+            held1.push_linear(move p)
+        }
+        i += 1u64
+    }
+    // Fair share cap prevents stream 1 from starving stream 2's general pool
+    assert held1.len() <= 13u64
+    assert s1.used_bytes == held1.len() * 1024u64 * 1024u64
+
+    // Stream 2 MUST still be able to reserve its frontier even under global pressure
+    let p2 = s2.try_reserve(mut g, 2u64 * 1024u64 * 1024u64, true)
+    match move p2 {
+        .Some(frontier_p) => {
+            assert g.used_bytes <= g.max_bytes
+            s2.release(mut g, move frontier_p)
+        }
+        .None => {
+            held1.drain_with { move p => s1.release(mut g, move p) }
+            assert false
+            return
+        }
+    }
+
+    // Release every linear permit — zero bytes leaked!
+    held1.drain_with { move p => s1.release(mut g, move p) }
+
+    assert g.used_bytes == 0u64
+    assert s1.used_bytes == 0u64
+    assert s2.used_bytes == 0u64
+    assert g.peak_bytes > 0u64
+}
+
+test "sequential reserve coalesces 64KiB blocks and releases all permits on cancel" {
+    let g = MemoryBudget.new(4u64 * 1024u64 * 1024u64)
+    g.add_active_stream()
+    let s = StreamBudget.new(2u64 * 1024u64 * 1024u64, 256u64 * 1024u64)
+    let r = SequentialReserve.new()
+    r.set_target(192u64 * 1024u64)
+
+    let chunk = Vec.filled<u8>(40000u64, 0xABu8)
+    let n1 = r.push_bytes(mut s, mut g, chunk)
+    let n2 = r.push_bytes(mut s, mut g, chunk)
+    assert n1 == 40000u64
+    assert n2 == 40000u64
+    assert r.queued_bytes == 80000u64
+    assert r.blocks.len() == 2u64
+    assert s.used_bytes == 2u64 * BLOCK_BYTES
+
+    let first = r.pop_front_block(mut s, mut g)
+    match move first {
+        .Some(b0) => {
+            assert b0.len() == BLOCK_BYTES
+            assert s.used_bytes == BLOCK_BYTES
+        }
+        .None => {
+            let _ = r.cancel_and_drain(mut s, mut g)
+            assert false
+            return
+        }
+    }
+
+    let discarded = r.cancel_and_drain(mut s, mut g)
+    assert discarded == 80000u64 - BLOCK_BYTES
+    assert s.used_bytes == 0u64
+    assert g.used_bytes == 0u64
+    assert g.discarded_bytes == discarded
+}
+
+test "sequential policy boosts on low-buffer rebuffer and zeroes on pause" {
+    let pol = SequentialPolicy.new()
+    let cap = DEFAULT_STREAM_CAP_BYTES
+
+    let paused = PlaybackSample {
+        at_ms: 1000u64,
+        paused: true,
+        duration_ms: 7_200_000u64,
+        buffer: .None,
+    }
+    assert pol.target_bytes(.Some(25_000_000u64), .None, cap, .Some(paused), 1000u64) == 0u64
+
+    let normal = PlaybackSample {
+        at_ms: 2000u64,
+        paused: false,
+        duration_ms: 7_200_000u64,
+        buffer: .Some(BufferTelemetry {
+            started: true,
+            loading: false,
+            rebuffering: false,
+            seek_recovery: false,
+            buffered_ms: .Some(8000u64),
+            rebuffer_count: 0u64,
+        }),
+    }
+    assert pol.target_bytes(.Some(25_000_000u64), .None, cap, .Some(normal), 2000u64) == 31_250_000u64
+
+    let stall = PlaybackSample {
+        at_ms: 3000u64,
+        paused: false,
+        duration_ms: 7_200_000u64,
+        buffer: .Some(BufferTelemetry {
+            started: true,
+            loading: true,
+            rebuffering: true,
+            seek_recovery: false,
+            buffered_ms: .Some(900u64),
+            rebuffer_count: 1u64,
+        }),
+    }
+    assert pol.target_bytes(.Some(25_000_000u64), .None, cap, .Some(stall), 3000u64) == 46_875_000u64
+    assert pol.target_bytes(.Some(25_000_000u64), .None, cap, .Some(normal), 34_000u64) == 31_250_000u64
+    assert pol.target_bytes(.None, .None, cap, .None, 35_000u64) == FALLBACK_TARGET_BYTES
+}
+
+test "parallel controller collapses fan-out on 429 or plain 503" {
+    let cfg = ControllerConfig.production()
+    assert decide_worker_count(cfg, 3u32, 100u64, .RateLimited, 0u64) == 1u32
+    assert decide_worker_count(cfg, 4u32, 100u64, .Plain503, 0u64) == 1u32
+    assert decide_worker_count(cfg, 1u32, 200u64, .Normal, 0u64) == 2u32
+    assert decide_worker_count(cfg, 3u32, 1100u64, .Normal, 6000u64) == 2u32
+    assert decide_worker_count(cfg, 3u32, 1100u64, .Normal, 1000u64) == 3u32
+}

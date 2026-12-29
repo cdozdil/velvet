@@ -1,0 +1,241 @@
+namespace velvet.mcp
+
+pub const MCP_ENDPOINT_PATH: str = "/mcp"
+pub const MAX_HTTP_BODY_BYTES: u64 = 8u64 * 1024u64 * 1024u64
+pub const MAX_HTTP_BATCH_ITEMS: u64 = 25u64
+pub const MIN_MCP_TOKEN_LEN: u64 = 32u64
+pub const MAX_MCP_TOKEN_LEN: u64 = 1024u64
+pub const MAX_MCP_TOKEN_FILE_BYTES: u64 = 4096u64
+pub const SERVER_NAME: str = "velvet-brain"
+pub const SERVER_VERSION: str = "0.6.0"
+
+@derive(Copy, Eq, Show)
+pub enum ProtocolVersion {
+    V2024_11_05
+    V2025_03_26
+    V2025_06_18
+    V2025_11_25
+}
+
+pub fn ProtocolVersion.parse(raw: str) -> Option<ProtocolVersion> {
+    if raw == "2024-11-05" { return .Some(.V2024_11_05) }
+    if raw == "2025-03-26" { return .Some(.V2025_03_26) }
+    if raw == "2025-06-18" { return .Some(.V2025_06_18) }
+    if raw == "2025-11-25" { return .Some(.V2025_11_25) }
+    .None
+}
+
+pub fn ProtocolVersion.as_str(v: ProtocolVersion) -> str {
+    match v {
+        .V2024_11_05 => "2024-11-05"
+        .V2025_03_26 => "2025-03-26"
+        .V2025_06_18 => "2025-06-18"
+        .V2025_11_25 => "2025-11-25"
+    }
+}
+
+pub fn ProtocolVersion.allows_batch(v: ProtocolVersion) -> bool {
+    match v {
+        .V2024_11_05 | .V2025_03_26 => true
+        .V2025_06_18 | .V2025_11_25 => false
+    }
+}
+
+pub fn ProtocolVersion.allows_idless_error(v: ProtocolVersion) -> bool {
+    match v {
+        .V2025_11_25 => true
+        _ => false
+    }
+}
+
+/// Negotiate the highest mutually supported MCP protocol version.
+pub fn negotiate_version(requested: Option<str>) -> ProtocolVersion {
+    match requested {
+        .Some(raw) => match ProtocolVersion.parse(raw) {
+            .Some(v) => v
+            .None => .V2025_03_26
+        }
+        .None => .V2025_03_26
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum TokenError {
+    Empty
+    TooShort
+    TooLong
+    InvalidCharacter
+}
+
+/// Validate a raw inbound MCP HTTP bearer token (32..=1024 visible ASCII bytes, no whitespace).
+pub fn validate_token_syntax(raw: str) -> Result<str, TokenError> {
+    let trimmed = raw.trim()
+    let n = trimmed.len()
+    if n == 0u64 {
+        return .Err(.Empty)
+    }
+    if n < MIN_MCP_TOKEN_LEN {
+        return .Err(.TooShort)
+    }
+    if n > MAX_MCP_TOKEN_LEN {
+        return .Err(.TooLong)
+    }
+    let bytes: [u8] = trimmed
+    let i: u64 = 0u64
+    while i < n {
+        let b = bytes[i]
+        if b < 0x21u8 || b > 0x7Eu8 {
+            return .Err(.InvalidCharacter)
+        }
+        i += 1u64
+    }
+    .Ok(trimmed)
+}
+
+/// Check whether an HTTP Origin header value is absent or strict loopback
+/// (`http://127.0.0.1[:port]`, `http://localhost[:port]`, `http://[::1][:port]`, or `https://` equivalents).
+pub fn is_allowed_mcp_origin(origin: Option<str>) -> bool {
+    let .Some(raw) = origin else {
+        return true
+    }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return false
+    }
+    let rest: str = if trimmed.starts_with("http://") {
+        trimmed[7..trimmed.len()].clone()
+    } else if trimmed.starts_with("https://") {
+        trimmed[8..trimmed.len()].clone()
+    } else {
+        return false
+    }
+    if rest.contains("/") || rest.contains("@") || rest.contains("?") || rest.contains("#") {
+        return false
+    }
+    if rest.starts_with("[::1]") {
+        let tail_len = rest.len() - 5u64
+        if tail_len == 0u64 { return true }
+        let b: [u8] = rest
+        return b[5u64] == ':' && is_valid_port(rest[6..rest.len()])
+    }
+    let host_end = rest.find(":") catch { NotFound { .. } => rest.len() }
+    let host = rest[0..host_end]
+    if host_end < rest.len() {
+        if !is_valid_port(rest[host_end + 1u64..rest.len()]) {
+            return false
+        }
+    }
+    if host == "localhost" || host == "LOCALHOST" {
+        return true
+    }
+    is_ipv4_loopback(host)
+}
+
+priv fn is_valid_port(s: str) -> bool {
+    if s.is_empty() || s.len() > 5u64 {
+        return false
+    }
+    let b: [u8] = s
+    let val: u64 = 0u64
+    let i: u64 = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if c < '0' || c > '9' {
+            return false
+        }
+        val = val * 10u64 + (c - '0').to_u64()
+        i += 1u64
+    }
+    val >= 1u64 && val <= 65535u64
+}
+
+priv fn is_ipv4_loopback(host: str) -> bool {
+    let parts = host.split(".")
+    if parts.len() != 4u64 {
+        return false
+    }
+    let octets: Vec<u64> = []
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let p = parts[i]
+        if p.is_empty() || p.len() > 3u64 {
+            return false
+        }
+        let v = std.num.parse_u64(p) catch { std.Malformed { .. } | std.Overflow { .. } => { return false } }
+        if v > 255u64 {
+            return false
+        }
+        octets.push(v)
+        i += 1u64
+    }
+    octets[0u64] == 127u64
+}
+
+/// Tool annotation metadata matching `crates/velvet-mcp/src/schema.rs`.
+@derive(Copy, Eq, Show)
+pub struct ToolAnnotations {
+    pub read_only: bool
+    pub destructive: bool
+    pub idempotent: bool
+    pub open_world: bool
+}
+
+pub struct ToolDescriptor {
+    pub name: str
+    pub description: str
+    pub annotations: ToolAnnotations
+}
+
+/// Canonical Velvet MCP tool roster (exact names and safety hints from `velvet-mcp/src/schema.rs`).
+pub fn tool_catalog() -> Vec<ToolDescriptor> {
+    let read = ToolAnnotations { read_only: true, destructive: false, idempotent: true, open_world: false }
+    let external = ToolAnnotations { read_only: true, destructive: false, idempotent: true, open_world: true }
+    let create = ToolAnnotations { read_only: false, destructive: false, idempotent: false, open_world: false }
+    let oauth = ToolAnnotations { read_only: false, destructive: false, idempotent: false, open_world: true }
+    let update = ToolAnnotations { read_only: false, destructive: true, idempotent: true, open_world: false }
+    let playback = ToolAnnotations { read_only: false, destructive: true, idempotent: false, open_world: false }
+    let upsert = ToolAnnotations { read_only: false, destructive: false, idempotent: true, open_world: false }
+
+    let out: Vec<ToolDescriptor> = []
+    out.push(ToolDescriptor { name: "velvet_doctor", description: "Inspect brain health and return actionable next steps.", annotations: external })
+    out.push(ToolDescriptor { name: "velvet_start_device_auth", description: "Start device authorization. Give the user the verification URL and code.", annotations: oauth })
+    out.push(ToolDescriptor { name: "velvet_poll_device_auth", description: "Poll after the provider's interval. Approval stores credentials in the brain.", annotations: oauth })
+    out.push(ToolDescriptor { name: "velvet_get_setup_url", description: "Mint a short-lived browser link for the user to enter provider keys privately.", annotations: create })
+    out.push(ToolDescriptor { name: "velvet_get_pair_url", description: "Mint a short-lived (5 min), single-use browser pairing link for a require_auth Brain.", annotations: create })
+    out.push(ToolDescriptor { name: "velvet_list_devices", description: "List registered devices with profile and latest telemetry.", annotations: read })
+    out.push(ToolDescriptor { name: "velvet_set_device_audio_profile", description: "Update a TV profile used for stream ranking.", annotations: update })
+    out.push(ToolDescriptor { name: "velvet_test_resolve", description: "Scrape, check cache and rank streams without starting playback.", annotations: external })
+    out.push(ToolDescriptor { name: "velvet_search", description: "Find titles in the brain's catalogs.", annotations: external })
+    out.push(ToolDescriptor { name: "velvet_play_on_tv", description: "Start a title on a TV only when the user asks.", annotations: playback })
+    out.push(ToolDescriptor { name: "velvet_plan", description: "Preview a TV action without changing any screen.", annotations: create })
+    out.push(ToolDescriptor { name: "velvet_commit", description: "Commit a plan only when the user asks.", annotations: update })
+    out.push(ToolDescriptor { name: "velvet_plan_status", description: "Check a plan: planned, committed or expired.", annotations: read })
+    out.push(ToolDescriptor { name: "velvet_import_history", description: "Validate canonical watch progress and upsert it in batches.", annotations: upsert })
+    out.push(ToolDescriptor { name: "velvet_list_local_libraries", description: "List configured local media libraries and their scan status.", annotations: read })
+    out.push(ToolDescriptor { name: "velvet_test_local_library", description: "Check a folder on the Brain host for local media.", annotations: read })
+    out.push(ToolDescriptor { name: "velvet_rescan_local_library", description: "Trigger a fresh scan of a configured local media library.", annotations: create })
+    out.push(ToolDescriptor { name: "velvet_list_adapters", description: "List configured Jellyfin, Plex, and WebDAV adapters and their status.", annotations: read })
+    out.push(ToolDescriptor { name: "velvet_sync_adapter", description: "Sync the catalog of a configured media server adapter.", annotations: oauth })
+    out.push(ToolDescriptor { name: "velvet_list_plugins", description: "List installed Wasm plugins and their roles.", annotations: read })
+    out.push(ToolDescriptor { name: "velvet_install_plugin", description: "Download, verify, and install a plugin from a public HTTPS release URL.", annotations: oauth })
+    out
+}
+
+/// Render a deterministic JSON-RPC 2.0 `initialize` response payload for MCP.
+pub fn render_initialize_result(id_raw: str, version: ProtocolVersion) -> str {
+    let ver = version.as_str()
+    "{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":{\"protocolVersion\":\"$ver\",\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":\"$SERVER_NAME\",\"version\":\"$SERVER_VERSION\"}}}"
+}
+
+/// Render a deterministic JSON-RPC 2.0 error envelope.
+pub fn render_rpc_error(id_raw: str, code: i32, message: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    buf.push_str(id_raw)
+    buf.push_str(",\"error\":{\"code\":")
+    buf.push_i64(code.to_i64())
+    buf.push_str(",\"message\":")
+    std.json.push_str_with(mut buf, message, std.json.PutStrOptions {})
+    buf.push_str("}}")
+    buf.to_str() catch { std.Malformed { .. } => "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32603,\"message\":\"internal\"}}" }
+}

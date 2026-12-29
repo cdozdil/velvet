@@ -1,3 +1,552 @@
 namespace velvet.readahead
 
 pub const READAHEAD_VERSION: u32 = 1u32
+
+pub const PAGE_BYTES: u64 = 4096u64
+pub const BLOCK_BYTES: u64 = 65536u64
+pub const FALLBACK_TARGET_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+pub const DEFAULT_STREAM_CAP_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+pub const DEFAULT_GLOBAL_CAP_BYTES: u64 = 192u64 * 1024u64 * 1024u64
+pub const BOOST_WINDOW_MS: u64 = 30_000u64
+pub const MIN_CREDIBLE_BPS: u64 = 250_000u64
+pub const MAX_CREDIBLE_BPS: u64 = 200_000_000u64
+pub const MIN_CREDIBLE_DURATION_MS: u64 = 30_000u64
+pub const MAX_CREDIBLE_DURATION_MS: u64 = 86_400_000u64
+
+pub fn bytes_to_pages(bytes: u64) -> u64 {
+    if bytes == 0u64 {
+        return 1u64
+    }
+    let rem = bytes % PAGE_BYTES
+    let q = bytes / PAGE_BYTES
+    if rem == 0u64 { q } else { q + 1u64 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum PermitPool {
+    General
+    Frontier
+}
+
+/// Compile-time linear memory permit: impossible to leak or forget.
+/// Must be returned via `StreamBudget.release(mut g, move permit)`.
+pub linear struct MemoryPermit {
+    pub bytes: u64
+    pub pages: u64
+    pub global_pool: PermitPool
+    pub stream_pool: PermitPool
+}
+
+/// Process-wide RAM cap across all concurrent LAN read-ahead streams.
+/// Uses direct page counters (zero semaphore heap allocation on hot path).
+pub struct MemoryBudget {
+    pub max_bytes: u64
+    pub general_cap_pages: u64
+    pub frontier_cap_pages: u64
+    pub general_used_pages: u64
+    pub frontier_used_pages: u64
+    pub active_streams: u64
+    pub used_bytes: u64
+    pub peak_bytes: u64
+    pub discarded_bytes: u64
+}
+
+pub fn MemoryBudget.new(max_bytes: u64) -> MemoryBudget {
+    let quarter = max_bytes / 4u64
+    let sixteen_mib = 16u64 * 1024u64 * 1024u64
+    let min_frontier = if quarter < sixteen_mib { quarter } else { sixteen_mib }
+    MemoryBudget.with_frontier_reserve(max_bytes, min_frontier)
+}
+
+pub fn MemoryBudget.with_frontier_reserve(max_bytes: u64, min_frontier_bytes: u64) -> MemoryBudget {
+    let total_pages = bytes_to_pages(max_bytes)
+    let req_frontier = bytes_to_pages(min_frontier_bytes)
+    let default_cap = bytes_to_pages(16u64 * 1024u64 * 1024u64)
+    let quarter_pages = total_pages / 4u64
+    let def_frontier = if quarter_pages < default_cap { quarter_pages } else { default_cap }
+    let wanted = if req_frontier > def_frontier { req_frontier } else { def_frontier }
+    let max_frontier = if total_pages > 1u64 { total_pages - 1u64 } else { 1u64 }
+    let bounded = if wanted < max_frontier { wanted } else { max_frontier }
+    let frontier_pages = if bounded > 0u64 { bounded } else { 1u64 }
+    let rem = if total_pages > frontier_pages { total_pages - frontier_pages } else { 1u64 }
+    MemoryBudget {
+        max_bytes: max_bytes,
+        general_cap_pages: rem,
+        frontier_cap_pages: frontier_pages,
+        general_used_pages: 0u64,
+        frontier_used_pages: 0u64,
+        active_streams: 0u64,
+        used_bytes: 0u64,
+        peak_bytes: 0u64,
+        discarded_bytes: 0u64,
+    }
+}
+
+pub fn MemoryBudget.available_bytes(b: MemoryBudget) -> u64 {
+    if b.max_bytes > b.used_bytes { b.max_bytes - b.used_bytes } else { 0u64 }
+}
+
+pub fn MemoryBudget.allows_speculation(b: MemoryBudget, lane_spec_pages: u64) -> bool {
+    let streams = if b.active_streams == 0u64 { 1u64 } else { b.active_streams }
+    let fair_share = (b.general_cap_pages + streams - 1u64) / streams
+    lane_spec_pages <= fair_share
+}
+
+pub fn MemoryBudget.add_active_stream(mut b: MemoryBudget) {
+    b.active_streams += 1u64
+}
+
+pub fn MemoryBudget.remove_active_stream(mut b: MemoryBudget) {
+    if b.active_streams > 0u64 {
+        b.active_streams -= 1u64
+    }
+}
+
+pub fn MemoryBudget.try_acquire_pages(mut b: MemoryBudget, pages: u64, is_frontier: bool) -> Option<PermitPool> {
+    if b.general_used_pages + pages <= b.general_cap_pages {
+        b.general_used_pages += pages
+        let rounded = pages * PAGE_BYTES
+        b.used_bytes += rounded
+        if b.used_bytes > b.peak_bytes {
+            b.peak_bytes = b.used_bytes
+        }
+        return .Some(.General)
+    }
+    if is_frontier && b.frontier_used_pages + pages <= b.frontier_cap_pages {
+        b.frontier_used_pages += pages
+        let rounded = pages * PAGE_BYTES
+        b.used_bytes += rounded
+        if b.used_bytes > b.peak_bytes {
+            b.peak_bytes = b.used_bytes
+        }
+        return .Some(.Frontier)
+    }
+    .None
+}
+
+pub fn MemoryBudget.release_pages(mut b: MemoryBudget, pages: u64, pool: PermitPool) {
+    match pool {
+        .General => {
+            if b.general_used_pages >= pages {
+                b.general_used_pages -= pages
+            } else {
+                b.general_used_pages = 0u64
+            }
+        }
+        .Frontier => {
+            if b.frontier_used_pages >= pages {
+                b.frontier_used_pages -= pages
+            } else {
+                b.frontier_used_pages = 0u64
+            }
+        }
+    }
+    let rounded = pages * PAGE_BYTES
+    if b.used_bytes >= rounded {
+        b.used_bytes -= rounded
+    } else {
+        b.used_bytes = 0u64
+    }
+}
+
+/// Per-playback-lane RAM budget (enforces per-stream cap + dedicated frontier pages).
+pub struct StreamBudget {
+    pub max_bytes: u64
+    pub speculative_cap_pages: u64
+    pub frontier_cap_pages: u64
+    pub speculative_used_pages: u64
+    pub frontier_used_pages: u64
+    pub used_bytes: u64
+    pub peak_bytes: u64
+}
+
+pub fn StreamBudget.new(max_bytes: u64, frontier_reserve_bytes: u64) -> StreamBudget {
+    let total_pages = bytes_to_pages(max_bytes)
+    let req_frontier = bytes_to_pages(frontier_reserve_bytes)
+    let max_frontier = if total_pages > 1u64 { total_pages - 1u64 } else { 1u64 }
+    let bounded = if req_frontier < max_frontier { req_frontier } else { max_frontier }
+    let frontier_pages = if bounded > 0u64 { bounded } else { 1u64 }
+    let spec_pages = if total_pages > frontier_pages { total_pages - frontier_pages } else { 1u64 }
+    StreamBudget {
+        max_bytes: max_bytes,
+        speculative_cap_pages: spec_pages,
+        frontier_cap_pages: frontier_pages,
+        speculative_used_pages: 0u64,
+        frontier_used_pages: 0u64,
+        used_bytes: 0u64,
+        peak_bytes: 0u64,
+    }
+}
+
+/// Pre-reserve `bytes` against both stream and global budgets BEFORE issuing upstream I/O.
+/// Returns a linear `MemoryPermit` that must be released when the chunk is delivered or cancelled.
+pub fn StreamBudget.try_reserve(
+    mut s: StreamBudget,
+    mut g: MemoryBudget,
+    bytes: u64,
+    is_frontier: bool,
+) -> Option<MemoryPermit> {
+    let pages = bytes_to_pages(bytes)
+    let rounded = pages * PAGE_BYTES
+
+    let stream_pool: PermitPool = if s.speculative_used_pages + pages <= s.speculative_cap_pages {
+        if !is_frontier && !g.allows_speculation(s.speculative_used_pages + pages) {
+            return .None
+        }
+        .General
+    } else if is_frontier && s.frontier_used_pages + pages <= s.frontier_cap_pages {
+        .Frontier
+    } else {
+        return .None
+    }
+
+    let .Some(global_pool) = g.try_acquire_pages(pages, is_frontier) else {
+        return .None
+    }
+
+    match stream_pool {
+        .General => { s.speculative_used_pages += pages }
+        .Frontier => { s.frontier_used_pages += pages }
+    }
+    s.used_bytes += rounded
+    if s.used_bytes > s.peak_bytes {
+        s.peak_bytes = s.used_bytes
+    }
+
+    .Some(MemoryPermit {
+        bytes: rounded,
+        pages: pages,
+        global_pool: global_pool,
+        stream_pool: stream_pool,
+    })
+}
+
+pub fn StreamBudget.release(mut s: StreamBudget, mut g: MemoryBudget, move permit: MemoryPermit) {
+    let MemoryPermit { bytes, pages, global_pool, stream_pool } = permit
+    match stream_pool {
+        .General => {
+            if s.speculative_used_pages >= pages {
+                s.speculative_used_pages -= pages
+            } else {
+                s.speculative_used_pages = 0u64
+            }
+        }
+        .Frontier => {
+            if s.frontier_used_pages >= pages {
+                s.frontier_used_pages -= pages
+            } else {
+                s.frontier_used_pages = 0u64
+            }
+        }
+    }
+    if s.used_bytes >= bytes {
+        s.used_bytes -= bytes
+    } else {
+        s.used_bytes = 0u64
+    }
+    g.release_pages(pages, global_pool)
+}
+
+/// Buffer telemetry reported by the TV client (`device_state.telemetry.buffer`).
+@derive(Copy)
+pub struct BufferTelemetry {
+    pub started: bool
+    pub loading: bool
+    pub rebuffering: bool
+    pub seek_recovery: bool
+    pub buffered_ms: Option<u64>
+    pub rebuffer_count: u64
+}
+
+@derive(Copy)
+pub struct PlaybackSample {
+    pub at_ms: u64
+    pub paused: bool
+    pub duration_ms: u64
+    pub buffer: Option<BufferTelemetry>
+}
+
+/// Sequential read-ahead adaptive reserve target policy (matches `sequential.rs`).
+@derive(Copy)
+pub struct SequentialPolicy {
+    pub last_waits: Option<u64>
+    pub boost_until_ms: Option<u64>
+}
+
+pub fn SequentialPolicy.new() -> SequentialPolicy {
+    SequentialPolicy { last_waits: .None, boost_until_ms: .None }
+}
+
+pub fn SequentialPolicy.target_bytes(
+    mut p: SequentialPolicy,
+    avg_bitrate_bps: Option<u64>,
+    confirmed_total_bytes: Option<u64>,
+    stream_max_bytes: u64,
+    sample: Option<PlaybackSample>,
+    now_ms: u64,
+) -> u64 {
+    if sample is .Some(s) {
+        if s.paused {
+            return 0u64
+        }
+    }
+
+    let credible_bps: Option<u64> = match avg_bitrate_bps {
+        .Some(bps) if bps >= MIN_CREDIBLE_BPS && bps <= MAX_CREDIBLE_BPS => .Some(bps)
+        _ => {
+            match (confirmed_total_bytes, sample) {
+                (.Some(total), .Some(s)) if s.duration_ms >= MIN_CREDIBLE_DURATION_MS && s.duration_ms <= MAX_CREDIBLE_DURATION_MS => {
+                    let est = (total * 8000u64) / s.duration_ms
+                    if est >= MIN_CREDIBLE_BPS && est <= MAX_CREDIBLE_BPS { .Some(est) } else { .None }
+                }
+                _ => .None
+            }
+        }
+    }
+
+    let has_buffer = false
+    if sample is .Some(s) {
+        if s.buffer is .Some(b) {
+            has_buffer = true
+            let waits_rose = match p.last_waits {
+                .Some(prev) => b.rebuffer_count > prev
+                .None => false
+            }
+            let low_buf = match b.buffered_ms {
+                .Some(ms) => ms <= 1500u64
+                .None => false
+            }
+            if b.started && !b.seek_recovery && b.loading && low_buf && (b.rebuffering || waits_rose) {
+                p.boost_until_ms = .Some(s.at_ms + BOOST_WINDOW_MS)
+            }
+            p.last_waits = .Some(b.rebuffer_count)
+        } else {
+            p.last_waits = .None
+        }
+    } else {
+        p.last_waits = .None
+    }
+
+    let boosted = match p.boost_until_ms {
+        .Some(until) => has_buffer && now_ms < until
+        .None => false
+    }
+    let secs: u64 = if boosted { 15u64 } else { 10u64 }
+    let raw_target = match credible_bps {
+        .Some(rate) => (rate * secs) / 8u64
+        .None => FALLBACK_TARGET_BYTES
+    }
+    if raw_target < stream_max_bytes { raw_target } else { stream_max_bytes }
+}
+
+/// Linear 64 KiB coalesced block holding its own `MemoryPermit`.
+pub linear struct ReserveBlock {
+    pub data: Vec<u8>
+    pub permit: MemoryPermit
+}
+
+/// Linear sequential reserve queue: every queued block carries its linear permit;
+/// dropping or cancelling without draining is a compile-time error.
+pub linear struct SequentialReserve {
+    pub blocks: Vec<ReserveBlock>
+    pub head: u64
+    pub queued_bytes: u64
+    pub target_bytes: u64
+}
+
+pub fn SequentialReserve.new() -> SequentialReserve {
+    SequentialReserve {
+        blocks: Vec.new_linear<ReserveBlock>(),
+        head: 0u64,
+        queued_bytes: 0u64,
+        target_bytes: 0u64,
+    }
+}
+
+pub fn SequentialReserve.set_target(mut r: SequentialReserve, target: u64) {
+    r.target_bytes = target
+}
+
+/// Push bytes into coalesced 64 KiB blocks up to `target_bytes` and budget limits.
+/// Returns the number of bytes accepted.
+pub fn SequentialReserve.push_bytes(
+    mut r: SequentialReserve,
+    mut s: StreamBudget,
+    mut g: MemoryBudget,
+    chunk: [u8],
+) -> u64 {
+    let written: u64 = 0u64
+    let total_len = chunk.len()
+    while written < total_len && r.queued_bytes < r.target_bytes {
+        let need_new = if r.blocks.len() <= r.head {
+            true
+        } else {
+            let last_idx = r.blocks.len() - 1u64
+            r.blocks[last_idx].data.len() >= BLOCK_BYTES
+        }
+        if need_new {
+            let .Some(permit) = s.try_reserve(mut g, BLOCK_BYTES, false) else {
+                break
+            }
+            let blk = ReserveBlock {
+                data: Vec.with_capacity<u8>(BLOCK_BYTES),
+                permit: permit,
+            }
+            r.blocks.push_linear(move blk)
+        }
+        let last_idx = r.blocks.len() - 1u64
+        let free_in_blk = BLOCK_BYTES - r.blocks[last_idx].data.len()
+        let rem_target = r.target_bytes - r.queued_bytes
+        let rem_chunk = total_len - written
+        let take1 = if free_in_blk < rem_target { free_in_blk } else { rem_target }
+        let take = if take1 < rem_chunk { take1 } else { rem_chunk }
+        if take == 0u64 {
+            break
+        }
+        let k: u64 = 0u64
+        while k < take {
+            r.blocks[last_idx].data.push(chunk[written + k])
+            k += 1u64
+        }
+        written += take
+        r.queued_bytes += take
+    }
+    written
+}
+
+/// Pop the next ready block for LAN delivery and immediately release its linear permit.
+pub fn SequentialReserve.pop_front_block(
+    mut r: SequentialReserve,
+    mut s: StreamBudget,
+    mut g: MemoryBudget,
+) -> Option<Vec<u8>> {
+    if r.head >= r.blocks.len() {
+        return .None
+    }
+    let out_data: Vec<u8> = []
+    let popped = false
+    let kept = Vec.new_linear<ReserveBlock>()
+    let head_idx = r.head
+    let idx: u64 = 0u64
+    let old = std.mem.replace(mut r.blocks, Vec.new_linear<ReserveBlock>())
+    old.drain_with { move blk =>
+        let ReserveBlock { data, permit } = blk
+        if idx == head_idx && !popped {
+            let n = data.len()
+            if r.queued_bytes >= n { r.queued_bytes -= n } else { r.queued_bytes = 0u64 }
+            s.release(mut g, move permit)
+            out_data = data
+            popped = true
+        } else if idx > head_idx {
+            kept.push_linear(ReserveBlock { data: data, permit: permit })
+        } else {
+            s.release(mut g, move permit)
+        }
+        idx += 1u64
+    }
+    let empty_old = std.mem.replace(mut r.blocks, move kept)
+    empty_old.drain_with { move blk =>
+        let ReserveBlock { data: _, permit } = blk
+        s.release(mut g, move permit)
+    }
+    r.head = 0u64
+    if popped { .Some(out_data) } else { .None }
+}
+
+/// Cancel and drain EVERY remaining block, returning all linear permits to budgets
+/// and recording discarded bytes.
+pub fn SequentialReserve.cancel_and_drain(
+    move r: SequentialReserve,
+    mut s: StreamBudget,
+    mut g: MemoryBudget,
+) -> u64 {
+    let SequentialReserve { blocks, head: _, queued_bytes: _, target_bytes: _ } = r
+    let discarded: u64 = 0u64
+    blocks.drain_with { move blk =>
+        let ReserveBlock { data, permit } = blk
+        discarded += data.len()
+        s.release(mut g, move permit)
+    }
+    g.discarded_bytes += discarded
+    discarded
+}
+
+/// Parallel-range sliding-window slot state machine (for `auto`/`on` modes).
+@derive(Copy, Eq, Show)
+pub enum SlotStatus {
+    Empty
+    InFlight
+    Ready
+    Failed
+}
+
+@derive(Copy)
+pub struct RangeSlot {
+    pub index: u64
+    pub start_offset: u64
+    pub end_offset: u64
+    pub status: SlotStatus
+    pub active_attempts: u8
+    pub next_attempt_id: u64
+    pub retries: u8
+    pub delivered_offset: u64
+}
+
+/// Pure deterministic controller configuration matching `docs/READAHEAD-BENCHMARK.md`.
+@derive(Copy)
+pub struct ControllerConfig {
+    pub chunk_bytes: u64
+    pub max_workers: u32
+    pub auto_window_ms: u64
+    pub runway_low_pct: u32
+    pub runway_high_pct: u32
+    pub control_tick_ms: u64
+    pub hedge_delay_ms: u64
+    pub max_frontier_retries: u8
+    pub max_speculative_retries: u8
+}
+
+pub fn ControllerConfig.production() -> ControllerConfig {
+    ControllerConfig {
+        chunk_bytes: 2u64 * 1024u64 * 1024u64,
+        max_workers: 4u32,
+        auto_window_ms: 1250u64,
+        runway_low_pct: 25u32,
+        runway_high_pct: 75u32,
+        control_tick_ms: 50u64,
+        hedge_delay_ms: 1200u64,
+        max_frontier_retries: 5u8,
+        max_speculative_retries: 3u8,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum UpstreamPressure {
+    Normal
+    RateLimited
+    Plain503
+}
+
+/// Decide target worker count for `auto` mode given observed runway (ms), active 429/503
+/// backoff, and current worker count (1..=max_workers).
+pub fn decide_worker_count(
+    cfg: ControllerConfig,
+    current_workers: u32,
+    runway_ms: u64,
+    pressure: UpstreamPressure,
+    stable_high_ms: u64,
+) -> u32 {
+    match pressure {
+        .RateLimited | .Plain503 => { return 1u32 }
+        .Normal => {}
+    }
+    let low_ms = (cfg.auto_window_ms * cfg.runway_low_pct.to_u64()) / 100u64
+    let high_ms = (cfg.auto_window_ms * cfg.runway_high_pct.to_u64()) / 100u64
+    if runway_ms < low_ms && current_workers < cfg.max_workers {
+        return current_workers + 1u32
+    }
+    if runway_ms > high_ms && stable_high_ms >= 5000u64 && current_workers > 1u32 {
+        return current_workers - 1u32
+    }
+    if current_workers == 0u32 { 1u32 } else { current_workers }
+}

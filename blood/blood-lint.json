@@ -1,0 +1,6 @@
+{
+  "affine": [
+    "velvet.readahead.MemoryBudget",
+    "velvet.readahead.StreamBudget"
+  ]
+}
