@@ -1,0 +1,39 @@
+/// The warm catalog: what the home screen shows before any provider answers. An item's artwork
+/// palette is part of its JSON payload, as in the Rust store; there is no palette table.
+namespace velvet.store
+
+/// A row to write; the caller has merged it with what [[Store.catalog_item]] returned.
+pub struct CatalogRow { id: str, kind: str, payload: str }
+
+pub struct Rail { id: str, section: str, title: str, card_style: str, position: i64, payload: str }
+
+pub fn Store.save_catalog(mut s: Store, rows: [CatalogRow]) needs { Native, std.sys.Clock } fails { velvet.native.sqlite.SqlError } {
+    let now = stamp(std.sys.Clock.wall())
+    s.db.write { mut db =>
+        for r in rows {
+            let _ = run(mut db, "INSERT INTO catalog_items(id, kind, payload, updated_at) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(id) DO UPDATE SET kind = excluded.kind, payload = excluded.payload, updated_at = excluded.updated_at", [r.id, r.kind, r.payload, now])?
+        }
+    }?
+}
+
+pub fn Store.catalog_item(mut s: Store, id: str) -> Option<str> needs { Native } fails { velvet.native.sqlite.SqlError } {
+    first_text(mut s.db, "SELECT payload FROM catalog_items WHERE id = ?1", [id])?
+}
+
+pub fn Store.save_rail(mut s: Store, rail: Rail) needs { Native, std.sys.Clock } fails { velvet.native.sqlite.SqlError } {
+    let put = s.db.prepare("INSERT INTO catalog_rails(id, section, title, card_style, position, payload, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT(id) DO UPDATE SET section = excluded.section, title = excluded.title, card_style = excluded.card_style, position = excluded.position, payload = excluded.payload, updated_at = excluded.updated_at")?
+    defer put.finish(mut s.db)
+    put.bind_text(1, rail.id)?
+    put.bind_text(2, rail.section)?
+    put.bind_text(3, rail.title)?
+    put.bind_text(4, rail.card_style)?
+    put.bind_int(5, rail.position)?
+    put.bind_text(6, rail.payload)?
+    put.bind_text(7, stamp(std.sys.Clock.wall()))?
+    put.run()?
+}
+
+/// Rail payloads in display order.
+pub fn Store.rails(mut s: Store) -> Vec<str> needs { Native } fails { velvet.native.sqlite.SqlError } {
+    texts(mut s.db, "SELECT payload FROM catalog_rails ORDER BY position, id", [])?
+}

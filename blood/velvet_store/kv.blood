@@ -1,0 +1,80 @@
+/// `brain_kv`, and the statement helpers the other tables share.
+namespace velvet.store
+
+/// Run `sql` with text parameters; returns the number of rows it changed.
+priv fn run(mut db: velvet.native.sqlite.Db, sql: str, args: [view str]) -> u64 needs { Native } fails { velvet.native.sqlite.SqlError } {
+    let q = db.prepare(sql)?
+    defer q.finish(mut db)
+    bind_all(mut q, args)?
+    q.run()?
+    db.changes()
+}
+
+priv fn bind_all(mut q: velvet.native.sqlite.Stmt, args: [view str]) needs { Native } fails { velvet.native.sqlite.SqlError } {
+    for i in 0..args.len() {
+        // Owned: the checker cannot see that binding copies, and refuses a view here.
+        q.bind_text(i.to_i32() + 1, args[i].to_owned())?
+    }
+}
+
+/// Column 0 of the first row.
+priv fn first_text(mut db: velvet.native.sqlite.Db, sql: str, args: [view str]) -> Option<str> needs { Native } fails { velvet.native.sqlite.SqlError } {
+    let q = db.prepare(sql)?
+    defer q.finish(mut db)
+    bind_all(mut q, args)?
+    if q.step()? { .Some(q.text(0)?) } else { .None }
+}
+
+/// Column 0 of every row.
+priv fn texts(mut db: velvet.native.sqlite.Db, sql: str, args: [view str]) -> Vec<str> needs { Native } fails { velvet.native.sqlite.SqlError } {
+    let q = db.prepare(sql)?
+    defer q.finish(mut db)
+    bind_all(mut q, args)?
+    let out: Vec<str> = []
+    while q.step()? { out.push(q.text(0)?) }
+    out
+}
+
+/// Columns 0 and 1 of every row.
+priv fn pairs(mut db: velvet.native.sqlite.Db, sql: str, args: [view str]) -> Vec<(str, str)> needs { Native } fails { velvet.native.sqlite.SqlError } {
+    let q = db.prepare(sql)?
+    defer q.finish(mut db)
+    bind_all(mut q, args)?
+    let out: Vec<(str, str)> = []
+    while q.step()? { out.push((q.text(0)?, q.text(1)?)) }
+    out
+}
+
+pub fn Store.kv_get(mut s: Store, key: str) -> Option<str> needs { Native } fails { velvet.native.sqlite.SqlError } {
+    first_text(mut s.db, "SELECT value FROM brain_kv WHERE key = ?1", [key])?
+}
+
+pub fn Store.kv_set(mut s: Store, key: str, value: str) needs { Native, std.sys.Clock } fails { velvet.native.sqlite.SqlError } {
+    let _ = run(mut s.db, PUT_KV, [key, value, stamp(std.sys.Clock.wall())])?
+}
+
+priv const PUT_KV: str = "INSERT INTO brain_kv(key, value, updated_at) VALUES (?1, ?2, ?3) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at"
+
+/// Write each entry whose key is not there yet, all or none.
+pub fn Store.kv_set_absent(mut s: Store, entries: [(str, str)]) needs { Native, std.sys.Clock } fails { velvet.native.sqlite.SqlError } {
+    let now = stamp(std.sys.Clock.wall())
+    s.db.write { mut db =>
+        for e in entries {
+            let _ = run(mut db, "INSERT OR IGNORE INTO brain_kv(key, value, updated_at) VALUES (?1, ?2, ?3)", [e.0, e.1, now])?
+        }
+    }?
+}
+
+pub fn Store.kv_delete(mut s: Store, key: str) -> bool needs { Native } fails { velvet.native.sqlite.SqlError } {
+    run(mut s.db, "DELETE FROM brain_kv WHERE key = ?1", [key])? > 0
+}
+
+/// Every entry whose key starts with `prefix`, in key order. A range on the primary key: the
+/// greatest code point ends every string that starts with the prefix.
+pub fn Store.kv_scan(mut s: Store, prefix: str) -> Vec<(str, str)> needs { Native } fails { velvet.native.sqlite.SqlError } {
+    pairs(mut s.db, "SELECT key, value FROM brain_kv WHERE key >= ?1 AND key < ?1 || char(1114111) ORDER BY key", [prefix])?
+}
+
+pub fn Store.kv_delete_prefix(mut s: Store, prefix: str) -> u64 needs { Native } fails { velvet.native.sqlite.SqlError } {
+    run(mut s.db, "DELETE FROM brain_kv WHERE key >= ?1 AND key < ?1 || char(1114111)", [prefix])?
+}

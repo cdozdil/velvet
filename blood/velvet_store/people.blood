@@ -1,0 +1,148 @@
+/// Screens, paired devices and household profiles. JSON payloads pass through as text: their types
+/// belong to `velvet.proto`.
+namespace velvet.store
+
+// ---------------------------------------------------------------------------
+// Screens (`devices`)
+// ---------------------------------------------------------------------------
+
+pub fn Store.register_device(mut s: Store, device_id: str, profile_json: str) needs { Native, std.sys.Clock } fails { velvet.native.sqlite.SqlError } {
+    let _ = run(mut s.db, "INSERT INTO devices(device_id, payload, updated_at) VALUES (?1, ?2, ?3) ON CONFLICT(device_id) DO UPDATE SET payload = excluded.payload, updated_at = excluded.updated_at", [device_id, profile_json, stamp(std.sys.Clock.wall())])?
+}
+
+pub fn Store.device(mut s: Store, device_id: str) -> Option<str> needs { Native } fails { velvet.native.sqlite.SqlError } {
+    first_text(mut s.db, "SELECT payload FROM devices WHERE device_id = ?1", [device_id])?
+}
+
+/// Every profile, most recently registered first.
+pub fn Store.devices(mut s: Store) -> Vec<str> needs { Native } fails { velvet.native.sqlite.SqlError } {
+    texts(mut s.db, "SELECT payload FROM devices ORDER BY updated_at DESC", [])?
+}
+
+/// Forget a screen with its viewer default, its overrides and what Radar decided for it: a TV can
+/// register again under the same id.
+pub fn Store.delete_device(mut s: Store, device_id: str) -> bool needs { Native } fails { velvet.native.sqlite.SqlError } {
+    s.db.write { mut db =>
+        let _ = run(mut db, "DELETE FROM profile_defaults WHERE device_id = ?1", [device_id])?
+        let _ = run(mut db, "DELETE FROM radar_results WHERE device_id = ?1", [device_id])?
+        let _ = run(mut db, "DELETE FROM brain_kv WHERE key = 'device_profile_override:' || ?1", [device_id])?
+        run(mut db, "DELETE FROM devices WHERE device_id = ?1", [device_id])? > 0
+    }?
+}
+
+// ---------------------------------------------------------------------------
+// Pairing (`enrolled_devices`): only a bearer token's hash is stored
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub enum Role { Remote, Tv { device_id: str } }
+
+/// Store a bearer. Pairing a phone also rotates the pairing code, in the same transaction. `false`
+/// when that TV is already enrolled: a new code cannot take over its id.
+pub fn Store.enroll(mut s: Store, token_hash: str, name: str, role: Role, next_code: str) -> bool
+    needs { Native, std.sys.Clock }
+    fails { velvet.native.sqlite.SqlError }
+{
+    let now = stamp(std.sys.Clock.wall())
+    s.db.write { mut db =>
+        let put = db.prepare("INSERT INTO enrolled_devices(token_hash, device_name, created_at, role, device_id) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(device_id) DO NOTHING")?
+        defer put.finish(mut db)
+        put.bind_text(1, token_hash)?
+        put.bind_text(2, name)?
+        put.bind_text(3, now)?
+        match role {
+            .Remote => put.bind_text(4, "remote")?
+            .Tv(device_id) => {
+                put.bind_text(4, "tv")?
+                put.bind_text(5, device_id)?
+            }
+        }
+        put.run()?
+        let added = db.changes() > 0
+        if added && role is .Remote { let _ = run(mut db, PUT_KV, ["pair_code", next_code, now])? }
+        added
+    }?
+}
+
+pub fn Store.role_of(mut s: Store, token_hash: str) -> Option<Role> needs { Native } fails { velvet.native.sqlite.SqlError } {
+    let q = s.db.prepare("SELECT role, device_id FROM enrolled_devices WHERE token_hash = ?1")?
+    defer q.finish(mut s.db)
+    q.bind_text(1, token_hash)?
+    if !q.step()? { return .None }
+    // Anything but a TV with an id has the lesser rights.
+    match (q.text(0)? == "tv", q.text_or_null(1)?) {
+        (true, .Some(device_id)) => .Some(.Tv(device_id))
+        _ => .Some(.Remote)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Profiles
+// ---------------------------------------------------------------------------
+
+/// A PBKDF2 PIN hash. Never part of a profile's JSON.
+pub struct StoredPin { salt: str, hash: str, pin_len: u8, iterations: u32, updated_at: str }
+
+/// Create or replace a profile. `name_key` is the lowercased name, unique in the household. A kids
+/// profile has no PIN of its own.
+pub fn Store.save_profile(mut s: Store, id: str, name_key: str, profile_json: str, is_kids: bool)
+    needs { Native }
+    fails { velvet.native.sqlite.SqlError, ViewerError, velvet.native.crypto.Error }
+{
+    check_viewer(mut s.db, id)?
+    s.db.write { mut db =>
+        let _ = run(mut db, "INSERT INTO household_profiles(id, name_key, data) VALUES (?1, ?2, ?3) ON CONFLICT(id) DO UPDATE SET name_key = excluded.name_key, data = excluded.data", [id, name_key, profile_json])?
+        if is_kids { let _ = run(mut db, "DELETE FROM profile_pins WHERE profile_id = ?1", [id])? }
+    }?
+}
+
+pub fn Store.profile(mut s: Store, id: str) -> Option<str> needs { Native } fails { velvet.native.sqlite.SqlError } {
+    first_text(mut s.db, "SELECT data FROM household_profiles WHERE id = ?1", [id])?
+}
+
+pub fn Store.profiles(mut s: Store) -> Vec<str> needs { Native } fails { velvet.native.sqlite.SqlError } {
+    texts(mut s.db, "SELECT data FROM household_profiles ORDER BY name_key", [])?
+}
+
+pub fn Store.set_pin(mut s: Store, id: str, pin: StoredPin)
+    needs { Native }
+    fails { velvet.native.sqlite.SqlError, ViewerError, velvet.native.crypto.Error }
+{
+    check_viewer(mut s.db, id)?
+    let put = s.db.prepare("INSERT INTO profile_pins(profile_id, salt, hash, pin_len, iterations, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(profile_id) DO UPDATE SET salt = excluded.salt, hash = excluded.hash, pin_len = excluded.pin_len, iterations = excluded.iterations, updated_at = excluded.updated_at")?
+    defer put.finish(mut s.db)
+    put.bind_text(1, id)?
+    put.bind_text(2, pin.salt)?
+    put.bind_text(3, pin.hash)?
+    put.bind_int(4, pin.pin_len.to_i64())?
+    put.bind_int(5, pin.iterations.to_i64())?
+    put.bind_text(6, pin.updated_at)?
+    put.run()?
+}
+
+pub fn Store.pin(mut s: Store, id: str) -> Option<StoredPin> needs { Native } fails { velvet.native.sqlite.SqlError } {
+    let q = s.db.prepare("SELECT salt, hash, pin_len, iterations, updated_at FROM profile_pins WHERE profile_id = ?1")?
+    defer q.finish(mut s.db)
+    q.bind_text(1, id)?
+    if !q.step()? { return .None }
+    .Some(StoredPin {
+        salt: q.text(0)?,
+        hash: q.text(1)?,
+        pin_len: q.int(2)?.to_u8(),
+        iterations: q.int(3)?.to_u32(),
+        updated_at: q.text(4)?,
+    })
+}
+
+pub fn Store.clear_pin(mut s: Store, id: str) -> bool needs { Native } fails { velvet.native.sqlite.SqlError } {
+    run(mut s.db, "DELETE FROM profile_pins WHERE profile_id = ?1", [id])? > 0
+}
+
+/// Who a screen starts as. `false` unless both the profile and the screen exist.
+pub fn Store.set_default_profile(mut s: Store, device_id: str, profile_id: str) -> bool needs { Native } fails { velvet.native.sqlite.SqlError } {
+    run(mut s.db, "INSERT INTO profile_defaults(device_id, viewer_id) SELECT ?1, id FROM household_profiles WHERE id = ?2 AND EXISTS (SELECT 1 FROM devices WHERE device_id = ?1) ON CONFLICT(device_id) DO UPDATE SET viewer_id = excluded.viewer_id", [device_id, profile_id])? > 0
+}
+
+pub fn Store.default_profiles(mut s: Store) -> Vec<(str, str)> needs { Native } fails { velvet.native.sqlite.SqlError } {
+    pairs(mut s.db, "SELECT device_id, viewer_id FROM profile_defaults", [])?
+}

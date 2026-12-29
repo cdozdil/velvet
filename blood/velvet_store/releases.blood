@@ -1,0 +1,210 @@
+/// What Velvet learned about release files: probed container facts, and how each TV model coped.
+namespace velvet.store
+
+/// Probed facts of one file. `has_cues` is 1 (present), 0 (verified absent) or -1 (unknown);
+/// `evidence` is the prober's own bit field.
+@derive(Eq, Show)
+pub struct ReleaseFacts {
+    info_hash: str
+    file_idx: i64
+    container: str
+    duration_ms: Option<i64>
+    vcodec: Option<str>
+    width: Option<i64>
+    height: Option<i64>
+    bit_depth: Option<i64>
+    fps_num: Option<i64>
+    fps_den: Option<i64>
+    hdr: Option<str>
+    dv_profile: Option<i64>
+    dv_bl_compat: Option<i64>
+    dv_has_el: bool
+    has_cues: i64
+    has_font_attachments: bool
+    attachment_bytes: i64
+    has_ordered_chapters: bool
+    os_file_hash: Option<str>
+    size_bytes: Option<i64>
+    audio_tracks_json: str
+    sub_tracks_json: str
+    evidence: i64
+    probed_at: std.time.Timestamp
+}
+
+priv const FACTS_COLS: str = "info_hash, file_idx, container, duration_ms, vcodec, width, height, bit_depth, fps_num, fps_den, hdr, dv_profile, dv_bl_compat, dv_has_el, has_cues, has_font_attachments, attachment_bytes, has_ordered_chapters, os_file_hash, size_bytes, audio_tracks_json, sub_tracks_json, evidence, probed_at"
+
+priv const UPSERT_FACTS: str = r"
+VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)
+ON CONFLICT(info_hash, file_idx) DO UPDATE SET
+    container = excluded.container, duration_ms = excluded.duration_ms, vcodec = excluded.vcodec,
+    width = excluded.width, height = excluded.height, bit_depth = excluded.bit_depth,
+    fps_num = excluded.fps_num, fps_den = excluded.fps_den, hdr = excluded.hdr,
+    dv_profile = excluded.dv_profile, dv_bl_compat = excluded.dv_bl_compat, dv_has_el = excluded.dv_has_el,
+    has_cues = excluded.has_cues, has_font_attachments = excluded.has_font_attachments,
+    attachment_bytes = excluded.attachment_bytes, has_ordered_chapters = excluded.has_ordered_chapters,
+    os_file_hash = excluded.os_file_hash, size_bytes = excluded.size_bytes,
+    audio_tracks_json = excluded.audio_tracks_json, sub_tracks_json = excluded.sub_tracks_json,
+    evidence = excluded.evidence, probed_at = excluded.probed_at
+WHERE excluded.probed_at >= release_facts.probed_at"
+
+/// Info hashes are stored trimmed and lowercase.
+priv fn normal_hash(raw: str) -> str { std.text.ascii_lower_str(raw.trim()) }
+
+/// Store facts; `false` when a newer probe of the file is already there.
+pub fn Store.save_facts(mut s: Store, f: ReleaseFacts) -> bool needs { Native } fails { velvet.native.sqlite.SqlError } {
+    let put = s.db.prepare("INSERT INTO release_facts ($FACTS_COLS) $UPSERT_FACTS")?
+    defer put.finish(mut s.db)
+    put.bind_text(1, normal_hash(f.info_hash))?
+    put.bind_int(2, f.file_idx)?
+    put.bind_text(3, f.container)?
+    put.bind_int_or_null(4, f.duration_ms)?
+    put.bind_text_or_null(5, f.vcodec)?
+    put.bind_int_or_null(6, f.width)?
+    put.bind_int_or_null(7, f.height)?
+    put.bind_int_or_null(8, f.bit_depth)?
+    put.bind_int_or_null(9, f.fps_num)?
+    put.bind_int_or_null(10, f.fps_den)?
+    put.bind_text_or_null(11, f.hdr)?
+    put.bind_int_or_null(12, f.dv_profile)?
+    put.bind_int_or_null(13, f.dv_bl_compat)?
+    put.bind_bool(14, f.dv_has_el)?
+    put.bind_int(15, std.num.clamp(f.has_cues, -1, 1))?
+    put.bind_bool(16, f.has_font_attachments)?
+    put.bind_int(17, f.attachment_bytes)?
+    put.bind_bool(18, f.has_ordered_chapters)?
+    put.bind_text_or_null(19, f.os_file_hash)?
+    put.bind_int_or_null(20, f.size_bytes)?
+    put.bind_text(21, f.audio_tracks_json)?
+    put.bind_text(22, f.sub_tracks_json)?
+    put.bind_int(23, f.evidence)?
+    put.bind_text(24, stamp_fixed(f.probed_at, 3))?
+    put.run()?
+    s.db.changes() > 0
+}
+
+pub fn Store.facts(mut s: Store, info_hash: str, file_idx: i64) -> Option<ReleaseFacts> needs { Native } fails { velvet.native.sqlite.SqlError } {
+    let q = s.db.prepare("SELECT $FACTS_COLS FROM release_facts WHERE info_hash = ?1 AND file_idx = ?2")?
+    defer q.finish(mut s.db)
+    q.bind_text(1, normal_hash(info_hash))?
+    q.bind_int(2, file_idx)?
+    if !q.step()? { return .None }
+    .Some(ReleaseFacts {
+        info_hash: q.text(0)?,
+        file_idx: q.int(1)?,
+        container: q.text(2)?,
+        duration_ms: q.int_or_null(3)?,
+        vcodec: q.text_or_null(4)?,
+        width: q.int_or_null(5)?,
+        height: q.int_or_null(6)?,
+        bit_depth: q.int_or_null(7)?,
+        fps_num: q.int_or_null(8)?,
+        fps_den: q.int_or_null(9)?,
+        hdr: q.text_or_null(10)?,
+        dv_profile: q.int_or_null(11)?,
+        dv_bl_compat: q.int_or_null(12)?,
+        dv_has_el: q.bool(13)?,
+        has_cues: q.int(14)?,
+        has_font_attachments: q.bool(15)?,
+        attachment_bytes: q.int(16)?,
+        has_ordered_chapters: q.bool(17)?,
+        os_file_hash: q.text_or_null(18)?,
+        size_bytes: q.int_or_null(19)?,
+        audio_tracks_json: q.text(20)?,
+        sub_tracks_json: q.text(21)?,
+        evidence: q.int(22)?,
+        probed_at: parse_stamp(q.text(23)?)?,
+    })
+}
+
+@derive(Copy, Eq, Show)
+pub enum PlayResult { Ok, DecoderError, NetworkError }
+
+/// One playback, as a TV reported it. `ttff_ms` counts on success and `error_code` on failure.
+pub struct PlayReport {
+    info_hash: str
+    file_idx: i64
+    device_model: str
+    result: PlayResult
+    ttff_ms: Option<i64>
+    drops_per_min: Option<f64>
+    error_code: Option<str>
+    at: std.time.Timestamp
+}
+
+/// `decoder_fails` is a streak that a successful play ends; the other counts are totals, and
+/// `avg_drops_pmin` is a moving average.
+@derive(Eq, Show)
+pub struct Outcome {
+    plays_ok: i64
+    decoder_fails: i64
+    network_fails: i64
+    last_ttff_ms: Option<i64>
+    avg_drops_pmin: Option<f64>
+    last_error_code: Option<str>
+}
+
+priv const OUTCOME_COLS: str = "plays_ok, decoder_fails, network_fails, last_ttff_ms, avg_drops_pmin, last_error_code"
+
+priv const RECORD_PLAY: str = r"
+INSERT INTO release_outcome (info_hash, file_idx, device_model, plays_ok, decoder_fails, network_fails, last_ttff_ms, avg_drops_pmin, last_error_code, updated_at)
+VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+ON CONFLICT(info_hash, file_idx, device_model) DO UPDATE SET
+    plays_ok = release_outcome.plays_ok + excluded.plays_ok,
+    decoder_fails = CASE WHEN excluded.plays_ok = 1 THEN 0
+        ELSE release_outcome.decoder_fails + excluded.decoder_fails END,
+    network_fails = release_outcome.network_fails + excluded.network_fails,
+    last_ttff_ms = COALESCE(excluded.last_ttff_ms, release_outcome.last_ttff_ms),
+    avg_drops_pmin = CASE
+        WHEN excluded.avg_drops_pmin IS NULL THEN release_outcome.avg_drops_pmin
+        WHEN release_outcome.avg_drops_pmin IS NULL THEN excluded.avg_drops_pmin
+        ELSE release_outcome.avg_drops_pmin + 0.3 * (excluded.avg_drops_pmin - release_outcome.avg_drops_pmin) END,
+    last_error_code = CASE WHEN excluded.plays_ok = 0 THEN excluded.last_error_code ELSE release_outcome.last_error_code END,
+    updated_at = MAX(release_outcome.updated_at, excluded.updated_at)
+RETURNING "
+
+/// Fold one report into the file's record for that TV model and return the record.
+pub fn Store.record_play(mut s: Store, r: PlayReport) -> Outcome needs { Native } fails { velvet.native.sqlite.SqlError } {
+    let ok = r.result is .Ok
+    let q = s.db.prepare("$RECORD_PLAY$OUTCOME_COLS")?
+    defer q.finish(mut s.db)
+    q.bind_text(1, normal_hash(r.info_hash))?
+    q.bind_int(2, r.file_idx)?
+    q.bind_text(3, normal_model(r.device_model))?
+    q.bind_bool(4, ok)?
+    q.bind_bool(5, r.result is .DecoderError)?
+    q.bind_bool(6, r.result is .NetworkError)?
+    match r.ttff_ms { .Some(ms) if ok && ms >= 0 => q.bind_int(7, ms)?, _ => () }
+    match r.drops_per_min { .Some(d) if d >= 0.0 && d < std.f64.INFINITY => q.bind_real(8, d)?, _ => () }
+    match r.error_code { .Some(code) if !ok => q.bind_text(9, code)?, _ => () }
+    q.bind_text(10, stamp_fixed(r.at, 3))?
+    if !q.step()? { fail velvet.native.sqlite.SqlError { code: 20, message: "RETURNING gave no row" } }
+    let out = outcome_row(q)?
+    // A write with RETURNING commits when it has run to the end.
+    while q.step()? {}
+    out
+}
+
+priv fn normal_model(raw: str) -> str {
+    let model = raw.trim()
+    if model.is_empty() { "unknown" } else { model }
+}
+
+priv fn outcome_row(q: velvet.native.sqlite.Stmt) -> Outcome needs { Native } fails { velvet.native.sqlite.SqlError } {
+    Outcome {
+        plays_ok: q.int(0)?,
+        decoder_fails: q.int(1)?,
+        network_fails: q.int(2)?,
+        last_ttff_ms: q.int_or_null(3)?,
+        avg_drops_pmin: q.real_or_null(4)?,
+        last_error_code: q.text_or_null(5)?,
+    }
+}
+
+pub fn Store.outcome(mut s: Store, info_hash: str, file_idx: i64, device_model: str) -> Option<Outcome> needs { Native } fails { velvet.native.sqlite.SqlError } {
+    let q = s.db.prepare("SELECT $OUTCOME_COLS FROM release_outcome WHERE info_hash = ?1 AND file_idx = ?2 AND device_model = ?3")?
+    defer q.finish(mut s.db)
+    q.bind_text(1, normal_hash(info_hash))?
+    q.bind_int(2, file_idx)?
+    q.bind_text(3, normal_model(device_model))?
+    if q.step()? { .Some(outcome_row(q)?) } else { .None }
+}

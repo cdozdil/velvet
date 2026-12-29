@@ -1,0 +1,216 @@
+/// Opening, checking and migrating the database.
+///
+/// The rules a rollback depends on, in the order [[Store.open]] applies them:
+/// 1. A database from a newer Velvet is refused through a read-only connection, before anything
+///    could be written to it or its WAL. (SQLite may leave an empty `-wal` and a `-shm` beside it.)
+/// 2. A database that is about to be migrated is copied to `<db>.pre-<epoch>` first.
+/// 3. The schema, the seed rows and the stamp are committed together or not at all.
+///
+/// The Rust store and this one may take turns on one file: both keep the same stamp.
+namespace velvet.store
+
+/// High half of `PRAGMA user_version`. Add 1 with every change to the schema; never decrease it.
+pub const SCHEMA_EPOCH: i64 = 0x560B
+/// The oldest epoch whose migration is only new tables: 0x560B added `reception_cache`. Anything
+/// older needs data fixes that only the Rust store has.
+priv const OLDEST_EPOCH: i64 = 0x560A
+/// Snapshots kept beside the live database.
+priv const MAX_SNAPSHOTS: u64 = 2
+
+/// The viewer whose rows predate profiles.
+pub const HOUSEHOLD: str = "household"
+
+pub bundle Native = { velvet.native.sqlite.Sys, velvet.native.crypto.Sys }
+
+@derive(Eq, Show)
+pub enum OpenError {
+    /// Written by a newer Velvet: upgrade, or restore a `*.pre-*` snapshot. No data was touched.
+    Newer { epoch: i64 }
+    /// Open it once with the Rust brain, which migrates it. No data was touched.
+    TooOld { epoch: i64 }
+    /// The file claims a known epoch but lacks this column. Nothing was changed.
+    Damaged { missing: str }
+}
+
+pub linear struct Store { priv db: velvet.native.sqlite.Db }
+
+pub fn Store.open(path: str) -> Store
+    needs { Native, std.sys.Fs }
+    fails { velvet.native.sqlite.SqlError, OpenError, std.sys.IoError, velvet.native.crypto.Error }
+{
+    if (try std.path.parent(path)) is .Ok(dir) { std.sys.Fs.make_dir_all(dir)? }
+    let found = if std.sys.Fs.exists(path)? && std.sys.Fs.stat(path)?.len > 0 { probe(path)? } else { Found.Empty }
+    let db = velvet.native.sqlite.Db.open(path, .{})?
+    errdefer db.close()
+    if found is .Epoch(epoch) && epoch < SCHEMA_EPOCH { snapshot(mut db, path, epoch)? }
+    db.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA cache_size = -8192; PRAGMA temp_store = MEMORY")?
+    migrate(mut db)?
+    Store { db }
+}
+
+pub fn Store.close(move s: Store) needs { Native } {
+    let Store { db } = move s
+    db.close()
+}
+
+@derive(Copy)
+priv enum Found { Empty, Epoch(i64) }
+
+/// Read the epoch without being able to write.
+priv fn probe(path: str) -> Found needs { Native } fails { velvet.native.sqlite.SqlError, OpenError } {
+    let db = velvet.native.sqlite.Db.open(path, mode: .ReadOnly)?
+    defer db.close()
+    let stamp = db.query_int("PRAGMA user_version")?
+    let epoch = stamp >> 16
+    if stamp == 0 && db.query_int("SELECT count(*) FROM sqlite_master")? == 0 { return .Empty }
+    if epoch < 0 || epoch > SCHEMA_EPOCH { fail OpenError.Newer { epoch } }
+    if epoch < OLDEST_EPOCH { fail OpenError.TooOld { epoch } }
+    .Epoch(epoch)
+}
+
+/// The epoch and SQLite's schema cookie, so DDL from outside Velvet also forces the migration.
+priv fn current_stamp(mut db: velvet.native.sqlite.Db) -> i64 needs { Native } fails { velvet.native.sqlite.SqlError } {
+    let cookie = db.query_int("PRAGMA schema_version")?
+    // A cookie that does not fit never matches, which is the safe side.
+    if cookie > 0xffff { return SCHEMA_EPOCH << 16 }
+    (SCHEMA_EPOCH << 16) | cookie
+}
+
+priv fn migrate(mut db: velvet.native.sqlite.Db)
+    needs { Native }
+    fails { velvet.native.sqlite.SqlError, OpenError, velvet.native.crypto.Error }
+{
+    if db.query_int("PRAGMA user_version")? == current_stamp(mut db)? { return }
+    let cursor_key = velvet.native.crypto.random_hex(32)?
+    let tx = db.begin()?
+    {
+        errdefer tx.rollback(mut db)
+        build(mut db, cursor_key)?
+    }
+    tx.commit(mut db)?
+}
+
+priv fn build(mut db: velvet.native.sqlite.Db, cursor_key: str) needs { Native } fails { velvet.native.sqlite.SqlError, OpenError } {
+    db.exec(SCHEMA)?
+    db.exec(SEED)?
+    let key = db.prepare("INSERT OR IGNORE INTO brain_kv(key, value, updated_at) VALUES ('lens.cursor_key', ?1, '1970-01-01T00:00:00+00:00')")?
+    defer key.finish(mut db)
+    key.bind_text(1, cursor_key)?
+    key.run()?
+    if missing_column(mut db)? is .Some(missing) { fail OpenError.Damaged { missing } }
+    // Read after the DDL: the transaction's own cookie.
+    let stamp = current_stamp(mut db)?
+    db.exec("PRAGMA user_version = $stamp")?
+}
+
+/// Rows the Rust store expects in every database.
+priv const SEED: str = r"
+INSERT OR IGNORE INTO work_id_sequence(singleton, next_id)
+    SELECT 1, COALESCE((SELECT work_id FROM works ORDER BY work_id DESC LIMIT 1), 0) + 1;
+INSERT OR IGNORE INTO search_revision(id, revision) VALUES (1, 0);
+"
+
+priv const COLUMNS: str = r"
+SELECT t.name || '.' || c.name FROM sqlite_master t JOIN pragma_table_info(t.name) c
+WHERE t.type = 'table' ORDER BY 1"
+
+/// The first column of [[SCHEMA]] that `db` lacks: `IF NOT EXISTS` keeps a table of another shape.
+priv fn missing_column(mut db: velvet.native.sqlite.Db) -> Option<str> needs { Native } fails { velvet.native.sqlite.SqlError } {
+    let have: Set<str> = Set.new()
+    for c in move columns_of(mut db)? { let _ = have.insert(c) }
+    let reference = velvet.native.sqlite.Db.open(":memory:", .{})?
+    defer reference.close()
+    reference.exec(SCHEMA)?
+    for c in columns_of(mut reference)? {
+        if !have.contains(c) { return .Some(c.clone()) }
+    }
+    .None
+}
+
+priv fn columns_of(mut db: velvet.native.sqlite.Db) -> Vec<str> needs { Native } fails { velvet.native.sqlite.SqlError } {
+    let q = db.prepare(COLUMNS)?
+    defer q.finish(mut db)
+    let out: Vec<str> = []
+    while q.step()? { out.push(q.text(0)?) }
+    out
+}
+
+/// Publish `<db>.pre-<epoch>` atomically, then drop all but the newest [[MAX_SNAPSHOTS]].
+priv fn snapshot(mut db: velvet.native.sqlite.Db, path: str, epoch: i64)
+    needs { Native, std.sys.Fs }
+    fails { velvet.native.sqlite.SqlError, std.sys.IoError, velvet.native.crypto.Error }
+{
+    let hex: str = ""
+    std.text.push_hex_u64(mut hex, epoch.to_u64(), 4)
+    let target = "$path.pre-$hex"
+    let suffix = velvet.native.crypto.random_hex(8)?
+    let temp = "$target.tmp-$suffix"
+    errdefer { let _ = try std.sys.Fs.remove(temp) }
+    db.backup_to(temp)?
+    sync_file(temp)?
+    std.sys.Fs.rename(temp, target)?
+    prune_snapshots(path)?
+}
+
+priv fn sync_file(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.sync(fd, .Stable)?
+}
+
+priv fn prune_snapshots(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.parent(path) ?? "."
+    let base = std.path.file_name(path) ?? path.clone()
+    let prefix = "$base.pre-"
+    let names: Vec<str> = []
+    for entry in std.sys.Fs.list(dir)? {
+        // Exactly four hex digits: no `-wal` companion and no temporary file.
+        if entry.name.len() == prefix.len() + 4 && entry.name.starts_with(prefix) { names.push(entry.name.clone()) }
+    }
+    names.sort()
+    let extra = if names.len() > MAX_SNAPSHOTS { names.len() - MAX_SNAPSHOTS } else { 0 }
+    for name in names[0..extra] {
+        let old = std.path.join(dir, name)
+        std.sys.Fs.remove(old)?
+        // The Rust store's snapshots may have one.
+        if std.sys.Fs.exists("$old-wal")? { std.sys.Fs.remove("$old-wal")? }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Timestamps
+//
+// Stored timestamps are compared as text, so a column has to keep the one format the Rust store
+// gives it: `Z` sorts after `.` and `+` before it.
+// ---------------------------------------------------------------------------
+
+/// `2026-12-28T10:00:00.250+00:00`: no fraction, or 3, 6 or 9 digits of it. Most columns.
+pub fn stamp(t: std.time.Timestamp) -> str {
+    let nanos = subsecond(t)
+    let digits: u64 = if nanos == 0 { 0 } else if nanos % 1_000_000 == 0 { 3 } else if nanos % 1000 == 0 { 6 } else { 9 }
+    stamp_as(t, digits, "+00:00")
+}
+
+/// Always `digits` fractional digits, then `Z`: 9 in `saved_items`, 3 in the release tables.
+priv fn stamp_fixed(t: std.time.Timestamp, digits: u64) -> str { stamp_as(t, digits, "Z") }
+
+priv fn subsecond(t: std.time.Timestamp) -> i64 { ((t.ns % 1_000_000_000) + 1_000_000_000) % 1_000_000_000 }
+
+priv fn stamp_as(t: std.time.Timestamp, digits: u64, zone: str) -> str {
+    let nanos = subsecond(t)
+    let whole = std.time.format_rfc3339(std.time.Timestamp { ns: t.ns - nanos })
+    let out = whole[0..19].clone()
+    if digits > 0 {
+        let all = "${1_000_000_000 + nanos}"
+        out.push(".")
+        out.push(all[1..1 + digits])
+    }
+    out.push(zone)
+    out
+}
+
+priv fn parse_stamp(s: str) -> std.time.Timestamp fails { velvet.native.sqlite.SqlError } {
+    std.time.parse_rfc3339(s) catch {
+        std.Malformed { .. } => fail velvet.native.sqlite.SqlError { code: 20, message: "not a timestamp: $s" }
+    }
+}

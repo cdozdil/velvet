@@ -1,0 +1,40 @@
+[package]
+name = "velvet-wasmhost"
+description = "Flat C ABI over Wasmtime's Component Model for the Blood brain: no callbacks, no async runtime, no network"
+version = "0.6.0"
+edition = "2024"
+rust-version = "1.99"
+license = "AGPL-3.0-only"
+publish = false
+
+# Detached from the Rust brain's workspace: this is one static library that the
+# Blood linker consumes, with its own lock file and its own release profile.
+[workspace]
+members = ["parity"]
+
+[lib]
+name = "velvet_wasmhost"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+sha2 = "0.10"
+# The feature list is the Rust brain's, so both hosts accept the same guests.
+wasmtime = { version = "=51.0.0", default-features = false, features = [
+    "std",
+    "runtime",
+    "cranelift",
+    "component-model",
+    "async",
+    "pooling-allocator",
+] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = "debuginfo"
+# `catch_unwind` on every export needs unwinding.
+panic = "unwind"
+
+[profile.release.package.parity]
+opt-level = 2

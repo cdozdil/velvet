@@ -1,0 +1,22 @@
+[package]
+name = "parity"
+description = "Rust counterpart of the Blood kill tests: the shipping brain identity and Turso store"
+version = "0.6.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+publish = false
+
+[dependencies]
+anyhow = "1"
+chrono = "0.4"
+hex = "0.4"
+libc = "0.2"
+ring = "0.17"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+tokio = { version = "1", features = ["rt", "macros", "sync", "time"] }
+turso = { version = "=0.8.4", default-features = false }
+velvet-artwork = { path = "../../../crates/velvet-artwork" }
+velvet-db = { path = "../../../crates/velvet-db" }
+velvet-proto = { path = "../../../crates/velvet-proto" }

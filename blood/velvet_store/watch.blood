@@ -1,0 +1,195 @@
+/// Watch progress and history removals.
+namespace velvet.store
+
+/// One bookmark. `kind` is the wire name (`movie`, `series`, `anime`).
+@derive(Eq, Show)
+pub struct WatchProgress {
+    media_id: str
+    kind: str
+    title: str
+    season: Option<u16>
+    episode: Option<u16>
+    position_secs: f64
+    duration_secs: Option<f64>
+    /// 0 to 100.
+    percent: f32
+    watched: bool
+    last_played: std.time.Timestamp
+}
+
+@derive(Copy, Eq, Show)
+pub enum ViewerError {
+    /// The profile was deleted or imported into another one; its rows must not come back.
+    Retired
+    /// A guest's audience is never written down.
+    Temporary
+}
+
+/// Newer or equal, and different: a stale or repeated report changes nothing.
+priv const UPSERT_PROGRESS: str = r"
+INSERT INTO watch_progress (
+    media_id, kind, title, season, episode, position_secs, duration_secs,
+    percent, watched, last_played, timer_stopped, viewer_id
+) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+ON CONFLICT (viewer_id, media_id, season, episode) DO UPDATE SET
+    kind = excluded.kind,
+    title = excluded.title,
+    position_secs = excluded.position_secs,
+    duration_secs = excluded.duration_secs,
+    percent = excluded.percent,
+    watched = excluded.watched,
+    timer_stopped = excluded.timer_stopped,
+    last_played = excluded.last_played
+WHERE watch_progress.last_played <= excluded.last_played
+  AND (
+    watch_progress.kind != excluded.kind OR watch_progress.title != excluded.title OR
+    watch_progress.position_secs != excluded.position_secs OR
+    watch_progress.duration_secs IS NOT excluded.duration_secs OR
+    watch_progress.percent != excluded.percent OR watch_progress.watched != excluded.watched OR
+    watch_progress.timer_stopped != excluded.timer_stopped OR
+    watch_progress.last_played != excluded.last_played
+  )"
+
+priv const PROGRESS_COLS: str = "media_id, kind, title, season, episode, position_secs, duration_secs, percent, watched, last_played"
+
+/// `series:7`, `anime:7` and `tv:7` are one show to history and Saved: `show:7`.
+pub fn canonical_key(media_id: str) -> str {
+    for prefix in ["series:", "anime:", "tv:"] {
+        if media_id.starts_with(prefix) { return "show:${media_id[prefix.len()..]}" }
+    }
+    media_id.clone()
+}
+
+/// A write that began before its viewer was deleted must not recreate the viewer's rows.
+priv fn check_viewer(mut db: velvet.native.sqlite.Db, viewer: str)
+    needs { Native }
+    fails { velvet.native.sqlite.SqlError, ViewerError, velvet.native.crypto.Error }
+{
+    if viewer == HOUSEHOLD { return }
+    if viewer.trim().is_empty() || viewer == "guest" { fail ViewerError.Temporary }
+    let digest = velvet.native.crypto.sha256(viewer)?
+    let q = db.prepare("SELECT 1 FROM retired_viewers WHERE digest = ?1")?
+    defer q.finish(mut db)
+    q.bind_blob(1, digest)?
+    if q.step()? { fail ViewerError.Retired }
+}
+
+/// Whether this title was removed from `viewer`'s history after `p` was played.
+priv fn was_removed(mut db: velvet.native.sqlite.Db, viewer: str, p: WatchProgress) -> bool needs { Native } fails { velvet.native.sqlite.SqlError } {
+    let q = db.prepare("SELECT cleared_through FROM history_tombstones WHERE viewer_id = ?1 AND title_key = ?2")?
+    defer q.finish(mut db)
+    q.bind_text(1, viewer)?
+    q.bind_text(2, canonical_key(p.media_id))?
+    if !q.step()? { return false }
+    p.last_played.ns <= parse_stamp(q.text(0)?)?.ns
+}
+
+/// Save one report; `false` when a newer or identical one, or a removal, already covers it.
+pub fn Store.save_progress(mut s: Store, viewer: str, p: WatchProgress, timer_stopped: bool) -> bool
+    needs { Native }
+    fails { velvet.native.sqlite.SqlError, ViewerError, velvet.native.crypto.Error }
+{
+    check_viewer(mut s.db, viewer)?
+    s.db.write { mut db =>
+        if was_removed(mut db, viewer, p)? { false } else { put_progress(mut db, viewer, p, timer_stopped)? }
+    }?
+}
+
+/// Save many reports in one transaction; returns how many changed something.
+pub fn Store.save_progress_batch(mut s: Store, viewer: str, reports: [WatchProgress]) -> u64
+    needs { Native }
+    fails { velvet.native.sqlite.SqlError, ViewerError, velvet.native.crypto.Error }
+{
+    check_viewer(mut s.db, viewer)?
+    s.db.write { mut db =>
+        let changed: u64 = 0
+        for p in reports {
+            if !was_removed(mut db, viewer, p)? && put_progress(mut db, viewer, p, false)? { changed += 1 }
+        }
+        changed
+    }?
+}
+
+priv fn put_progress(mut db: velvet.native.sqlite.Db, viewer: str, p: WatchProgress, timer_stopped: bool) -> bool
+    needs { Native }
+    fails { velvet.native.sqlite.SqlError }
+{
+    let put = db.prepare(UPSERT_PROGRESS)?
+    defer put.finish(mut db)
+    put.bind_text(1, p.media_id)?
+    put.bind_text(2, p.kind)?
+    put.bind_text(3, p.title)?
+    put.bind_int(4, unit_column(p.season))?
+    put.bind_int(5, unit_column(p.episode))?
+    put.bind_real(6, p.position_secs)?
+    put.bind_real_or_null(7, p.duration_secs)?
+    put.bind_real(8, p.percent.to_f64())?
+    put.bind_bool(9, p.watched)?
+    put.bind_text(10, stamp(p.last_played))?
+    put.bind_bool(11, timer_stopped)?
+    put.bind_text(12, viewer)?
+    put.run()?
+    db.changes() > 0
+}
+
+/// "No season" is -1: a primary key cannot hold a NULL that conflicts with itself.
+priv fn unit_column(unit: Option<u16>) -> i64 {
+    match unit { .Some(n) => n.to_i64(), .None => -1 }
+}
+
+priv fn unit_from(column: i64) -> Option<u16> {
+    if column < 0 || column > 0xffff { .None } else { .Some(column.to_u16()) }
+}
+
+priv fn progress_row(q: velvet.native.sqlite.Stmt) -> WatchProgress needs { Native } fails { velvet.native.sqlite.SqlError } {
+    WatchProgress {
+        media_id: q.text(0)?,
+        kind: q.text(1)?,
+        title: q.text(2)?,
+        season: unit_from(q.int(3)?),
+        episode: unit_from(q.int(4)?),
+        position_secs: q.real(5)?,
+        duration_secs: q.real_or_null(6)?,
+        percent: q.real(7)?.to_f32(),
+        watched: q.bool(8)?,
+        last_played: parse_stamp(q.text(9)?)?,
+    }
+}
+
+pub fn Store.progress(mut s: Store, viewer: str, media_id: str, season: Option<u16>, episode: Option<u16>) -> Option<WatchProgress>
+    needs { Native }
+    fails { velvet.native.sqlite.SqlError }
+{
+    let q = s.db.prepare("SELECT $PROGRESS_COLS FROM watch_progress WHERE viewer_id = ?1 AND media_id = ?2 AND season = ?3 AND episode = ?4")?
+    defer q.finish(mut s.db)
+    q.bind_text(1, viewer)?
+    q.bind_text(2, media_id)?
+    q.bind_int(3, unit_column(season))?
+    q.bind_int(4, unit_column(episode))?
+    if q.step()? { .Some(progress_row(q)?) } else { .None }
+}
+
+/// The most recently played bookmarks, newest first.
+pub fn Store.recent_progress(mut s: Store, viewer: str, limit: u32) -> Vec<WatchProgress>
+    needs { Native }
+    fails { velvet.native.sqlite.SqlError }
+{
+    let q = s.db.prepare("SELECT $PROGRESS_COLS FROM watch_progress WHERE viewer_id = ?1 ORDER BY last_played DESC, media_id LIMIT ?2")?
+    defer q.finish(mut s.db)
+    q.bind_text(1, viewer)?
+    q.bind_int(2, limit.to_i64())?
+    let out: Vec<WatchProgress> = []
+    while q.step()? { out.push(progress_row(q)?) }
+    out
+}
+
+/// Every bookmark of a show, across its `series:`, `anime:` and `tv:` spellings.
+pub fn Store.show_progress(mut s: Store, viewer: str, show: str) -> Vec<WatchProgress> needs { Native } fails { velvet.native.sqlite.SqlError } {
+    let q = s.db.prepare("SELECT $PROGRESS_COLS FROM watch_progress WHERE viewer_id = ?1 AND media_id IN ('series:' || ?2, 'anime:' || ?2, 'tv:' || ?2) AND season >= 0 AND episode >= 0 ORDER BY season, episode, last_played DESC")?
+    defer q.finish(mut s.db)
+    q.bind_text(1, viewer)?
+    q.bind_text(2, show)?
+    let out: Vec<WatchProgress> = []
+    while q.step()? { out.push(progress_row(q)?) }
+    out
+}

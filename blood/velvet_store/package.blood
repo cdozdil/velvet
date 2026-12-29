@@ -1,0 +1,12 @@
+/// `velvet.store`: Velvet's database on `libsqlite3`, in the file format, schema and epoch of the
+/// Rust store (`crates/velvet-db`).
+Package {
+    name: "velvet.store"
+    version: "0.6.0"
+    caps: [.Fs]
+    test_caps: [.Clock, .Env, .Fs]
+    deps: [
+        Dep { name: "velvet.native.sqlite", source: .Path { path: "../velvet_native/sqlite" }, caps: [], allow_ffi: true }
+        Dep { name: "velvet.native.crypto", source: .Path { path: "../velvet_native/crypto" }, caps: [.Fs], allow_ffi: true }
+    ]
+}

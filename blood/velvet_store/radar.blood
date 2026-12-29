@@ -1,0 +1,209 @@
+/// Saved titles and the Release Radar requests that hang off them.
+namespace velvet.store
+
+pub struct SavedTitle { media_id: str, kind: str, title: str, work_id: Option<i64> }
+
+/// Save a title. Saving it again keeps the first `saved_at`, and a title already saved under another
+/// spelling of the same work is replaced rather than doubled.
+pub fn Store.save_title(mut s: Store, viewer: str, t: SavedTitle)
+    needs { Native, std.sys.Clock }
+    fails { velvet.native.sqlite.SqlError, ViewerError, velvet.native.crypto.Error }
+{
+    check_viewer(mut s.db, viewer)?
+    let now = stamp_fixed(std.sys.Clock.wall(), 9)
+    let key = canonical_key(t.media_id)
+    s.db.write { mut db =>
+        let since = saved_since(mut db, viewer, key, t.work_id)?
+        if t.work_id is .Some(id) {
+            let work_id = "$id"
+            let _ = run(mut db, "DELETE FROM saved_items WHERE viewer_id = ?1 AND canonical_key != ?2 AND work_id = CAST(?3 AS INTEGER)", [viewer, key, work_id])?
+        }
+        let put = db.prepare("INSERT INTO saved_items(canonical_key, media_id, kind, title, work_id, saved_at, viewer_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT(viewer_id, canonical_key) DO UPDATE SET title = CASE WHEN excluded.title <> '' THEN excluded.title ELSE saved_items.title END, work_id = COALESCE(excluded.work_id, saved_items.work_id)")?
+        defer put.finish(mut db)
+        put.bind_text(1, key)?
+        put.bind_text(2, t.media_id)?
+        put.bind_text(3, t.kind)?
+        put.bind_text(4, t.title)?
+        put.bind_int_or_null(5, t.work_id)?
+        put.bind_text(6, since ?? now)?
+        put.bind_text(7, viewer)?
+        put.run()?
+    }?
+}
+
+/// When the title was first saved, under any spelling of the same work.
+priv fn saved_since(mut db: velvet.native.sqlite.Db, viewer: str, key: str, work_id: Option<i64>) -> Option<str> needs { Native } fails { velvet.native.sqlite.SqlError } {
+    let q = db.prepare("SELECT min(saved_at) FROM saved_items WHERE viewer_id = ?1 AND (canonical_key = ?2 OR work_id = ?3)")?
+    defer q.finish(mut db)
+    q.bind_text(1, viewer)?
+    q.bind_text(2, key)?
+    q.bind_int_or_null(3, work_id)?
+    if q.step()? { q.text_or_null(0)? } else { .None }
+}
+
+/// Remove a title from Saved, and stop watching for it.
+pub fn Store.unsave_title(mut s: Store, viewer: str, media_id: str) -> bool needs { Native } fails { velvet.native.sqlite.SqlError } {
+    let key = canonical_key(media_id)
+    s.db.write { mut db =>
+        let _ = stop_radar(mut db, viewer, key)?
+        run(mut db, "DELETE FROM saved_items WHERE viewer_id = ?1 AND canonical_key = ?2", [viewer, key])? > 0
+    }?
+}
+
+/// `media_id`s, most recently saved first.
+pub fn Store.saved_titles(mut s: Store, viewer: str) -> Vec<str> needs { Native } fails { velvet.native.sqlite.SqlError } {
+    texts(mut s.db, "SELECT media_id FROM saved_items WHERE viewer_id = ?1 ORDER BY saved_at DESC", [viewer])?
+}
+
+// ---------------------------------------------------------------------------
+// Release Radar
+// ---------------------------------------------------------------------------
+
+/// Requests per viewer.
+priv const MAX_REQUESTS: i64 = 256
+/// How long a Ready result may be acted on: the six-hour check and an hour of grace.
+priv const FRESH_SECS: i64 = 7 * 3600
+
+/// A request that is due, with what fences its publication: a result for another revision or
+/// generation is refused.
+@derive(Eq, Show)
+pub struct Monitor { viewer: str, key: str, revision: str, request_json: str, misses: i64, generation: i64 }
+
+pub struct RadarEntry { request_json: str, revision: str, result_json: Option<str>, acknowledged: bool, arrived: bool }
+
+/// Watch for a saved title. The same request again changes nothing; another one starts a new
+/// revision. `false` when the title is not saved or the viewer has [[MAX_REQUESTS]] already.
+pub fn Store.watch_title(mut s: Store, viewer: str, key: str, request_json: str) -> bool
+    needs { Native }
+    fails { velvet.native.sqlite.SqlError, ViewerError, velvet.native.crypto.Error }
+{
+    check_viewer(mut s.db, viewer)?
+    let revision = velvet.native.crypto.random_hex(16)?
+    let put = s.db.prepare("INSERT INTO radar_requests(viewer_id, title_key, revision, request) SELECT ?1, ?2, ?3, ?4 WHERE EXISTS (SELECT 1 FROM saved_items WHERE viewer_id = ?1 AND canonical_key = ?2) AND (EXISTS (SELECT 1 FROM radar_requests WHERE viewer_id = ?1 AND title_key = ?2) OR (SELECT count(*) FROM radar_requests WHERE viewer_id = ?1) < ?5) ON CONFLICT(viewer_id, title_key) DO UPDATE SET request = excluded.request, revision = excluded.revision, next_at = 0, misses = 0, acknowledged = 0, found_acknowledged = 0, arrived_at = 0 WHERE radar_requests.request != excluded.request")?
+    defer put.finish(mut s.db)
+    put.bind_text(1, viewer)?
+    put.bind_text(2, key)?
+    put.bind_text(3, revision)?
+    put.bind_text(4, request_json)?
+    put.bind_int(5, MAX_REQUESTS)?
+    put.run()?
+    s.db.changes() > 0 || first_text(mut s.db, "SELECT revision FROM radar_requests WHERE viewer_id = ?1 AND title_key = ?2", [viewer, key])?.is_some()
+}
+
+pub fn Store.unwatch_title(mut s: Store, viewer: str, key: str) -> bool needs { Native } fails { velvet.native.sqlite.SqlError } {
+    s.db.write { mut db => stop_radar(mut db, viewer, key)? }?
+}
+
+priv fn stop_radar(mut db: velvet.native.sqlite.Db, viewer: str, key: str) -> bool needs { Native } fails { velvet.native.sqlite.SqlError } {
+    let _ = run(mut db, "DELETE FROM radar_results WHERE viewer_id = ?1 AND title_key = ?2", [viewer, key])?
+    run(mut db, "DELETE FROM radar_requests WHERE viewer_id = ?1 AND title_key = ?2", [viewer, key])? > 0
+}
+
+pub fn Store.radar_due(mut s: Store, now: i64, limit: u32) -> Vec<Monitor> needs { Native } fails { velvet.native.sqlite.SqlError } {
+    let q = s.db.prepare("SELECT viewer_id, title_key, revision, request, misses, generation FROM radar_requests WHERE next_at <= ?1 ORDER BY next_at, rowid LIMIT ?2")?
+    defer q.finish(mut s.db)
+    q.bind_int(1, now)?
+    q.bind_int(2, limit.to_i64())?
+    let out: Vec<Monitor> = []
+    while q.step()? {
+        out.push(Monitor {
+            viewer: q.text(0)?,
+            key: q.text(1)?,
+            revision: q.text(2)?,
+            request_json: q.text(3)?,
+            misses: q.int(4)?,
+            generation: q.int(5)?,
+        })
+    }
+    out
+}
+
+/// When to look again. `false` when the request changed meanwhile.
+pub fn Store.radar_schedule(mut s: Store, m: Monitor, next_at: i64, misses: i64) -> bool needs { Native } fails { velvet.native.sqlite.SqlError } {
+    let put = s.db.prepare("UPDATE radar_requests SET next_at = ?1, misses = ?2 WHERE revision = ?3 AND generation = ?4 AND viewer_id = ?5 AND title_key = ?6")?
+    defer put.finish(mut s.db)
+    put.bind_int(1, next_at)?
+    put.bind_int(2, misses)?
+    put.bind_text(3, m.revision)?
+    put.bind_int(4, m.generation)?
+    put.bind_text(5, m.viewer)?
+    put.bind_text(6, m.key)?
+    put.run()?
+    s.db.changes() == 1
+}
+
+/// Store what a check found for one screen. `arrived_at` (Unix seconds) marks the request's first
+/// arrival; pass `.None` for a result that is not one. `false` when the request changed meanwhile.
+pub fn Store.radar_publish(mut s: Store, m: Monitor, screen: str, policy: str, result_json: str, arrived_at: Option<i64>) -> bool
+    needs { Native }
+    fails { velvet.native.sqlite.SqlError }
+{
+    s.db.write { mut db =>
+        let put = db.prepare("INSERT INTO radar_results(viewer_id, title_key, revision, device_id, policy, result, generation) SELECT viewer_id, title_key, revision, ?4, ?5, ?6, generation FROM radar_requests WHERE viewer_id = ?1 AND title_key = ?2 AND revision = ?3 AND generation = ?7 ON CONFLICT(viewer_id, title_key, device_id) DO UPDATE SET revision = excluded.revision, policy = excluded.policy, result = excluded.result, generation = excluded.generation")?
+        defer put.finish(mut db)
+        bind_all(mut put, [m.viewer, m.key, m.revision, screen, policy, result_json])?
+        put.bind_int(7, m.generation)?
+        put.run()?
+        let published = db.changes() == 1
+        if published && arrived_at is .Some(secs) {
+            let at = "$secs"
+            let _ = run(mut db, "UPDATE radar_requests SET arrived_at = CAST(?1 AS INTEGER) WHERE viewer_id = ?2 AND title_key = ?3 AND revision = ?4 AND arrived_at = 0", [at, m.viewer, m.key, m.revision])?
+        }
+        published
+    }?
+}
+
+/// A viewer's requests, newest first, each with this screen's current result.
+pub fn Store.radar_entries(mut s: Store, viewer: str, screen: str, policy: str) -> Vec<RadarEntry> needs { Native } fails { velvet.native.sqlite.SqlError } {
+    let q = s.db.prepare("SELECT r.request, r.revision, s.result, r.acknowledged, r.arrived_at FROM radar_requests r LEFT JOIN radar_results s ON r.viewer_id = s.viewer_id AND r.title_key = s.title_key AND r.revision = s.revision AND r.generation = s.generation AND s.device_id = ?2 AND s.policy = ?3 WHERE r.viewer_id = ?1 ORDER BY r.rowid DESC")?
+    defer q.finish(mut s.db)
+    bind_all(mut q, [viewer, screen, policy])?
+    let out: Vec<RadarEntry> = []
+    while q.step()? {
+        out.push(RadarEntry {
+            request_json: q.text(0)?,
+            revision: q.text(1)?,
+            result_json: q.text_or_null(2)?,
+            acknowledged: q.bool(3)?,
+            arrived: q.int(4)? > 0,
+        })
+    }
+    out
+}
+
+/// Dismiss the Ready arrival the viewer saw: exactly that revision, and only while its result is
+/// confirmed and fresh.
+pub fn Store.radar_dismiss(mut s: Store, viewer: str, key: str, revision: str, screen: str, policy: str, now: i64) -> bool
+    needs { Native }
+    fails { velvet.native.sqlite.SqlError }
+{
+    let put = s.db.prepare(r"
+UPDATE radar_requests SET acknowledged = 1, found_acknowledged = 1
+WHERE viewer_id = ?1 AND title_key = ?2 AND revision = ?3 AND acknowledged = 0
+  AND EXISTS (SELECT 1 FROM radar_results s
+      WHERE s.viewer_id = ?1 AND s.title_key = ?2 AND s.revision = ?3
+        AND s.generation = radar_requests.generation
+        AND s.device_id = ?4 AND s.policy = ?5
+        AND json_extract(s.result, '$.checked_at') BETWEEN ?6 AND ?7
+        AND json_extract(s.result, '$.state') = 'ready'
+        AND json_extract(s.result, '$.confidence') = 'confirmed')")?
+    defer put.finish(mut s.db)
+    bind_all(mut put, [viewer, key, revision, screen, policy])?
+    put.bind_int(6, now - FRESH_SECS)?
+    put.bind_int(7, now)?
+    put.run()?
+    s.db.changes() == 1
+}
+
+/// Drop every result that relied on one of these provider files; returns the viewers it touched.
+/// `source_tags` is a JSON array of strings.
+pub fn Store.radar_withdraw(mut s: Store, source_tags: str) -> Vec<str> needs { Native } fails { velvet.native.sqlite.SqlError } {
+    let viewers = texts(mut s.db, r"
+DELETE FROM radar_results WHERE rowid IN (
+    SELECT r.rowid FROM radar_results r, json_each(r.result, '$.source_tags') t
+    WHERE t.value IN (SELECT value FROM json_each(?1)))
+RETURNING viewer_id", [source_tags])?
+    viewers.sort()
+    viewers.dedup()
+    viewers
+}

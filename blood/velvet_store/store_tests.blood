@@ -1,0 +1,248 @@
+namespace velvet.store
+
+priv fn at(secs: i64) -> std.time.Timestamp { std.time.Timestamp { ns: secs * 1_000_000_000 } }
+
+priv fn movie(id: str, position: f64, when: i64) -> WatchProgress {
+    WatchProgress {
+        media_id: id.clone(), kind: "movie", title: "T", season: .None, episode: .None,
+        position_secs: position, duration_secs: .Some(5400.0), percent: 1.5, watched: false,
+        last_played: at(when),
+    }
+}
+
+test "timestamps sort as text and match chrono's formats" {
+    let base: i64 = 1_798_000_000
+    assert stamp(at(base)) == "2026-12-23T04:26:40+00:00"
+    assert stamp(std.time.Timestamp { ns: base * 1_000_000_000 + 250_000_000 }) == "2026-12-23T04:26:40.250+00:00"
+    assert stamp(std.time.Timestamp { ns: base * 1_000_000_000 + 1 }) == "2026-12-23T04:26:40.000000001+00:00"
+    assert stamp_fixed(at(base), 3) == "2026-12-23T04:26:40.000Z"
+    assert stamp_fixed(at(base), 9) == "2026-12-23T04:26:40.000000000Z"
+    assert stamp(at(base)) < stamp(std.time.Timestamp { ns: base * 1_000_000_000 + 1 })
+    assert parse_stamp(stamp(at(base)))?.ns == at(base).ns
+}
+
+test "a new database is stamped once, and a stale report changes nothing" {
+    provide { Native, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("velvet-db-")?
+        defer dir.close()?
+        let path = dir.join("velvet.db")?
+        round_trip(path)?
+        // Opening it again migrates nothing: the stamp still names the cookie.
+        let s = Store.open(path)?
+        defer s.close()
+        assert s.db.query_int("PRAGMA user_version")? == current_stamp(mut s.db)?
+        assert s.db.query_int("PRAGMA foreign_keys")? == 1
+        assert s.db.query_int("SELECT count(*) FROM pragma_foreign_key_check")? == 0
+        let .Some(p) = s.progress(HOUSEHOLD, "movie:1", .None, .None)? else { assert false; return }
+        assert p == movie("movie:1", 20.0, 200)
+        assert s.kv_get("a")? is .Some("2")
+    }
+}
+
+priv fn round_trip(path: str)
+    needs { Native, std.sys.Fs, std.sys.Clock }
+    fails { velvet.native.sqlite.SqlError, OpenError, ViewerError, std.sys.IoError, velvet.native.crypto.Error }
+{
+    let s = Store.open(path)?
+    defer s.close()
+    assert s.save_progress(HOUSEHOLD, movie("movie:1", 10.0, 100), false)?
+    assert s.save_progress(HOUSEHOLD, movie("movie:1", 20.0, 200), false)?
+    assert !s.save_progress(HOUSEHOLD, movie("movie:1", 20.0, 200), false)?
+    assert !s.save_progress(HOUSEHOLD, movie("movie:1", 5.0, 150), false)?
+    s.kv_set("a", "1")?
+    s.kv_set("a", "2")?
+    s.kv_set_absent([("a", "3"), ("a%", "x"), ("b", "y")])?
+    assert s.kv_scan("a")?.len() == 2
+    assert s.kv_delete_prefix("b")? == 1
+}
+
+test "a removal outlives reports from before it, and retired viewers stay gone" {
+    provide { Native, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("velvet-db-")?
+        defer dir.close()?
+        let s = Store.open(dir.join("velvet.db")?)?
+        defer s.close()
+        s.db.exec("INSERT INTO history_tombstones(viewer_id, title_key, cleared_through) VALUES ('household', 'show:9', '1970-01-01T00:01:40+00:00')")?
+        let p = WatchProgress { kind: "series", season: .Some(1), episode: .Some(2), ..movie("series:9", 1.0, 100) }
+        assert !s.save_progress(HOUSEHOLD, p, false)?
+        assert s.save_progress_batch(HOUSEHOLD, [p.clone(), WatchProgress { last_played: at(101), ..p.clone() }])? == 1
+        assert s.show_progress(HOUSEHOLD, "9")?.len() == 1
+
+        s.db.exec("INSERT INTO retired_viewers(digest) VALUES (x'${velvet.native.crypto.sha256_hex("profile:gone")?}')")?
+        assert (try { s.save_progress("profile:gone", p, false)?; false } catch { ViewerError.Retired => true, _ => ? })
+        assert (try { s.save_progress("guest", p, false)?; false } catch { ViewerError.Temporary => true, _ => ? })
+    }
+}
+
+/// The bytes a database consists of: the file and its WAL, if that holds anything.
+priv fn contents(path: str) -> (Vec<u8>, Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let wal = if std.sys.Fs.exists("$path-wal")? { std.sys.Fs.read("$path-wal")? } else { [] }
+    (std.sys.Fs.read(path)?, wal)
+}
+
+test "a newer or too old database is refused with its bytes unchanged" {
+    provide { Native, std.sys.Host } {
+        for epoch in [SCHEMA_EPOCH + 1, 0x7fff, OLDEST_EPOCH - 1] {
+            let dir = std.r#test.TempDir.with_prefix("velvet-db-")?
+            defer dir.close()?
+            let path = dir.join("velvet.db")?
+            Store.open(path)?.close()
+            // A brain that died leaves the epoch in its WAL only: the open connection keeps it there.
+            let crashed = velvet.native.sqlite.Db.open(path, .{})?
+            defer crashed.close()
+            crashed.exec("PRAGMA user_version = ${epoch << 16}")?
+            let before = contents(path)?
+            assert before.1.len() > 0
+            let refused = try { Store.open(path)?.close(); false } catch {
+                OpenError.Newer { epoch: e } => e == epoch && epoch > SCHEMA_EPOCH
+                OpenError.TooOld { epoch: e } => e == epoch && epoch < OLDEST_EPOCH
+                _ => ?
+            }
+            assert refused
+            assert contents(path)? == before
+        }
+    }
+}
+
+test "an older database is snapshotted, then migrated; two snapshots are kept" {
+    provide { Native, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("velvet-db-")?
+        defer dir.close()?
+        let path = dir.join("velvet.db")?
+        round_trip(path)?
+        let old = velvet.native.sqlite.Db.open(path, .{})?
+        defer old.close()
+        old.exec("DROP TABLE reception_cache; PRAGMA user_version = ${OLDEST_EPOCH << 16}")?
+        std.sys.write_text("$path.pre-5601", "")?
+        std.sys.write_text("$path.pre-5602", "")?
+
+        let s = Store.open(path)?
+        defer s.close()
+        assert s.db.query_int("SELECT count(*) FROM reception_cache")? == 0
+        assert s.db.query_int("PRAGMA user_version")? >> 16 == SCHEMA_EPOCH
+        assert !std.sys.Fs.exists("$path.pre-5601")? && std.sys.Fs.exists("$path.pre-5602")?
+
+        let copy = velvet.native.sqlite.Db.open("$path.pre-560a", mode: .ReadOnly)?
+        defer copy.close()
+        assert copy.query_int("PRAGMA user_version")? >> 16 == 0x560A
+        assert copy.query_int("SELECT count(*) FROM watch_progress")? == 1
+        assert copy.query_int("SELECT count(*) FROM pragma_integrity_check WHERE integrity_check = 'ok'")? == 1
+    }
+}
+
+test "a table of the wrong shape stops the migration and changes nothing" {
+    provide { Native, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("velvet-db-")?
+        defer dir.close()?
+        let path = dir.join("velvet.db")?
+        let old = velvet.native.sqlite.Db.open(path, .{})?
+        defer old.close()
+        old.exec("CREATE TABLE devices(device_id TEXT PRIMARY KEY); PRAGMA user_version = ${OLDEST_EPOCH << 16}")?
+        let missing = try { Store.open(path)?.close(); "" } catch { OpenError.Damaged { missing } => missing, _ => ? }
+        assert missing == "devices.payload"
+        assert old.query_int("SELECT count(*) FROM sqlite_master WHERE type = 'table'")? == 1
+        assert old.query_int("PRAGMA user_version")? >> 16 == 0x560A
+    }
+}
+
+test "screens, pairing and profiles" {
+    provide { Native, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("velvet-db-")?
+        defer dir.close()?
+        let s = Store.open(dir.join("velvet.db")?)?
+        defer s.close()
+        s.register_device("tv", "{\"n\":1}")?
+        s.register_device("tv", "{\"n\":2}")?
+        assert s.device("tv")? is .Some("{\"n\":2}") && s.devices()?.len() == 1
+
+        assert s.enroll("h1", "Phone", .Remote, "4242")?
+        assert s.kv_get("pair_code")? is .Some("4242")
+        assert s.enroll("h2", "TV", .Tv { device_id: "tv" }, "0000")?
+        assert !s.enroll("h3", "Thief", .Tv { device_id: "tv" }, "0000")?
+        assert s.kv_get("pair_code")? is .Some("4242")
+        assert s.role_of("h2")? == Option.Some(Role.Tv { device_id: "tv" })
+        assert s.role_of("h1")? == Option.Some(Role.Remote) && s.role_of("h3")? is .None
+
+        s.save_profile("profile:a", "ana", "{}", false)?
+        s.set_pin("profile:a", StoredPin { salt: "s", hash: "h", pin_len: 4, iterations: 1000, updated_at: "t" })?
+        assert s.pin("profile:a")?.is_some()
+        assert s.set_default_profile("tv", "profile:a")? && !s.set_default_profile("nope", "profile:a")?
+        s.save_profile("profile:a", "ana", "{}", true)?
+        assert s.pin("profile:a")? is .None && s.profiles()?.len() == 1
+        assert s.delete_device("tv")? && s.default_profiles()?.len() == 0
+    }
+}
+
+test "release facts and play results" {
+    provide { Native, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("velvet-db-")?
+        defer dir.close()?
+        let s = Store.open(dir.join("velvet.db")?)?
+        defer s.close()
+        let f = ReleaseFacts {
+            info_hash: "ab12", file_idx: 0, container: "mkv", duration_ms: .Some(1), vcodec: .Some("hevc"),
+            width: .Some(3840), height: .Some(2160), bit_depth: .Some(10), fps_num: .None, fps_den: .None,
+            hdr: .None, dv_profile: .Some(7), dv_bl_compat: .None, dv_has_el: true, has_cues: -1,
+            has_font_attachments: false, attachment_bytes: 0, has_ordered_chapters: false, os_file_hash: .None,
+            size_bytes: .Some(70_000_000_000), audio_tracks_json: "[]", sub_tracks_json: "[]", evidence: 3,
+            probed_at: at(100),
+        }
+        assert s.save_facts(ReleaseFacts { info_hash: " AB12 ", ..f.clone() })?
+        assert s.facts("AB12", 0)? == Option.Some(f.clone())
+        assert !s.save_facts(ReleaseFacts { container: "mp4", probed_at: at(99), ..f })?
+
+        let bad = PlayReport { info_hash: "AB12", file_idx: 0, device_model: " ", result: .DecoderError, ttff_ms: .Some(5), drops_per_min: .Some(10.0), error_code: .Some("4003"), at: at(1) }
+        assert s.record_play(bad)?.decoder_fails == 1
+        assert s.record_play(bad)?.decoder_fails == 2
+        let after = s.record_play(PlayReport { result: .Ok, ttff_ms: .Some(900), drops_per_min: .Some(0.0), error_code: .None, ..bad })?
+        assert after == Outcome { plays_ok: 1, decoder_fails: 0, network_fails: 0, last_ttff_ms: .Some(900), avg_drops_pmin: .Some(7.0), last_error_code: .Some("4003") }
+        assert s.outcome("ab12", 0, "unknown")? == Option.Some(after)
+    }
+}
+
+test "radar results are fenced by the request they answer" {
+    provide { Native, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("velvet-db-")?
+        defer dir.close()?
+        let s = Store.open(dir.join("velvet.db")?)?
+        defer s.close()
+        assert !s.watch_title(HOUSEHOLD, "movie:1", "{\"a\":1}")?
+        s.save_title(HOUSEHOLD, SavedTitle { media_id: "movie:1", kind: "movie", title: "One", work_id: .Some(5) })?
+        assert s.watch_title(HOUSEHOLD, "movie:1", "{\"a\":1}")?
+        let first = s.radar_due(0, 8)?
+        assert first.len() == 1
+        assert s.watch_title(HOUSEHOLD, "movie:1", "{\"a\":1}")?
+        assert s.radar_due(0, 8)? == first
+        assert s.watch_title(HOUSEHOLD, "movie:1", "{\"a\":2}")?
+        assert !s.radar_publish(first[0], "tv", "p", "{}", .None)?
+
+        let m = s.radar_due(0, 8)?
+        let ready = r#"{"state":"ready","confidence":"confirmed","checked_at":1000,"source_tags":["aa","bb"]}"#
+        assert s.radar_publish(m[0], "tv", "p", ready, .Some(1000))?
+        assert s.radar_schedule(m[0], 5000, 0)? && s.radar_due(4999, 8)?.len() == 0
+        // Another spelling of the same work keeps its radar only while it stays saved.
+        assert !s.radar_dismiss(HOUSEHOLD, "movie:1", m[0].revision, "tv", "p", 1000 + FRESH_SECS + 1)?
+        assert !s.radar_dismiss(HOUSEHOLD, "movie:1", first[0].revision, "tv", "p", 1001)?
+        assert s.radar_dismiss(HOUSEHOLD, "movie:1", m[0].revision, "tv", "p", 1001)?
+        let e = s.radar_entries(HOUSEHOLD, "tv", "p")?
+        assert e.len() == 1 && e[0].acknowledged && e[0].arrived && e[0].result_json is .Some(_)
+        assert s.radar_withdraw("[\"zz\"]")?.len() == 0
+        assert s.radar_withdraw("[\"zz\",\"bb\"]")? == ["household"]
+        assert s.radar_entries(HOUSEHOLD, "tv", "p")?[0].result_json is .None
+        assert s.unsave_title(HOUSEHOLD, "movie:1")? && s.radar_entries(HOUSEHOLD, "tv", "p")?.len() == 0
+    }
+}
+
+test "the warm catalog keeps display order" {
+    provide { Native, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("velvet-db-")?
+        defer dir.close()?
+        let s = Store.open(dir.join("velvet.db")?)?
+        defer s.close()
+        s.save_catalog([CatalogRow { id: "movie:1", kind: "movie", payload: "1" }, CatalogRow { id: "movie:1", kind: "movie", payload: "2" }])?
+        assert s.catalog_item("movie:1")? is .Some("2")
+        s.save_rail(Rail { id: "b", section: "home", title: "B", card_style: "poster", position: 0, payload: "b" })?
+        s.save_rail(Rail { id: "a", section: "home", title: "A", card_style: "poster", position: 1, payload: "a" })?
+        assert s.rails()? == ["b", "a"]
+    }
+}
