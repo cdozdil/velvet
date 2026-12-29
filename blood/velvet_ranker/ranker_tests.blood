@@ -1,0 +1,141 @@
+namespace velvet.ranker
+
+priv fn candidate(title: str) -> StreamCandidate {
+    StreamCandidate { raw_title: title.clone(), cached: true, seeders: 40, size_bytes: 8000000000 }
+}
+
+test "stable rank keeps equal input order and moves vetoes last" {
+    let good = "Film.2024.2160p.WEB-DL.HDR10.HEVC.AC3.5.1"
+    let rows = [candidate(good), candidate("Film.1080p.3D.HSBS.BluRay.AC3"), candidate(good)]
+    rows[1].file_idx = .Some(23)
+    rows[1].release_group = .Some("Group")
+    rank_candidates_v2(mut rows, fire(), movie(), [])
+    assert rows[0].input_index == 0
+    assert rows[1].input_index == 2
+    assert rows[2].score == std.i32.MIN
+    assert rows[2].file_idx == .Some(23) && rows[2].release_group == .Some("Group")
+    assert rows[0].provenance == .Some("HDR10 · DD 5.1 · WEB-DL")
+}
+
+@budget(max_heap_allocs: 0)
+priv fn batch(mut rows: [StreamCandidate], signals: [CandidateSignals]) {
+    rank_fields_v2(mut rows, fire(), movie(), signals, true)
+}
+
+test "500 candidates with partial truth sort without scratch allocations" {
+    let rows: Vec<StreamCandidate> = []
+    let signals: Vec<CandidateSignals> = []
+    batch(mut rows.view_of_mut(), signals)
+    let names: Vec<str> = [
+        "Sketch 2024 1080p WEBRip\n👤 100 💾 1.55 GB ⚙️ YTS",
+        "Weapons (2025) mkv 720p WEB-DL DDP 5 1 iTA ENG H264 - FHC",
+        "Dune.Part.Two.2024.2160p.UHD.BluRay.REMUX.DV.HDR10.HEVC.TrueHD.7.1.Atmos",
+        "Dune.Part.Two.2024.2160p.WEB-DL.HDR10.AV1.AC3.5.1",
+        "Dune.Part.Two.2024.2160p.HDCAM.H.264.AC3.5.1"
+    ]
+    let sizes: [u64; 5] = [1, 4, 65, 10, 2]
+    for i in 0..500 {
+        let row = candidate(names[i % 5])
+        row.cached = i % 4 != 0
+        row.seeders = (i % 113).to_u32()
+        row.size_bytes = sizes[i % 5] * 1000000000
+        rows.push(move row)
+        let s = CandidateSignals {}
+        if i % 10 == 0 { s.truth = .Some(ContainerTruth { height: 2160, vcodec: .Some(.Hevc), cues: .Present, container: .Mkv }) }
+        signals.push(move s)
+    }
+    batch(mut rows.view_of_mut(), signals)
+    assert rows[0].parsed.resolution == 2160
+    for i in 1..rows.len() { assert rows[i - 1].score >= rows[i].score }
+    rank_candidates(mut rows.view_of_mut(), fire())
+    assert rows[0].optical_badge == .OpticalNative
+    for i in 1..rows.len() { assert rows[i - 1].score >= rows[i].score }
+}
+
+test "MKV preference follows the profile after ownership and before seeders" {
+    let a = candidate("Wildwood.2026.2160p.IT.WEB-DL.DV.HDR10+.DDP5.1.Atmos.H265.MP4-BTM")
+    a.filename = "Wildwood.2026.2160p.IT.WEB-DL.DV.HDR10+[Ben The Men].mp4"
+    a.seeders = 20
+    let b = candidate("Wildwood 2026 2160p iT WEB-DL DDP5.1 Atmos DV HDR H265-BYNDR")
+    b.filename = "Wildwood.2026.2160p.IT.WEB-DL.DDP5.1.Atmos.DV.HDR.H.265-BYNDR.mkv"
+    b.seeders = 5
+    let rows = [move a, move b]
+    let profile = DeviceProfile { caps: fire(), containers: ["MKV", "mp4"] }
+    rank_candidates_v2_for_profile(mut rows, profile, movie(), [])
+    assert rows[0].seeders == 5
+    profile.is_tv = false
+    rank_candidates_v2_for_profile(mut rows, profile, movie(), [])
+    assert rows[0].seeders == 20
+    profile.is_tv = true
+    let signals = [CandidateSignals { prefer_tie: true, source_label: .Some("Plex · Direct") }]
+    rank_candidates_v2_for_profile(mut rows, profile, movie(), signals)
+    assert rows[0].seeders == 20
+    assert (rows[0].provenance.clone() ?? "").starts_with("Plex · Direct · ")
+    assert extension("Some.🎬.MKV.foo", false) == 2
+    assert extension("映画MKV", false) == 1
+    assert extension("test.M4V ", true) == 0
+    assert extension("映画.MKV　", true) == 2
+}
+
+test "sourceless 4K demotion depends on the movie pool and excludes owned rows" {
+    let a = "Howl's.Moving.Castle.2004.4K.HDR.2160p WEEBDL Ita Eng Jap x265-NAHOM.mkv"
+    let b = "Howl's.Moving.Castle.2004.1080p.BluRay.REMUX.AVC.DTS-HD.MA.5.1-FraMeSToR.mkv"
+    let c = "Howl's.Moving.Castle.2004.1080p.BluRay.x264.DD5.1-EbP.mkv"
+    let rows = [candidate(a), candidate(b), candidate(c)]
+    rank_candidates_v2(mut rows, fire(), movie(), [])
+    assert rows[2].raw_title == a && rows[2].veto == 0
+    let owned = [CandidateSignals {}, CandidateSignals {}, CandidateSignals { is_local: true }]
+    rank_candidates_v2(mut rows, fire(), movie(), owned)
+    assert rows[0].raw_title == a
+    assert (rows[0].provenance.clone() ?? "").starts_with("Local disk")
+    let real = [candidate(a), candidate(b), candidate(c), candidate("Feature.2160p.BluRay.REMUX.HEVC")]
+    rank_candidates_v2(mut real, fire(), movie(), [])
+    assert real[0].parsed.resolution == 2160 && real[1].parsed.resolution == 2160
+    let tv = RoomPrefs { domain: .Tv, ..movie() }
+    rank_candidates_v2(mut rows, fire(), tv, [])
+    assert rows[0].raw_title == a
+}
+
+test "local files retain all hardware and link vetoes" {
+    let c = DeviceCaps { supports_hevc: false, max_bitrate_mbps: 1, ..fire() }
+    let rows = [candidate("720p.AVC"), candidate("720p.HEVC"), candidate("720p.Hi10P"), candidate("720p.XviD.avi"), candidate("720p.AVC")]
+    rows[4].size_bytes = 200000000
+    let signals: Vec<CandidateSignals> = [CandidateSignals { is_local: true, legacy_container: i == 3 } for i in 0..5]
+    rank_candidates_v2(mut rows, c, movie(), signals)
+    assert rows[0].input_index == 4 && rows[0].veto == 0
+    for row in rows {
+        if row.input_index != 4 { assert row.veto & VETO_OVER_LINK != 0 }
+        if row.input_index == 1 { assert row.veto & VETO_CODEC_UNSUPPORTED != 0 }
+        if row.input_index == 2 { assert row.veto & VETO_HI10P_NO_HW_DECODE != 0 }
+        if row.input_index == 3 { assert row.veto & VETO_LEGACY_CONTAINER != 0 }
+    }
+}
+
+test "verified codec and depth override independently and missing duration remains untrusted" {
+    for i in 0..2 {
+        let t = if i == 0 { ContainerTruth { vcodec: .Some(.Avc) } } else { ContainerTruth { bit_depth: 10 } }
+        let rows = [candidate(if i == 0 { "Film.1080p.10bit.HEVC" } else { "Film.1080p.x264" })]
+        rows[0].size_bytes = 200000000000
+        let sig = [CandidateSignals { truth: .Some(t) }]
+        rank_candidates_v2(mut rows, fire(), RoomPrefs { duration_trusted: true }, sig)
+        assert rows[0].parsed.codec == "AVC" && rows[0].parsed.bit_depth == .Some(10)
+        assert rows[0].veto == VETO_HI10P_NO_HW_DECODE
+    }
+}
+
+test "stable ordering across both compact sort thresholds" {
+    for n in [15u64, 16, 512, 513, 1025] {
+        let rows: Vec<StreamCandidate> = []
+        for i in 0..n {
+            let row = candidate("Feature.1080p.WEB.AVC")
+            row.seeders = (i % 7).to_u32()
+            rows.push(move row)
+        }
+        batch(mut rows.view_of_mut(), [])
+        for i in 1..n {
+            let a = rows[i - 1]
+            let b = rows[i]
+            assert a.key > b.key || (a.key == b.key && a.input_index < b.input_index)
+        }
+    }
+}

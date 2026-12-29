@@ -1,0 +1,152 @@
+namespace velvet.ranker.bench
+
+// Exact reference outputs from the Rust + Goose ranker. Check the corpus
+// separately from the benchmark so a shortcut cannot silently change it.
+test "all 48 benchmark titles keep their raw fields and reference scores" {
+    let titles = corpus()
+    let c = devices()[0]
+    let r = rooms()[0]
+    let expected: Vec<(velvet.ranker.KernelRelease, i32, velvet.ranker.OpticalAudioBadge, u32, u64, u32)> = [
+        (velvet.ranker.KernelRelease { height: 2160, codec: 2, hdr: 20, audio: 7, channels: 7, source: 4, dv_profile: 12 },
+            1370, .OpticalHeavy, 0, 2366474290, 26448858),
+        (velvet.ranker.KernelRelease { height: 1080, codec: 1, hdr: 1, audio: 5, channels: 5, source: 3 },
+            1355, .OpticalDownmix, 0, 19472877618, 84828168),
+        (velvet.ranker.KernelRelease { height: 1080, hdr: 1 },
+            1350, .Unknown, 0, 19472222258, 67108872),
+        (velvet.ranker.KernelRelease { height: 1080, codec: 1, hdr: 1, audio: 6, channels: 5, source: 1 },
+            1130, .OpticalHeavy, 0, 2290911282, 25591816),
+        (velvet.ranker.KernelRelease { height: 2160, codec: 2, hdr: 20, audio: 7, channels: 7, source: 4, dv_profile: 9 },
+            1370, .OpticalHeavy, 0, 19546343474, 93557338),
+        (velvet.ranker.KernelRelease { codec: 1, hdr: 1, audio: 1, source: 5 },
+            -1450, .Unknown, 16, 19371034674, 67112960),
+        (velvet.ranker.KernelRelease { height: 2160, codec: 2, hdr: 20, audio: 5, channels: 5, source: 3 },
+            1605, .OpticalDownmix, 0, 2381088818, 17719386),
+        (velvet.ranker.KernelRelease { height: 1080, tags: 1, codec: 2, hdr: 1, source: 1, bit_depth: 10 },
+            1350, .Unknown, 0, 19472353330, 369360904),
+        (velvet.ranker.KernelRelease { height: 720, codec: 1, hdr: 1, source: 2 },
+            1255, .Unknown, 0, 19438733362, 67633158),
+        (velvet.ranker.KernelRelease { height: 2160, codec: 2, hdr: 4, audio: 6, channels: 5, source: 1, bit_depth: 10 },
+            1345, .OpticalHeavy, 0, 2370603058, 59146282),
+        (velvet.ranker.KernelRelease { height: 1080, codec: 1, hdr: 1, source: 3 },
+            1395, .Unknown, 0, 19472353330, 67895304),
+        (velvet.ranker.KernelRelease { height: 720, tags: 64, codec: 1, hdr: 1 },
+            1210, .Unknown, 0, 19438602290, 68419590),
+        (velvet.ranker.KernelRelease { height: 2160, codec: 2, hdr: 8, audio: 5, channels: 5, source: 3 },
+            1570, .OpticalDownmix, 0, 2376894514, 17719354),
+        (velvet.ranker.KernelRelease { height: 1080, tags: 2, hdr: 1 },
+            1350, .Unknown, 0, 19472222258, 67108872),
+        (velvet.ranker.KernelRelease { height: 2160, codec: 2, hdr: 16, audio: 5, channels: 5, source: 3 },
+            1605, .OpticalDownmix, 0, 19560958002, 84828234),
+        (velvet.ranker.KernelRelease { height: 1080, codec: 1, hdr: 1, audio: 6, channels: 5, source: 4 },
+            1215, .OpticalHeavy, 0, 2290976818, 26378248),
+        (velvet.ranker.KernelRelease { height: 1080, codec: 1, hdr: 1, source: 1, flags: 2 },
+            1350, .Unknown, 32, 19472353330, 67371016),
+        (velvet.ranker.KernelRelease { height: 2160, codec: 2, hdr: 2, audio: 1, channels: 2, source: 3 },
+            1570, .Unknown, 0, 19544705074, 76353562),
+        (velvet.ranker.KernelRelease { hdr: 1 },
+            1050, .Unknown, 0, 2191689778, 0),
+        (velvet.ranker.KernelRelease { height: 1080, codec: 1, hdr: 1, audio: 5, channels: 5, source: 3 },
+            1355, .OpticalDownmix, 0, 19472877618, 84828168),
+        (velvet.ranker.KernelRelease { height: 2160, codec: 2, hdr: 4, audio: 7, channels: 5, source: 1 },
+            1345, .OpticalHeavy, 0, 19550472242, 92704810),
+        (velvet.ranker.KernelRelease { height: 1080, tags: 256, codec: 1, hdr: 1, audio: 2, source: 1, bit_depth: 10 },
+            1530, .OpticalNative, 2, 2291959858, 33828872),
+        (velvet.ranker.KernelRelease { height: 2160, codec: 2, hdr: 4, source: 4 },
+            1650, .Unknown, 0, 19552110642, 68157482),
+        (velvet.ranker.KernelRelease { height: 1080, hdr: 1, source: 3 },
+            1395, .Unknown, 0, 19472353330, 67895304),
+        (velvet.ranker.KernelRelease { height: 2160, codec: 2, hdr: 20, audio: 5, channels: 5, source: 3 },
+            1605, .OpticalDownmix, 0, 2381088818, 17719386),
+        (velvet.ranker.KernelRelease { height: 1080, codec: 2, hdr: 1, audio: 1, bit_depth: 10 },
+            1350, .Unknown, 0, 19471697970, 100667400),
+        (velvet.ranker.KernelRelease { height: 1080, codec: 1, hdr: 1, audio: 5, channels: 5, source: 3 },
+            1355, .OpticalDownmix, 0, 19472877618, 84828168),
+        (velvet.ranker.KernelRelease { height: 1080, codec: 1, hdr: 1, source: 3 },
+            1395, .Unknown, 0, 2292484146, 786440),
+        (velvet.ranker.KernelRelease { height: 1080, codec: 1, hdr: 1, source: 5 },
+            -1150, .Unknown, 16, 19472222258, 67108872),
+        (velvet.ranker.KernelRelease { height: 1080, codec: 2, hdr: 1, audio: 1, channels: 5, source: 1, bit_depth: 10 },
+            1350, .Unknown, 0, 19471829042, 101060616),
+        (velvet.ranker.KernelRelease { height: 720, tags: 2, hdr: 1 },
+            1210, .Unknown, 0, 2258798642, 6),
+        (velvet.ranker.KernelRelease { height: 2160, codec: 2, hdr: 8, audio: 5, channels: 5, source: 3, revision: 2 },
+            1570, .OpticalDownmix, 0, 19556763698, 84828218),
+        (velvet.ranker.KernelRelease { height: 1080, codec: 2, hdr: 1, audio: 5, channels: 5, source: 2, bit_depth: 10 },
+            1355, .OpticalDownmix, 0, 19472812082, 118120456),
+        (velvet.ranker.KernelRelease { height: 1080, codec: 1, hdr: 1, audio: 4, source: 1, flags: 1 },
+            1530, .OpticalNative, 0, 2294057010, 8671240),
+        (velvet.ranker.KernelRelease { height: 2160, hdr: 1, channels: 5, source: 3 },
+            1535, .Unknown, 0, 19539462194, 68026378),
+        (velvet.ranker.KernelRelease { height: 1080, codec: 1, hdr: 1, source: 5 },
+            -1150, .Unknown, 16, 19472222258, 67108872),
+        (velvet.ranker.KernelRelease { height: 1080, codec: 1, hdr: 1, audio: 1, channels: 2, source: 3 },
+            1395, .Unknown, 0, 2293532722, 9244680),
+        (velvet.ranker.KernelRelease { height: 1080, tags: 128, hdr: 1, source: 3 },
+            1395, .Unknown, 0, 19472353330, 67895304),
+        (velvet.ranker.KernelRelease { height: 2160, codec: 2, hdr: 4, audio: 7, source: 4 },
+            1430, .OpticalHeavy, 0, 19550537778, 93360170),
+        (velvet.ranker.KernelRelease { height: 720, tags: 64, codec: 1, hdr: 1 },
+            1210, .Unknown, 0, 2258733106, 1310726),
+        (velvet.ranker.KernelRelease { height: 1080, codec: 1, hdr: 1, audio: 6, channels: 5, source: 1 },
+            1130, .OpticalHeavy, 0, 19470780466, 92700680),
+        (velvet.ranker.KernelRelease { height: 2160, codec: 2, hdr: 20, audio: 5, channels: 5, source: 3 },
+            1605, .OpticalDownmix, 0, 19560958002, 84828250),
+        (velvet.ranker.KernelRelease { height: 1080, codec: 1, hdr: 1, source: 3 },
+            1395, .Unknown, 0, 2292484146, 786440),
+        (velvet.ranker.KernelRelease { height: 720, hdr: 1 },
+            1210, .Unknown, 0, 19438667826, 67108870),
+        (velvet.ranker.KernelRelease { height: 1080, hdr: 1, audio: 6, channels: 7, source: 1, flags: 2 },
+            1130, .OpticalHeavy, 32, 19470780466, 92766216),
+        (velvet.ranker.KernelRelease { height: 2160, codec: 2, hdr: 4, audio: 6, channels: 5, source: 1, bit_depth: 10 },
+            1345, .OpticalHeavy, 0, 2370603058, 59146282),
+        (velvet.ranker.KernelRelease { height: 1080, codec: 1, hdr: 1, source: 3, revision: 2 },
+            1395, .Unknown, 0, 19472353330, 67895304),
+        (velvet.ranker.KernelRelease { height: 1080, tags: 256, codec: 1, hdr: 1, audio: 2, channels: 2, source: 1 },
+            1530, .OpticalNative, 0, 19473401906, 75837448),
+    ]
+    assert titles.len() == 48 && expected.len() == 48
+    for i in 0..48 {
+        let want = expected[i]
+        let p = velvet.ranker.prepare_release(titles[i], "")
+        assert p.fields == want.0
+        let legacy = velvet.ranker.score_candidate(p.fields.parsed(), 8000000000, 50, true, c)
+        assert legacy.0 == want.1 && legacy.1 == want.2
+        let s = velvet.ranker.score_prepared_v2(p, 8000000000 + i * 1000000, 50, i % 3 != 0,
+            velvet.ranker.prepare_caps(c), r, velvet.ranker.CandidateSignals {})
+        assert s.veto == want.3 && s.key == want.4 && s.why == want.5
+    }
+}
+
+test "all 500 benchmark ranks match the reference permutation" {
+    let rows = template(corpus())
+    let expected: [u64; 500] = [
+        377, 393, 494, 425, 441, 473, 489, 398, 446, 329, 345, 350, 281, 297, 302, 233, 249, 254, 185, 201,
+        206, 137, 153, 158, 89, 105, 110, 62, 41, 57, 14, 9, 367, 415, 463, 319, 271, 223, 175, 127,
+        79, 31, 369, 417, 465, 321, 273, 225, 177, 129, 81, 33, 454, 358, 406, 310, 262, 214, 166, 118,
+        70, 22, 470, 374, 422, 326, 278, 230, 182, 134, 86, 38, 399, 447, 495, 351, 303, 255, 207, 159,
+        111, 63, 15, 353, 401, 449, 497, 305, 257, 209, 161, 113, 65, 17, 370, 418, 466, 322, 274, 226,
+        178, 130, 82, 34, 381, 429, 477, 333, 285, 237, 189, 141, 93, 45, 378, 426, 474, 383, 431, 479,
+        330, 335, 282, 287, 234, 239, 186, 191, 143, 138, 95, 90, 47, 42, 355, 362, 385, 403, 410, 451,
+        458, 499, 433, 481, 314, 337, 266, 289, 307, 241, 259, 193, 218, 211, 145, 170, 163, 97, 115, 122,
+        67, 74, 49, 19, 26, 1, 363, 411, 459, 315, 267, 219, 171, 123, 75, 27, 354, 394, 402, 421,
+        442, 450, 469, 478, 490, 498, 359, 391, 407, 439, 455, 382, 487, 430, 373, 346, 311, 343, 334, 325,
+        263, 298, 306, 295, 286, 277, 247, 250, 258, 238, 229, 190, 199, 202, 210, 215, 181, 142, 151, 154,
+        162, 167, 133, 85, 94, 103, 119, 106, 114, 46, 55, 71, 58, 66, 7, 23, 37, 10, 18, 386,
+        397, 434, 445, 482, 493, 338, 349, 290, 301, 242, 253, 194, 205, 157, 146, 109, 98, 61, 50, 13,
+        2, 413, 461, 365, 317, 269, 221, 173, 125, 77, 29, 361, 409, 457, 313, 265, 217, 169, 121, 73,
+        25, 486, 390, 438, 342, 294, 246, 198, 150, 102, 54, 6, 379, 427, 475, 331, 283, 235, 187, 139,
+        91, 43, 395, 443, 491, 347, 299, 251, 203, 155, 107, 59, 11, 387, 435, 483, 339, 291, 243, 195,
+        147, 99, 51, 3, 372, 420, 468, 324, 276, 228, 180, 132, 84, 36, 396, 444, 492, 348, 300, 252,
+        204, 156, 108, 60, 12, 356, 404, 452, 308, 260, 212, 164, 116, 68, 20, 388, 436, 484, 340, 292,
+        244, 196, 148, 100, 52, 4, 360, 408, 456, 312, 264, 216, 168, 120, 72, 24, 368, 416, 464, 320,
+        272, 224, 176, 128, 80, 32, 376, 424, 472, 328, 280, 232, 184, 136, 88, 40, 392, 440, 488, 344,
+        296, 248, 200, 152, 104, 56, 8, 405, 453, 357, 309, 261, 213, 165, 117, 69, 21, 371, 419, 462,
+        467, 366, 414, 323, 318, 275, 270, 227, 222, 174, 179, 131, 126, 83, 78, 30, 35, 375, 423, 471,
+        327, 279, 231, 183, 135, 87, 39, 389, 437, 485, 341, 293, 245, 197, 149, 101, 53, 5, 384, 432,
+        480, 336, 288, 240, 192, 144, 96, 48, 0, 352, 400, 448, 496, 304, 256, 208, 160, 112, 64, 16,
+        364, 412, 460, 316, 268, 220, 172, 124, 76, 28, 380, 428, 476, 332, 284, 236, 188, 140, 92, 44,
+    ]
+    velvet.ranker.rank_candidates_v2(mut rows.view_of_mut(), devices()[0], rooms()[0], [])
+    assert rows.len() == 500
+    for i in 0..500 { assert rows[i].input_index == expected[i] }
+}

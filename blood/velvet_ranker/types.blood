@@ -1,0 +1,187 @@
+namespace velvet.ranker
+
+pub const AUDIO_AAC: u16 = 1 << 0
+pub const AUDIO_AC3: u16 = 1 << 1
+pub const AUDIO_EAC3: u16 = 1 << 2
+pub const AUDIO_DTS: u16 = 1 << 3
+pub const AUDIO_DTS_HD: u16 = 1 << 4
+pub const AUDIO_TRUEHD: u16 = 1 << 5
+pub const AUDIO_PCM: u16 = 1 << 6
+pub const AUDIO_FLAC: u16 = 1 << 7
+pub const AUDIO_OPUS: u16 = 1 << 8
+pub const AUDIO_OTHER: u16 = 1 << 9
+
+@derive(Copy, Eq, Show)
+pub enum AudioOutputProfile { OpticalSpdif, HdmiEarc, StereoPcm }
+
+@derive(Copy, Eq, Show)
+pub enum OpticalAudioBadge { OpticalNative, OpticalDownmix, OpticalHeavy, Unknown }
+
+@derive(Copy, Eq, Show)
+pub enum DolbyVisionProfile { Profile5, Profile7, Profile8, Fel, Mel, Hybrid, LikelyProfile7 }
+
+@derive(Copy, Eq, Show)
+pub enum Domain { Movie, Tv, Anime }
+
+@derive(Copy, Eq, Show)
+pub enum AudioMode { Original, Sub, Dub, DualPreferred }
+
+@derive(Copy, Eq, Show)
+pub enum CurationTier { None, Alt, Best }
+
+@derive(Copy, Eq, Show)
+pub enum IdentityTier { Ambiguous, Plausible, Exact }
+
+@derive(Copy, Eq, Show)
+pub enum TruthContainer { Mkv, Mp4, Ts, Avi, Unknown }
+
+@derive(Copy, Eq, Show)
+pub enum TruthCodec { Avc, Hevc, Av1, Vp9, Mpeg2, Vc1 }
+
+@derive(Copy, Eq, Show)
+pub enum TruthHdr { Sdr, Hlg, Hdr10, Hdr10Plus, Dv, DvHdr10 }
+
+@derive(Copy, Eq, Show)
+pub enum TruthCues { Present, Absent, Unknown }
+
+@derive(Eq)
+pub struct ParsedRelease {
+    pub resolution: u16 = 0
+    pub codec: str = ""
+    pub bit_depth: Option<u8> = .None
+    pub hdr: str = ""
+    pub dv_profile: Option<DolbyVisionProfile> = .None
+    pub audio: str = ""
+    pub channels: str = ""
+    pub is_remux: bool = false
+    pub is_webdl: bool = false
+    pub is_cam: bool = false
+}
+
+@derive(Copy, Eq)
+pub struct ContainerTruth {
+    pub container: TruthContainer = .Unknown
+    pub vcodec: Option<TruthCodec> = .None
+    /// Resolution tier supplied by container preflight, or 0 when unknown.
+    pub height: u16 = 0
+    pub bit_depth: u8 = 0
+    /// `None` when the container held no colour evidence at all.
+    pub hdr: Option<TruthHdr> = .None
+    pub dv_profile: Option<u8> = .None
+    pub dv_bl_compat: Option<u8> = .None
+    pub dv_has_el: bool = false
+    pub cues: TruthCues = .Unknown
+    pub has_ordered_chapters: bool = false
+    pub stereo_3d: bool = false
+    pub audio_codec_mask: u16 = 0
+    /// Most channels on an eligible AC-3/DTS/PCM track.
+    pub optical_channels: u8 = 0
+    /// Most channels on any eligible track.
+    pub best_channels: u8 = 0
+    /// Most channels on an eligible PCM/FLAC/TrueHD/DTS-HD track.
+    pub lossless_channels: u8 = 0
+    /// Most channels per codec, indexed by the bit position of its `AUDIO_*`
+    /// flag, so a reported codec always carries its own track's channels.
+    pub channels_by_codec: [u8; 10] = [0; 10]
+    /// `AUDIO_*` flags of codecs whose chosen track is stereo (or mono).
+    pub stereo_codecs: u16 = 0
+    /// `AUDIO_*` flags of codecs whose chosen track is the container default.
+    pub default_codecs: u16 = 0
+    /// An eligible 2.0 track exists.
+    pub has_stereo_audio: bool = false
+    /// Every track entry was read, so absences are meaningful.
+    pub tracks_complete: bool = false
+    pub has_target_audio: bool = false
+    pub has_target_sub: bool = false
+    /// A target-language subtitle is ASS/SSA.
+    pub has_styled_sub: bool = false
+    pub has_signs_songs: bool = false
+    pub has_dual_audio: bool = false
+    /// Byte size and duration of exactly this file (never a pack aggregate).
+    pub verified_size_bytes: u64 = 0
+    pub verified_duration_secs: u32 = 0
+}
+
+@derive(Copy, Eq)
+pub struct DeviceCaps {
+    pub supports_hevc: bool = false
+    pub supports_av1: bool = false
+    pub supports_dolby_vision: bool = false
+    pub supports_dv_fel: bool = false
+    pub supports_hdr10: bool = false
+    pub has_hi10p_hw: bool = false
+    pub supports_ordered_chapters: bool = false
+    pub audio_output: AudioOutputProfile = .OpticalSpdif
+    pub max_height: u16 = 0
+    pub max_bitrate_mbps: u16 = 0
+}
+
+@derive(Copy, Eq)
+pub struct RoomPrefs {
+    pub domain: Domain = .Movie
+    pub audio_mode: AudioMode = .Original
+    /// Runtime of the requested movie or episode, 0 for the two-hour default.
+    pub duration_secs: u32 = 0
+    /// The runtime came from metadata, not a fallback guess. Only then can a
+    /// release-name size veto a print for its bitrate.
+    pub duration_trusted: bool = false
+}
+
+@derive(Copy, Eq)
+pub struct OutcomeSignal {
+    pub plays_ok: u32 = 0
+    /// Decoder failures since the last successful play (a streak).
+    pub decoder_fails: u32 = 0
+    pub heavy_drops: bool = false
+}
+
+@derive(Eq)
+pub struct CandidateSignals {
+    /// Trusted Brain-owned disk origin. Keep the device's hardware limits.
+    pub is_local: bool = false
+    /// Optional provenance badge prefix for non-local owned sources (e.g.
+    /// `"Jellyfin · LAN"`, `"Plex · Direct"`, `"WebDAV · LAN"`).
+    pub source_label: Option<str> = .None
+    /// Break exact ranker ties in favor of owned LAN/local media without
+    /// altering hardware-truth vetoes or quality ordering.
+    pub prefer_tie: bool = false
+    pub identity: IdentityTier = .Plausible
+    /// Language and track fit, 0..=3: 0 foreign-only, 1 verified-missing-sub, 2 neutral, 3 verified.
+    pub lang_fit: u8 = 2
+    /// Verified complete container with neither understood/original audio nor a viewer subtitle.
+    pub lang_unfit: bool = false
+    /// Cross-candidate signal: unmarked 2160p+ release with no recognized source tag in a
+    /// movie pool that has real 1080p masters and no real 4K master.
+    pub suspected_upscale: bool = false
+    pub curation: CurationTier = .None
+    pub pin_lineage_match: bool = false
+    /// AVI, XviD or DivX in the release text.
+    pub legacy_container: bool = false
+    /// `size_bytes` describes exactly this file (not a season pack).
+    pub size_trusted: bool = true
+    pub outcome: OutcomeSignal = OutcomeSignal {}
+    pub truth: Option<ContainerTruth> = .None
+    /// Average bitrate measured from the file (container size over duration), kbit/s.
+    pub measured_kbps: Option<u32> = .None
+}
+
+@derive(Copy, Eq)
+pub struct ScoreResult {
+    pub veto: u32 = 0
+    pub key: u64 = 0
+    pub why: u32 = 0
+}
+
+@derive(Copy, Eq)
+pub struct PrintEvidence {
+    /// The container's resolution tier (0 = not read).
+    pub height: u16 = 0
+    /// The container's colour reading (`None` = no colour evidence).
+    pub hdr: Option<TruthHdr> = .None
+    /// The Dolby Vision profile from the container's configuration record.
+    pub dv_profile: Option<u8> = .None
+    /// The container's bit depth (0 = not read).
+    pub bit_depth: u8 = 0
+    /// The container listed eligible audio tracks.
+    pub audio: bool = false
+}

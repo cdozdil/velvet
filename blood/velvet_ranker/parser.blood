@@ -1,0 +1,598 @@
+namespace velvet.ranker
+
+@derive(Copy, Eq, Show)
+pub struct KernelRelease {
+    pub height: u16 = 0
+    pub tags: u16 = 0
+    pub codec: u8 = 0
+    pub hdr: u8 = 0
+    pub audio: u8 = 0
+    pub channels: u8 = 0
+    pub source: u8 = 0
+    pub dv_profile: u8 = 0
+    pub flags: u8 = 0
+    pub bit_depth: u8 = 0
+    pub revision: u8 = 0
+}
+
+@inline priv fn lower(c: u8) -> u8 { ASCII[c.to_u64()].to_u8() }
+@inline priv fn word_byte(c: u8) -> bool { ASCII[c.to_u64()] & WORD_BYTE != 0 }
+@inline priv fn digit(c: u8) -> bool { ASCII[c.to_u64()] & DIGIT_BYTE != 0 }
+@inline priv fn boundary(t: [u8], i: u64) -> bool { i >= t.len() || !word_byte(t[i]) }
+
+@derive(Copy)
+priv struct Word {
+    priv start: u64 = 0
+    priv end: u64 = 0
+    priv key: u64 = 0
+    priv action: u16 = 0
+    priv digits: bool = false
+}
+
+@inline
+priv fn read_word(t: [u8], start: u64) -> Word {
+    let key: u64 = 0
+    let flags: u16 = 0
+    let end = start
+    while end < t.len() {
+        let info = ASCII[t[end].to_u64()]
+        if info & WORD_BYTE == 0 { break }
+        key = (key << 8) | info.to_u8().to_u64()
+        flags |= info
+        end += 1
+    }
+    if end - start > 8 { key = 0 }
+    let slot = key.wrapping_mul(TAG_HASH) >> 55
+    let action: u16 = if key != 0 && TAG_KEYS[slot] == key { TAG_ACTIONS[slot] } else { 0 }
+    Word { start, end, key, action, digits: flags & DIGIT_BYTE != 0 }
+}
+
+// A space in a pattern consumes a nonempty run of release separators.
+// Zero cannot be the successful end of any of our nonempty patterns.
+@inline
+priv fn after(t: [u8], pos: u64, pattern: [u8]) -> u64 {
+    let i = pos
+    for c in pattern {
+        if i >= t.len() { return 0 }
+        if c == ' ' {
+            let next = skip_separators(t, i)
+            if next == i { return 0 }
+            i = next
+        } else {
+            if lower(t[i]) != c { return 0 }
+            i += 1
+        }
+    }
+    i
+}
+
+@inline
+priv fn tag(t: [u8], pos: u64, pattern: [u8]) -> bool {
+    let end = after(t, pos, pattern)
+    end != 0 && boundary(t, end)
+}
+
+priv fn follows(t: [u8], pos: u64, pattern: [u8]) -> bool {
+    if pos <= pattern.len() { return false }
+    let start = pos - pattern.len() - 1
+    (start == 0 || boundary(t, start - 1)) && tag(t, start, pattern)
+}
+
+priv fn skip_separators(t: [u8], pos: u64) -> u64 {
+    let i = pos
+    while i < t.len() && ASCII[t[i].to_u64()] & SEPARATOR_BYTE != 0 { i += 1 }
+    i
+}
+
+priv fn digit_end(t: [u8], pos: u64) -> u64 {
+    let i = pos
+    while i < t.len() && digit(t[i]) { i += 1 }
+    i
+}
+
+priv fn revision_digit(c: u8) -> u8 {
+    if c >= '2' && c <= '9' { c - '0' } else { 0 }
+}
+
+// 0 = unrelated, 1 = bare episode, 2..9 = attached revision.
+priv fn episode(t: [u8], w: Word) -> u8 {
+    let e = digit_end(t, w.start + 1)
+    if e == w.start + 1 || e >= w.end || lower(t[e]) != 'e' { return 0 }
+    let end = digit_end(t, e + 1)
+    if end == e + 1 { return 0 }
+    if end == w.end { return 1 }
+    if end + 2 == w.end && lower(t[end]) == 'v' { return revision_digit(t[end + 1]) }
+    0
+}
+
+priv fn raster(key: u64) -> u16 {
+    let slot = key.wrapping_mul(TAG_HASH) >> 55
+    if TAG_KEYS[slot] == key && TAG_ACTIONS[slot] < 4096 { TAG_ACTIONS[slot] } else { 0 }
+}
+
+priv fn fused_raster(key: u64) -> u16 {
+    if key >> 40 == K_BD { return raster(key & 0xffffffffff) }
+    if key >> 32 == K_BD { return raster(key & 0xffffffff) }
+    0
+}
+
+priv fn web(source: u8) -> bool { source == WEBDL || source == WEBRIP }
+
+priv fn compound_source(t: [u8], w: Word) -> u8 {
+    if w.action >> 12 == 7 { return w.action.to_u8() & 15 }
+    if w.key == K_WEB {
+        if tag(t, w.end, " rip") { return WEBRIP }
+        if tag(t, w.end, " dl") { return WEBDL }
+    } else if w.key == K_BLU {
+        if tag(t, w.end, " ray") || tag(t, w.end, " ray3d") { return BLURAY }
+    } else if w.key == K_BR || w.key == K_BD {
+        if tag(t, w.end, " rip") { return BLURAY }
+    } else if fused_raster(w.key) != 0 { return BLURAY }
+    0
+}
+
+priv fn separated_codec(t: [u8], end: u64) -> u8 {
+    if tag(t, end, " 265") { return HEVC }
+    if tag(t, end, " 264") { return AVC }
+    0
+}
+
+priv struct Prefix {
+    priv suffix: u64 = 0
+    priv cam_floor: u64 = 0
+    priv revision: u8 = 0
+    priv resume: u64 = 0
+    priv replay: [Word; 2] = [Word {}, Word {}]
+    priv count: u64 = 0
+}
+
+// Delay ambiguous words until a year/episode, source or raster establishes
+// the metadata boundary. Reuse two words, then fall back to a linear rescan.
+priv fn prefix(t: [u8]) -> Prefix {
+    let p = Prefix {}
+    let seen = false
+    let codec = t.len()
+    let group = t.len()
+    let close: u8 = 0
+    let i: u64 = 0
+    while i < t.len() {
+        let c = t[i]
+        if !word_byte(c) {
+            if c == '[' || c == '(' {
+                group = i + 1
+                close = if c == '[' { ']' } else { ')' }
+            } else if c == ']' || c == ')' { group = t.len() }
+            i += 1
+            continue
+        }
+        let w = read_word(t, i)
+        let first = lower(c)
+        let year = w.key >> 16
+        let identity = seen && (year == 0x3138 || year == 0x3139 || year == 0x3230)
+            && digit((w.key >> 8).to_u8()) && digit(w.key.to_u8())
+        let ep: u8 = if first == 's' && w.digits { episode(t, w) } else { 0 }
+        p.resume = w.end
+        if identity || ep != 0 {
+            p.suffix = i
+            p.cam_floor = i
+            if ep > 1 { p.revision = ep }
+            break
+        }
+        if w.digits || w.action != 0 || (w.key == 0 && (first == 'd' || first == 'h' || first == 'm' || first == 'u')) {
+            if p.count < 2 && w.end <= 255 {
+                p.replay[p.count] = w
+                p.count += 1
+            } else { p.count = 3 }
+            if codec == t.len() && (w.action >> 12 == 2 ||
+                ((w.key == K_H || w.key == K_X) && separated_codec(t, w.end) != 0)) {
+                codec = i
+            }
+            if (w.action != 0 && w.action < 4096) || ((first == 'b' || first == 'w') && compound_source(t, w) != 0) {
+                p.suffix = std.num.min(codec, i)
+                if group < p.suffix {
+                    for b in t[w.end..] {
+                        if ASCII[b.to_u64()] & BRACKET_BYTE != 0 {
+                            if b == close { p.suffix = group }
+                            break
+                        }
+                    }
+                }
+                break
+            }
+        }
+        i = w.end
+        seen = true
+    }
+    if p.count > 2 {
+        p.count = 0
+        p.resume = 0
+        p.revision = 0
+    }
+    p
+}
+
+priv fn suffix_word(t: [u8], start: u64, end: u64, p: Prefix) -> bool {
+    if start >= p.suffix { return true }
+    if start == 0 || p.cam_floor != 0 || end > p.suffix { return false }
+    skip_separators(t, end) == p.suffix
+}
+
+priv fn profile_group(t: [u8], start: u64, end: u64) -> bool {
+    if start == 0 || t[start - 1] != '-' { return false }
+    if follows(t, start, "dv") || follows(t, start, "dovi") || follows(t, start, "p7") || follows(t, start, "dv7") { return false }
+    if tag(t, end, ".mkv") || tag(t, end, ".mp4") || tag(t, end, ".m2ts") || tag(t, end, ".ts") { return true }
+    let i = end
+    while i < t.len() && (t[i] == ' ' || t[i] == '\t') { i += 1 }
+    i == t.len() || t[i] == '\n' || t[i] == '\r' || (i > end && (t[i] >= 128 || t[i] == '|' || t[i] == '['))
+}
+
+priv fn raw_group(t: [u8], w: Word) -> bool {
+    let i = w.start
+    if i < 2 || t[i - 1] != '-' || !word_byte(t[i - 2]) || follows(t, i, "erai") || follows(t, i, "tsundere") { return false }
+    profile_group(t, i, w.end) || (w.end < t.len() && (t[w.end] == ']' || t[w.end] == ')'))
+}
+
+priv fn numbered_profile(t: [u8], w: Word) -> u8 {
+    let end = w.end
+    if w.key == K_PROFILE {
+        end = skip_separators(t, end)
+        if end == w.end || end == t.len() || !boundary(t, end + 1) { return 0 }
+        end += 1
+    }
+    let d = t[end - 1]
+    if d != '5' && d != '7' && d != '8' { return 0 }
+    if d == '8' && end + 1 < t.len() && t[end] == '.' && (t[end + 1] == '1' || t[end + 1] == '4') && boundary(t, end + 2) {
+        end += 2
+    }
+    if end + 1 < t.len() && t[end] == '.' && digit(t[end + 1]) {
+        let k = read_word(t, end + 1).key
+        if raster(k) == 0 && k != K_4K && k != K_10BIT && !tag(t, end + 1, "8bit") { return 0 }
+    } else if profile_group(t, w.start, end) { return 0 }
+    d - '0'
+}
+
+priv fn priority(profile: u8) -> u8 {
+    match profile { 9 => 6, 10 => 5, 7 => 4, 8 => 3, 5 => 2, 11 => 1, _ => 0 }
+}
+
+priv fn record_profile(mut r: KernelRelease, profile: u8) {
+    if priority(profile) > priority(r.dv_profile) { r.dv_profile = profile }
+}
+
+@derive(Copy)
+priv struct Scan {
+    priv r: KernelRelease = KernelRelease {}
+    priv raster: u16 = 0
+    priv bound: u64 = 0
+    priv loose: u8 = 0
+    priv atmos: bool = false
+    priv atmos_channels: u8 = 0
+    priv revision: u8 = 0
+}
+
+priv fn stereo_suffix(t: [u8], end: u64, explicit: bool) -> bool {
+    tag(t, end, " sbs") || tag(t, end, " ou") || tag(t, end, " tab") ||
+        (explicit && (tag(t, end, " hou") || tag(t, end, " mvc") || tag(t, end, " over under")))
+}
+
+priv fn context(mut s: Scan, t: [u8], w: Word, p: Prefix) {
+    let i = w.start
+    let end = w.end
+    let key = w.key
+    let release = i >= p.suffix
+    let video = s.raster != 0 || s.r.height != 0 || s.r.source != 0 || s.r.codec != 0
+    let metadata = video || s.r.hdr != 0
+    match w.action.to_u8() {
+        '3' => {
+            if video || stereo_suffix(t, end, true) { s.r.flags |= STEREOSCOPIC }
+        }
+        '1' => {
+            let bit = skip_separators(t, i + 2)
+            if tag(t, bit, "bit") && suffix_word(t, i, bit + 3, p) {
+                let depth: u8 = if t[i + 1] == '0' { 10 } else { 12 }
+                s.r.bit_depth = std.num.max(s.r.bit_depth, depth)
+            }
+        }
+        'h' => {
+            if key == K_HDR10 && release {
+                s.r.hdr |= if tag(t, end, "+") { HDR10_PLUS } else { HDR10 }
+            } else if key == K_HQ || key == K_HD {
+                if i >= p.cam_floor && (tag(t, end, " cam") || (key == K_HD && (tag(t, end, " ts") || tag(t, end, " tc")))) {
+                    s.r.source = CAM
+                }
+            } else if key == K_HYBRID && metadata && !profile_group(t, i, end) {
+                record_profile(mut s.r, HYBRID)
+            } else if (key == K_HI10 || key == K_HI10P) && suffix_word(t, i, end, p) {
+                s.r.bit_depth = std.num.max(s.r.bit_depth, 10)
+                if s.r.codec == 0 { s.r.codec = AVC }
+            } else if key == K_HC && metadata { s.r.tags |= TAG_HARDSUB }
+            else if key == K_HOU && video { s.r.flags |= STEREOSCOPIC }
+            else if key == K_H || key == K_HALF {
+                let codec: u8 = if key == K_H && release { separated_codec(t, end) } else { 0 }
+                if codec > s.r.codec { s.r.codec = codec }
+                else if stereo_suffix(t, end, false) { s.r.flags |= STEREOSCOPIC }
+            }
+        }
+        'x' => {
+            if release && s.r.codec < HEVC { s.r.codec = std.num.max(s.r.codec, separated_codec(t, end)) }
+        }
+        'd' => {
+            if key == K_DUAL {
+                if metadata || tag(t, end, " audio") { s.r.tags |= TAG_DUAL_AUDIO }
+            } else if release {
+                if key == K_DV5 || key == K_DV7 || key == K_DV8 {
+                    let profile = numbered_profile(t, w)
+                    if profile != 0 {
+                        s.r.hdr |= DV
+                        record_profile(mut s.r, profile)
+                    }
+                } else { audio_alias(mut s, t, w, 'd') }
+            }
+        }
+        'f' => {
+            if metadata && key == K_FEL && !profile_group(t, i, end) { record_profile(mut s.r, FEL) }
+            if key == K_FULL && stereo_suffix(t, end, false) { s.r.flags |= STEREOSCOPIC }
+        }
+        'm' => {
+            if metadata && key == K_MEL && !profile_group(t, i, end) { record_profile(mut s.r, MEL) }
+            if video && key == K_MVC { s.r.flags |= STEREOSCOPIC }
+            if metadata && key == K_MINI { s.r.tags |= TAG_MINI }
+            if (key == K_MULTI && (tag(t, end, " sub") || tag(t, end, " subs") || tag(t, end, " subtitles"))) ||
+                (key == K_MULTIPLE && (tag(t, end, " subtitle") || tag(t, end, " subtitles"))) {
+                s.r.tags |= TAG_MULTI_SUB
+            }
+        }
+        'o' => { if video && tag(t, end, " under") { s.r.flags |= STEREOSCOPIC } }
+        'p' => {
+            if key == K_PROPER {
+                if suffix_word(t, i, end, p) { s.r.revision = std.num.max(s.r.revision, 2) }
+            } else if release && metadata { record_profile(mut s.r, numbered_profile(t, w)) }
+        }
+        's' => {
+            if key == K_SBS {
+                if tag(t, end, " 3d") { s.r.flags |= STEREOSCOPIC }
+                else if video { s.r.flags |= PENDING_SBS }
+            } else if suffix_word(t, i, end, p) { s.r.source = CAM }
+        }
+        'c' | 't' => { if suffix_word(t, i, end, p) { s.r.source = CAM } }
+        'r' => {
+            if key == K_RAWS && raw_group(t, w) || key == K_RAW && release && metadata { s.r.tags |= TAG_RAW }
+            else if suffix_word(t, i, end, p) {
+                if key == K_R5 { s.r.source = CAM }
+                if key == K_REMUX { s.r.source = std.num.max(s.r.source, REMUX) }
+                if key == K_REPACK { s.r.revision = std.num.max(s.r.revision, 2) }
+            }
+        }
+        'w' => {
+            let source = compound_source(t, w)
+            if source == 0 && suffix_word(t, i, end, p) { s.r.source = std.num.max(s.r.source, WEBDL) }
+            else { s.r.source = std.num.max(s.r.source, source) }
+        }
+        'b' => {
+            s.r.source = std.num.max(s.r.source, compound_source(t, w))
+            if key == K_BLU && tag(t, end, " ray3d") { s.r.flags |= STEREOSCOPIC }
+            if key == K_BD && s.r.source == 0 && suffix_word(t, i, end, p) { s.r.source = BLURAY }
+        }
+        _ => { if release { audio_alias(mut s, t, w, w.action.to_u8()) } }
+    }
+}
+
+priv fn uncommon(mut s: Scan, t: [u8], w: Word, release: bool) {
+    let i = w.start
+    let end = w.end
+    let first = lower(t[i])
+    if w.key == 0 {
+        match first {
+            'a' => { if tag(t, i, "aiupscale") || tag(t, i, "aiupscaled") { s.r.tags |= TAG_UPSCALE } }
+            'd' => {
+                if release && tag(t, i, "dolbyvision") { s.r.hdr |= DV }
+                else if tag(t, i, "dualaudio") { s.r.tags |= TAG_DUAL_AUDIO }
+            }
+            'h' => {
+                if release && tag(t, i, "hdr10plus") { s.r.hdr |= HDR10_PLUS }
+                else if tag(t, i, "hardsubbed") { s.r.tags |= TAG_HARDSUB }
+            }
+            'm' => { if tag(t, i, "multisubs") { s.r.tags |= TAG_MULTI_SUB } }
+            'u' => { if tag(t, i, "upscaling") { s.r.tags |= TAG_UPSCALE } }
+            _ => {}
+        }
+    } else if w.key == K_AI && release && (tag(t, end, " enhance") || tag(t, end, " enhanced")) {
+        s.r.tags |= TAG_UPSCALE
+    }
+    if !w.digits { return }
+    if digit(first) {
+        if end == i + 1 && i >= s.bound {
+            s.loose = std.num.max(s.loose, channel_at(t, i))
+        } else if end - i >= 3 && lower(t[end - 2]) == 'v' && digit_end(t, i) == end - 2 {
+            s.r.revision = std.num.max(s.r.revision, revision_digit(t[end - 1]))
+        }
+    } else if first == 'b' {
+        let height = fused_raster(w.key)
+        if height != 0 {
+            s.raster = std.num.max(s.raster, height)
+            s.r.source = std.num.max(s.r.source, BLURAY)
+        }
+    } else if release {
+        if first == 's' {
+            let ep = episode(t, w)
+            if ep > 1 { s.revision = std.num.max(s.revision, ep) }
+        } else { audio_alias(mut s, t, w, first) }
+    }
+}
+
+@inline
+priv fn reduce(mut s: Scan, t: [u8], w: Word, p: Prefix) {
+    let release = w.start >= p.suffix
+    if w.action == 0 {
+        uncommon(mut s, t, w, release)
+        return
+    }
+    let value = w.action & 4095
+    let byte = value.to_u8()
+    match w.action >> 12 {
+        0 => {
+            s.raster = std.num.max(s.raster, value)
+            if value == 2160 && tag(t, w.end, "-up") { s.r.tags |= TAG_UPSCALE }
+        }
+        1 => {
+            if release {
+                s.r.height = std.num.max(s.r.height, value)
+                if value == 2160 && tag(t, w.end, "-up") { s.r.tags |= TAG_UPSCALE }
+            }
+        }
+        2 => { if release { s.r.codec = std.num.max(s.r.codec, byte) } }
+        3 => { if release { s.r.hdr |= byte } }
+        4 => { s.r.flags |= byte }
+        5 => { s.r.tags |= value }
+        6 => { if release { s.r.tags |= value } }
+        7 => {
+            s.r.source = std.num.max(s.r.source, byte & 15)
+            s.r.flags |= (byte >> 3) & STEREOSCOPIC
+        }
+        8 => { if w.start >= s.bound { s.loose = std.num.max(s.loose, byte) } }
+        9 => { context(mut s, t, w, p) }
+        10 => { s.r.revision = std.num.max(s.r.revision, byte) }
+        11 => { if w.start >= p.cam_floor { s.r.source = CAM } }
+        _ => {
+            if !release { return }
+            let code = byte & 7
+            if code == DTS { dts(mut s, t, w.end) }
+            else if byte & 16 == 0 || !follows(t, w.start, "e") {
+                let end = w.end - (byte >> 7).to_u64()
+                if audio(mut s, t, end, code, byte & 8 != 0, byte & 32 != 0) && byte & 64 != 0 {
+                    s.r.tags |= TAG_FLAC
+                }
+            }
+        }
+    }
+}
+
+priv fn strip_ts(t: [u8]) -> u64 {
+    let end = t.len()
+    while end > 3 {
+        let c = t[end - 1]
+        if c != ' ' && c != '\t' && c != '\r' && c != '\n' { break }
+        end -= 1
+    }
+    if end >= 3 && after(t, end - 3, ".ts") != 0 { end - 3 } else { t.len() }
+}
+
+priv fn scan(input: [u8]) -> KernelRelease {
+    let t = input[..strip_ts(input)]
+    let p = prefix(t)
+    let s = Scan { revision: p.revision }
+    for slot in 0..p.count { reduce(mut s, t, p.replay[slot], p) }
+    let i = p.resume
+    while i < t.len() {
+        if word_byte(t[i]) {
+            let w = read_word(t, i)
+            reduce(mut s, t, w, p)
+            i = w.end
+        }
+        i += 1
+    }
+    let r = s.r
+    if r.audio == 0 && s.atmos {
+        r.audio = TRUEHD
+        r.channels = s.atmos_channels
+    }
+    if r.channels == 0 { r.channels = s.loose }
+    if s.raster != 0 { r.height = s.raster }
+    else if r.height != 0 { r.tags |= TAG_HEIGHT_HINT }
+    if r.source != 0 || r.codec != 0 || r.audio != 0 || r.hdr != 0 ||
+        r.tags & (TAG_MULTI_SUB | TAG_HARDSUB | TAG_DUB | TAG_DUAL_AUDIO | TAG_HDTV) != 0 {
+        r.revision = std.num.max(r.revision, s.revision)
+    }
+    if web(r.source) { r.flags &= ~PENDING_SBS }
+    r
+}
+
+priv fn merge(mut f: KernelRelease, label: KernelRelease) {
+    if f.height == 0 || (f.tags & TAG_HEIGHT_HINT != 0 && label.height != 0 && label.tags & TAG_HEIGHT_HINT == 0) {
+        f.height = label.height
+        f.tags = (f.tags & ~TAG_HEIGHT_HINT) | (label.tags & TAG_HEIGHT_HINT)
+    }
+    if f.codec == 0 { f.codec = label.codec }
+    if f.channels == 0 && (f.audio == 0 || label.audio == 0 || f.audio == label.audio) { f.channels = label.channels }
+    if f.audio == 0 { f.audio = label.audio }
+    f.flags |= label.flags
+    f.tags |= label.tags & ~TAG_HEIGHT_HINT
+    f.bit_depth = std.num.max(f.bit_depth, label.bit_depth)
+    f.revision = std.num.max(f.revision, label.revision)
+    f.hdr |= label.hdr
+    if label.source == CAM || f.source == 0 { f.source = label.source }
+    if f.dv_profile == 0 || (f.dv_profile == HYBRID && priority(label.dv_profile) > priority(HYBRID)) ||
+        (f.dv_profile == PROFILE_7 && (label.dv_profile == FEL || label.dv_profile == MEL)) {
+        f.dv_profile = label.dv_profile
+    }
+}
+
+priv fn dimension(t: [u8], mut i: u64) -> u32 {
+    let start = i
+    let value: u32 = 0
+    while i < t.len() && digit(t[i]) && i - start < 5 {
+        value = value * 10 + (t[i] - '0').to_u32()
+        i += 1
+    }
+    if i - start == 3 || i - start == 4 { value } else { 0 }
+}
+
+/// Width sets the tier, including scope crops such as 1920x800.
+pub fn pixel_dimension_height(t: [u8]) -> Option<u16> {
+    let i: u64 = 0
+    while i < t.len() {
+        if !digit(t[i]) || (i > 0 && word_byte(t[i - 1])) {
+            i += 1
+            continue
+        }
+        let width = dimension(t, mut i)
+        if width == 0 || i == t.len() { continue }
+        let j = i
+        if lower(t[i]) == 'x' { j += 1 }
+        else if t[i] == 0xc3 && i + 1 < t.len() && t[i + 1] == 0x97 { j += 2 }
+        else { continue }
+        let height = dimension(t, mut j)
+        if height < 500 || height > 2400 || width <= height || !boundary(t, j) { continue }
+        if width >= 3700 && width <= 4200 { return .Some(2160) }
+        if width >= 2400 && width <= 2800 { return .Some(1440) }
+        if width >= 1800 && width <= 2100 { return .Some(1080) }
+        if width >= 1200 && width <= 1400 { return .Some(720) }
+    }
+    .None
+}
+
+/// Pass an empty slice for a missing filename. Directory names never count.
+pub fn parse_kernel_fields(title: [u8], filename: [u8]) -> KernelRelease {
+    let start = filename.len()
+    while start > 0 && filename[start - 1] != '/' && filename[start - 1] != '\\' { start -= 1 }
+    let base = filename[start..]
+    let same = filename.len() == title.len() && std.bytes.cmp(title, filename) is .Equal
+    let f = if filename.len() == 0 { scan(title) } else { scan(base) }
+    if filename.len() != 0 && !same { merge(mut f, scan(title)) }
+    if f.height == 0 || f.tags & TAG_HEIGHT_HINT != 0 {
+        if pixel_dimension_height(base) is .Some(h) { f.height = h }
+        else if !same { f.height = pixel_dimension_height(title) ?? f.height }
+    }
+    f.tags &= ~TAG_HEIGHT_HINT
+    if f.flags & PENDING_SBS != 0 && !web(f.source) { f.flags |= STEREOSCOPIC }
+    f.flags &= ~PENDING_SBS
+    if f.tags & (TAG_MULTI_SUB | TAG_HARDSUB) != 0 { f.tags &= ~TAG_RAW }
+    if f.audio == PCM && f.channels > STEREO { f.flags &= ~OPTICAL_COMPAT }
+    let hdr = f.hdr
+    if hdr & DV != 0 {
+        f.hdr = if hdr & (HDR10 | HDR10_PLUS) != 0 { DV_HDR10 } else { DV }
+        if f.dv_profile == 0 && f.source == REMUX { f.dv_profile = LIKELY_PROFILE_7 }
+    } else {
+        f.dv_profile = 0
+        f.hdr = if hdr & HDR10_PLUS != 0 { HDR10_PLUS } else if hdr & HDR10 != 0 { HDR10 }
+            else if hdr & HLG != 0 { HLG } else { SDR }
+    }
+    f
+}
+
+@derive(Copy, Eq)
+pub struct PreparedRelease { pub fields: KernelRelease }
+
+pub fn prepare_release(title: [u8], filename: [u8]) -> PreparedRelease {
+    PreparedRelease { fields: parse_kernel_fields(title, filename) }
+}

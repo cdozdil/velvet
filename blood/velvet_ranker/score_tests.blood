@@ -1,0 +1,245 @@
+namespace velvet.ranker
+
+priv fn fire() -> DeviceCaps { DeviceCaps.fire_tv_aftdct31() }
+priv fn movie() -> RoomPrefs { RoomPrefs { duration_secs: 7200, duration_trusted: true } }
+
+@budget(max_heap_allocs: 0)
+priv fn checked_score(title: [u8], filename: [u8], size: u64, c: DeviceCaps, room: RoomPrefs, signals: CandidateSignals) -> ScoreResult {
+    let prepared = prepare_release(title, filename)
+    let a = score_prepared_v2(prepared, size, std.u32.MAX, true, prepare_caps(c), room, signals)
+    let b = score_release_v2(title, filename, size, std.u32.MAX, true, c, room, signals)
+    assert a == b
+    a
+}
+
+test "confirmed compatibility audio rescues a heavy optical remux" {
+    let title = "Film.2024.2160p.BluRay.REMUX.HDR10.HEVC.TrueHD.7.1"
+    let named = checked_score(title, "", 10000000000, fire(), movie(), CandidateSignals {})
+    let t = ContainerTruth { audio_codec_mask: AUDIO_TRUEHD | AUDIO_AC3, optical_channels: 6, lossless_channels: 8 }
+    let verified = checked_score(title, "", 10000000000, fire(), movie(), CandidateSignals { truth: .Some(t) })
+    assert (named.key >> 19) & 7 == 1
+    assert (verified.key >> 19) & 7 == 7
+    assert verified.key > named.key
+}
+
+priv fn score(t: str, c: DeviceCaps, room: RoomPrefs, s: CandidateSignals) -> ScoreResult {
+    score_release_v2(t, "", 10000000000, 50, true, c, room, s)
+}
+
+priv fn verified(t: ContainerTruth) -> CandidateSignals { CandidateSignals { truth: .Some(t) } }
+priv fn anime(mode: AudioMode) -> RoomPrefs { RoomPrefs { domain: .Anime, audio_mode: mode, duration_secs: 1440, duration_trusted: true } }
+priv fn fit(s: ScoreResult) -> u64 { (s.key >> 19) & 7 }
+priv fn range_fit(s: ScoreResult) -> u64 { (s.key >> 22) & 7 }
+
+test "each veto is independently observable with an actionable reason" {
+    let cases: Vec<(str, DeviceCaps, CandidateSignals, u32)> = [
+        ("1080p.AV1", DeviceCaps {}, CandidateSignals {}, VETO_CODEC_UNSUPPORTED),
+        ("1080p.Hi10P", fire(), CandidateSignals {}, VETO_HI10P_NO_HW_DECODE),
+        ("2160p.REMUX.DV7.FEL", fire(), CandidateSignals {}, VETO_DV_EL_UNSUPPORTED),
+        ("720p", DeviceCaps { max_bitrate_mbps: 1 }, CandidateSignals {}, VETO_OVER_LINK),
+        ("1080p.HDCAM", fire(), CandidateSignals {}, VETO_CAM),
+        ("720p", fire(), verified(ContainerTruth { stereo_3d: true }), VETO_3D_SBS),
+        ("720p", fire(), verified(ContainerTruth { container: .Avi }), VETO_LEGACY_CONTAINER),
+        ("720p", fire(), verified(ContainerTruth { container: .Mkv, cues: .Absent }), VETO_NOT_SEEKABLE),
+        ("720p", fire(), verified(ContainerTruth { has_ordered_chapters: true }), VETO_ORDERED_CHAPTERS),
+        ("720p", fire(), CandidateSignals { identity: .Ambiguous }, VETO_IDENTITY_AMBIGUOUS),
+        ("720p", fire(), CandidateSignals { lang_unfit: true }, VETO_NO_TARGET_SUB_OR_AUDIO),
+        ("720p", fire(), CandidateSignals { outcome: OutcomeSignal { decoder_fails: 2 } }, VETO_OUTCOME_FAILED),
+        ("1440p", DeviceCaps { max_height: 1080 }, CandidateSignals {}, VETO_OVER_RESOLUTION)
+    ]
+    let all: u32 = 0
+    for a in cases {
+        let result = score(a.0, a.1, movie(), a.2)
+        assert result.veto == a.3 && result.compat_score() == std.i32.MIN
+        assert veto_line(result.veto).is_some()
+        all |= result.veto
+    }
+    assert all == 8191 && veto_line(0).is_none()
+    assert veto_line(all) == .Some("This TV can’t play this video format")
+    assert veto_line(8192) == .Some("Not recommended for this TV")
+    let c = DeviceCaps { has_hi10p_hw: true, supports_ordered_chapters: true, ..fire() }
+    assert score("1080p.Hi10P", c, movie(), verified(ContainerTruth { has_ordered_chapters: true })).feasible()
+    assert score("2160p", DeviceCaps { max_height: 1080 }, movie(), verified(ContainerTruth { height: 1080 })).feasible()
+}
+
+test "link fit is exact at every percentage cut and trusts only individual file data" {
+    let limits: [(u32, u16); 3] = [(1, 1), (7200, 80), (std.u32.MAX, std.u16.MAX)]
+    for limit in limits {
+        let c = prepare_caps(DeviceCaps { max_bitrate_mbps: limit.1, ..fire() })
+        let room = RoomPrefs { duration_secs: limit.0, duration_trusted: true }
+        let unit = limit.0.to_u64() * limit.1.to_u64() * 1250
+        for pct in 1..=117 {
+            if pct > (std.u64.MAX - 1) / unit { break }
+            let edge = pct * unit
+            for size in [edge - 1, edge, edge + 1, std.u64.MAX] {
+                let p = size / unit
+                let want: u64 = if p <= 60 { 7 + p * 8 / 60 } else if p <= 85 { 15 }
+                    else if p <= 100 { 15 - (p - 85) * 5 / 15 } else if p <= 115 { 2 } else { 1 }
+                let result = score_prepared_v2(prepare_release("Feature", ""), size, 0, false, c, room, CandidateSignals {})
+                assert (result.key >> 12) & 15 == want
+                assert (result.veto & VETO_OVER_LINK != 0) == (p > 115)
+            }
+        }
+    }
+    let pack = CandidateSignals { size_trusted: false }
+    assert checked_score("Film", "", std.u64.MAX, fire(), movie(), pack).feasible()
+    assert checked_score("Film", "", std.u64.MAX, fire(), RoomPrefs {}, CandidateSignals {}).feasible()
+    let file = CandidateSignals { truth: .Some(ContainerTruth { verified_size_bytes: 70000000000, verified_duration_secs: 7200 }), ..pack }
+    assert checked_score("Film", "", 1, fire(), RoomPrefs {}, file).veto == VETO_OVER_LINK
+}
+
+test "outcome, cache, identity, pin, language and seekability precede seeders" {
+    let low = "Film.720p.WEB-DL.AAC"
+    let high = "Film.2160p.BluRay.REMUX.DV.P8.HEVC.AC3.5.1"
+    let plain = CandidateSignals {}
+    let a = score(low, fire(), movie(), plain)
+    let b = score(high, fire(), movie(), plain)
+    assert a.key < b.key
+    assert a.key > score_release_v2(high, "", 40000000000, 127, false, fire(), movie(), plain).key
+    assert score(low, fire(), movie(), CandidateSignals { identity: .Exact }).key > b.key
+    assert score(low, fire(), movie(), CandidateSignals { pin_lineage_match: true }).key > b.key
+    assert a.key > score(high, fire(), movie(), CandidateSignals { lang_fit: 0 }).key
+    let good = score(low, fire(), movie(), CandidateSignals { outcome: OutcomeSignal { plays_ok: std.u32.MAX } })
+    let bad = score(low, fire(), movie(), CandidateSignals { outcome: OutcomeSignal { decoder_fails: 1, heavy_drops: true } })
+    assert good.key > a.key && a.key > bad.key && bad.feasible()
+    assert good.explain().proven() && !a.explain().proven()
+    assert score(low, fire(), movie(), verified(ContainerTruth { cues: .Present })).key == a.key + 128
+    assert same_quality(a.compat_score(), ((a.compat_score() - 1) & ~3i32) + 1)
+    assert !same_quality(0, 0)
+    let max = ScoreResult { key: (1u64 << 35) - 1 }
+    assert max.compat_score() == 1i32 << 30
+}
+
+test "display capabilities and verified Dolby Vision layers" {
+    let t = "Film.2160p.BluRay.REMUX.DV.P7.FEL.HEVC.AC3.5.1"
+    let plain = CandidateSignals {}
+    let cases: Vec<(str,u64)> = [("DV.P8",7), ("HDR10+",6), ("HDR10",5), ("DV.P7.HDR10",4), ("HLG",3), ("SDR",2), ("DV.P7.MEL",7)]
+    for a in cases { assert range_fit(score("2160p.WEB-DL.${a.0}.HEVC.AC3", fire(), movie(), plain)) == a.1 }
+    let sdr = DeviceCaps {}
+    assert range_fit(score("SDR", sdr, movie(), plain)) > range_fit(score("HLG", sdr, movie(), plain))
+    assert range_fit(score("HLG", sdr, movie(), plain)) > range_fit(score("HDR10", sdr, movie(), plain))
+    assert score("DV.HDR10", sdr, movie(), plain).veto == VETO_DV_EL_UNSUPPORTED
+    assert score("DV.HDR10", sdr, movie(), verified(ContainerTruth { hdr: .Some(.Sdr) })).feasible()
+    assert range_fit(score("2160p.REMUX.DV.HEVC", fire(), movie(), plain)) == 3
+    let p7 = ContainerTruth { hdr: .Some(.DvHdr10), dv_profile: .Some(7), dv_bl_compat: .Some(6), dv_has_el: true }
+    let fel = score(t, fire(), movie(), verified(p7))
+    assert range_fit(fel) == 4 && fel.explain().dv_compat() == 1
+    assert fel.explain().dv_profile() == .Some(.Fel)
+    assert range_fit(score("2160p.REMUX.DV.P7.MEL", fire(), movie(), verified(p7))) == 7
+    let single = score(t, fire(), movie(), verified(ContainerTruth { dv_has_el: false, ..p7 }))
+    assert range_fit(single) == 7 && single.explain().dv_profile() == .Some(.Mel)
+    assert single.explain().line_for(fire(), 0) == .Some("DV 7 · DD 5.1 · Remux")
+    let p8 = ContainerTruth { dv_profile: .Some(8), dv_bl_compat: .Some(1), dv_has_el: false, ..p7 }
+    let why = score(t, fire(), movie(), verified(p8)).explain()
+    assert why.dv_compat() == 1 && why.dv_profile() == .Some(.Profile8)
+    let p10 = ContainerTruth { dv_profile: .Some(10), ..p8 }
+    assert score(t, fire(), movie(), verified(p10)).explain().dv_profile().is_none()
+    let pq = score(t, fire(), movie(), verified(ContainerTruth { hdr: .Some(.Hdr10) }))
+    assert pq.explain().hdr_class() == 2 && range_fit(pq) == 5
+    assert score("2160p.HDR10", sdr, movie(), verified(ContainerTruth { hdr: .Some(.Dv), dv_profile: .Some(5) })).veto == VETO_DV_EL_UNSUPPORTED
+}
+
+test "audio fit and optical badge follow the selected track" {
+    let hdmi = DeviceCaps { audio_output: .HdmiEarc, ..fire() }
+    let stereo = DeviceCaps { audio_output: .StereoPcm, ..fire() }
+    let audio: Vec<(str,u64,u64)> = [("AC3.5.1",7,5), ("AAC2.0",6,2), ("DDP5.1",5,6), ("x264",4,3), ("AAC5.1",3,4), ("TrueHD.7.1",1,7)]
+    for a in audio {
+        let title = "Film.1080p.WEB-DL.${a.0}"
+        assert fit(score(title, fire(), movie(), CandidateSignals {})) == a.1
+        assert fit(score(title, hdmi, movie(), CandidateSignals {})) == a.2
+    }
+    for name in ["FLAC.2.0", "Opus.2.0", "AAC2.0", "PCM.2.0"] {
+        assert fit(score(name, stereo, movie(), CandidateSignals {})) == 7
+    }
+    let title = "Feature.1080p"
+    let tracks = ContainerTruth { audio_codec_mask: AUDIO_TRUEHD | AUDIO_PCM, has_stereo_audio: true,
+        stereo_codecs: AUDIO_TRUEHD, channels_by_codec: [0,0,0,0,0,2,8,0,0,0], best_channels: 8 }
+    let a = score(title, hdmi, movie(), verified(tracks))
+    let b = score(title, fire(), movie(), verified(tracks))
+    assert fit(a) == 5 && a.explain().line() == .Some("TrueHD 2.0")
+    assert fit(b) == 3 && b.explain().line() == .Some("PCM 7.1") && b.optical_badge() == .OpticalDownmix
+    let dub = ContainerTruth { audio_codec_mask: AUDIO_FLAC | AUDIO_AC3, channels_by_codec: [0,6,0,0,0,0,0,2,0,0] }
+    assert score(title, hdmi, movie(), verified(dub)).explain().line() == .Some("DD 5.1")
+    let mixed = ContainerTruth { audio_codec_mask: AUDIO_FLAC | AUDIO_AAC, channels_by_codec: [2,0,0,0,0,0,0,6,0,0],
+        stereo_codecs: AUDIO_AAC, best_channels: 6, has_stereo_audio: true }
+    assert score(title, hdmi, anime(.Sub), verified(mixed)).explain().line() == .Some("FLAC 5.1")
+    for c in [fire(), stereo] { assert score(title, c, anime(.Sub), verified(mixed)).explain().line() == .Some("AAC 2.0") }
+    let unlisted = ContainerTruth { audio_codec_mask: AUDIO_FLAC | AUDIO_OPUS, channels_by_codec: [0,0,0,0,0,0,0,6,2,0],
+        default_codecs: AUDIO_OPUS, stereo_codecs: AUDIO_OPUS, has_stereo_audio: true, best_channels: 6 }
+    let best = score(title, stereo, movie(), verified(unlisted))
+    assert fit(best) == 7 && best.explain().line() == .Some("Opus 2.0")
+    let other = ContainerTruth { default_codecs: 0, ..unlisted }
+    assert score(title, stereo, movie(), verified(other)).explain().line() == .Some("FLAC 5.1")
+}
+
+test "multichannel PCM split across fields cannot masquerade as optical stereo" {
+    let hdmi = DeviceCaps { audio_output: .HdmiEarc, ..fire() }
+    let cases: Vec<(str,str,str)> = [
+        ("Film 2020 1080p BluRay 5.1", "Film.2020.1080p.BluRay.LPCM.mkv", "5.1"),
+        ("Film 2020 1080p BluRay LPCM", "Film.2020.1080p.BluRay.5.1.mkv", "5.1"),
+        ("Film 2020 1080p BluRay LPCM 7.1", "Film.2020.1080p.BluRay.LPCM.mkv", "7.1")
+    ]
+    for a in cases {
+        for c in [fire(), hdmi] {
+            let s = checked_score(a.0, a.1, 0, c, movie(), CandidateSignals {})
+            assert s.explain().audio() == .Some(.Pcm) && (s.explain().channels() ?? "") == a.2
+            if c == hdmi { assert fit(s) == 7 }
+            else { assert fit(s) == 3 && s.optical_badge() == .OpticalDownmix }
+        }
+    }
+    let pcm = ContainerTruth { audio_codec_mask: AUDIO_PCM, channels_by_codec: [0,0,0,0,0,0,2,0,0,0] }
+    assert score("Film", fire(), movie(), verified(pcm)).optical_badge() == .OpticalNative
+    let multi = ContainerTruth { channels_by_codec: [0,0,0,0,0,0,6,0,0,0], ..pcm }
+    assert score("Film", fire(), movie(), verified(multi)).optical_badge() == .OpticalDownmix
+    for ch in ["2.0", "5.1", "7.1"] {
+        let title = "Film.2020.2160p.BluRay.REMUX.TrueHD.7.1.LPCM.$ch.mkv"
+        let s = score(title, fire(), movie(), CandidateSignals {})
+        assert (s.optical_badge() == .OpticalNative) == (ch == "2.0")
+    }
+}
+
+test "anime ranks native sources, revisions, curation, subtitles and audio mode" {
+    let sub = anime(.Sub)
+    let pairs: Vec<(str,str)> = [
+        ("1080p BD HEVC FLAC", "2160p WEB-DL HEVC AAC"),
+        ("1080p BD HEVC FLAC", "2160p WEB-DL HDR10 HEVC AAC"),
+        ("2160p WEB-DL HDR10 HEVC AAC", "2160p WEB-DL AI Upscale HEVC AAC"),
+        ("1080p BD HEVC FLAC 2.0", "1080p BD HEVC TrueHD 5.1"),
+        ("1080p BD HEVC LPCM 2.0", "1080p BD HEVC LPCM 5.1"),
+        ("1080p WEB HEVC Opus", "1080p WEB HEVC DDP5.1"),
+        ("1080p HDTV x264 AAC", "1080p WEB Hardsub AAC"),
+        ("01v2 [1080p WEB AAC]", "01 [1080p WEB AAC]")
+    ]
+    let plain = CandidateSignals {}
+    for pair in pairs { assert score(pair.0, fire(), sub, plain).key > score(pair.1, fire(), sub, plain).key }
+    let best = CandidateSignals { curation: .Best }
+    let alt = CandidateSignals { curation: .Alt }
+    let web = "1080p WEB-DL AAC"
+    assert score(web, fire(), sub, best).key > score(web, fire(), sub, alt).key
+    assert score(web, fire(), sub, alt).key > score("1080p BD FLAC", fire(), sub, plain).key
+    let raw = "[Ohys-Raws] Show - 01 (BS11 1280x720 x264 AAC).mp4"
+    assert score(raw, fire(), sub, plain).veto == VETO_NO_TARGET_SUB_OR_AUDIO
+    assert score(raw, fire(), movie(), plain).feasible()
+    assert score(web, fire(), sub, verified(ContainerTruth { tracks_complete: true })).veto == VETO_NO_TARGET_SUB_OR_AUDIO
+    assert score(web, fire(), sub, verified(ContainerTruth {})).feasible()
+    let t = ContainerTruth { has_target_sub: true, has_target_audio: true, has_styled_sub: true, has_signs_songs: true, has_dual_audio: true }
+    for mode in [AudioMode.Sub, AudioMode.Dub, AudioMode.DualPreferred] {
+        let top = score(web, fire(), anime(mode), verified(t))
+        assert (top.key >> 18) & 7 == 7
+        assert top.explain().dual_audio() && top.explain().signs_songs() && top.explain().domain() == .Anime
+        assert top.key > score("1080p WEB-DL Dual Audio AAC", fire(), anime(mode), plain).key
+    }
+}
+
+test "explicit upscales lose to 1080p while native UHD keeps its tier" {
+    let plain = CandidateSignals {}
+    let hd = score("Film.2004.1080p.BluRay.x264", fire(), movie(), plain)
+    for t in ["Perfect Blue (1997) 2160p HDR Ai Enhanced", "Film.2004.2160p.AIUpscale", "Film.2004.4K-up.HDR10", "Film.2004.2160p-up.BRRip"] {
+        assert parse_kernel_fields(t, "").tags & TAG_UPSCALE != 0
+        assert score(t, fire(), movie(), plain).key < hd.key
+    }
+    for t in ["Up.2009.2160p.UHD.BluRay.HDR10", "Film.2020.2160p.UHD.BluRay.Enhanced.Edition", "A.I. Artificial Intelligence (2001) 2160p UHD BluRay HDR10"] {
+        assert parse_kernel_fields(t, "").tags & TAG_UPSCALE == 0
+        assert score(t, fire(), movie(), plain).key > hd.key
+    }
+}

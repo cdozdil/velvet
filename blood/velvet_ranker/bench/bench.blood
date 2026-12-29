@@ -1,0 +1,226 @@
+namespace velvet.ranker.bench
+
+// Same order, sizes, room matrix and timing boundaries as ranker_bench.rs.
+priv fn corpus() -> Vec<str> {
+    [
+        "Dune.Part.Two.2024.2160p.UHD.BluRay.REMUX.DV.HDR10.HEVC.TrueHD.7.1.Atmos-FGT",
+        "The.Bear.S03E01.1080p.HULU.WEB-DL.DDP5.1.H.264-NTb",
+        "[SubsPlease] Sousou no Frieren - 01 (1080p) [F02B9CA7].mkv",
+        "Oppenheimer.2023.1080p.BluRay.x264.DTS-HD.MA.5.1-GRP",
+        "Avatar.2009.2160p.UHD.BluRay.REMUX.DV.P7.FEL.HDR10.HEVC.TrueHD.7.1.Atmos",
+        "Wicked.2024.HDCAM.x264.AAC",
+        "Severance.S02E01.2160p.ATVP.WEB-DL.DDP5.1.Atmos.DV.HDR.H.265-FLUX",
+        "[Judas] Vinland Saga (Season 2) [BD 1080p][HEVC x265 10bit][Dual-Audio][Eng-Subs]",
+        "Stranger.Things.S04E01.720p.NF.WEBRip.x264-GalaxyTV",
+        "Interstellar.2014.2160p.UHD.BluRay.x265.10bit.HDR.DTS-HD.MA.5.1",
+        "Godzilla.Minus.One.2023.1080p.WEB.H264-SLOT",
+        "Breaking.Bad.S01E01.720p.HDTV.x264-CTU",
+        "Blade.Runner.2049.2017.2160p.WEB-DL.DDP5.1.HDR10+.HEVC",
+        "[Erai-raws] Kaiju No 8 - 01 [1080p][Multiple Subtitle][ENG][POR-BR]",
+        "Barbie.2023.2160p.MAX.WEB-DL.DDP5.1.Atmos.DV.H.265",
+        "Heat.1995.1080p.BDRemux.AVC.DTS-HD.MA.5.1",
+        "Avatar.2009.1080p.3D.HSBS.BluRay.x264",
+        "Planet.Earth.III.S01E01.2160p.iP.WEB-DL.AAC2.0.HLG.H.265",
+        "Seinfeld.S04E11.DVDRip.XviD-SAiNTS",
+        "Top.Gun.Maverick.2022.1080p.WEB-DL.DD+5.1.Atmos.H.264",
+        "千と千尋の神隠し Spirited Away 2001 2160p UHD BluRay HDR10 HEVC TrueHD 5.1",
+        "[Kametsu] Steins;Gate [BD 1080p Hi10 FLAC]",
+        "Arrival 2016 3840x2160 HDR10 BluRay REMUX HEVC",
+        "Some Movie 2024 1080p WEB-DL [💾 4.2 GB] [👤 312]",
+        "The.Last.of.Us.S02E03.2160p.MAX.WEB-DL.DDP5.1.DV.HDR10.H.265-NTb",
+        "[ASW] Dandadan - 12 [1080p HEVC x265 10Bit][AAC]",
+        "Shogun.2024.S01.COMPLETE.1080p.DSNP.WEB-DL.DDP5.1.H.264-FLUX",
+        "La.Casa.de.Papel.S05E10.MULTi.1080p.NF.WEB-DL.x264-AMB3R",
+        "Gladiator.II.2024.1080p.CAMRip.x264-AOC",
+        "The.Matrix.1999.REMASTERED.1080p.BluRay.x265.10bit.AAC.5.1-Tigole",
+        "[Erai-raws] One Piece - 1100 [720p][Multiple Subtitle][ENG][POR-BR]",
+        "Kingdom.of.the.Planet.of.the.Apes.2024.REPACK.2160p.WEB-DL.DDP5.1.Atmos.HDR10P.H.265",
+        "Fallout.S01E01.1080p.AMZN.WEBRip.DDP5.1.x265.10bit-GalaxyTV",
+        "Parasite.2019.KOREAN.1080p.BluRay.DTS.x264-HDH",
+        "Alien Romulus (2024) [2160p] [4K] [WEB] [5.1] [YTS.MX]",
+        "Inside.Out.2.2024.1080p.TS.x264-COLLECTiVE",
+        "Doctor.Who.2023.S01E01.1080p.iP.WEB-DL.AAC2.0.H.264-NTb",
+        "[Yameii] Kaiju No. 8 - S01E05 [English Dub] [CR WEB-DL 1080p] [F53DB37A]",
+        "Mad.Max.Fury.Road.2015.2160p.UHD.BluRay.REMUX.HDR.HEVC.Atmos-EPSiLON",
+        "The.Simpsons.S35E01.720p.HDTV.x264-SYNCOPY",
+        "Amélie.2001.FRENCH.1080p.BluRay.DTS-HD.MA.5.1.x264",
+        "John.Wick.Chapter.4.2023.2160p.AMZN.WEB-DL.DDP5.1.Atmos.DV.HDR10P.H.265-FLUX",
+        "Spider-Man.Across.the.Spider-Verse.2023.1080p.WEB.H264-NAISU",
+        "[SubsPlease] Jujutsu Kaisen - 47 (720p) [ABCD1234].mkv",
+        "Avengers.Endgame.2019.3D.1080p.BluRay.Half-SBS.DTS-HD.MA.7.1-FGT",
+        "Tenet.2020.IMAX.2160p.UHD.BluRay.x265.10bit.HDR.DTS-HD.MA.5.1-SWTYBLZ",
+        "The.Boys.S04E01.PROPER.1080p.WEB.h264-ETHEL",
+        "Poor.Things.2023.1080p.BluRay.FLAC.2.0.x264-HiFi",
+    ]
+}
+
+priv fn template(titles: [str]) -> Vec<velvet.ranker.StreamCandidate> {
+    let rows = Vec.with_capacity<velvet.ranker.StreamCandidate>(500)
+    for i in 0..500 {
+        let filename = if i % 3 == 0 { "${titles[(i + 5) % titles.len()]}.mkv" } else { "" }
+        rows.push(velvet.ranker.StreamCandidate {
+            id: "$i", provider: "bench", raw_title: titles[i % titles.len()].clone(), filename,
+            size_bytes: 1000000000 + (i * 97000000) % 60000000000,
+            seeders: (i.to_u32() * 37) % 300, cached: i % 4 != 0
+        })
+    }
+    rows
+}
+
+priv fn devices() -> Vec<velvet.ranker.DeviceCaps> {
+    let fire = velvet.ranker.DeviceCaps.fire_tv_aftdct31()
+    [
+        fire,
+        velvet.ranker.DeviceCaps { supports_dv_fel: true, audio_output: .HdmiEarc, max_bitrate_mbps: 80, ..fire },
+        velvet.ranker.DeviceCaps { supports_dolby_vision: false, max_bitrate_mbps: 80, ..fire },
+        velvet.ranker.DeviceCaps { audio_output: .StereoPcm, max_height: 1080, max_bitrate_mbps: 80 }
+    ]
+}
+
+priv fn rooms() -> [velvet.ranker.RoomPrefs; 2] {
+    [
+        velvet.ranker.RoomPrefs { duration_secs: 7200, duration_trusted: true },
+        velvet.ranker.RoomPrefs { domain: .Anime, audio_mode: .Sub, duration_secs: 1440 }
+    ]
+}
+
+@derive(Copy)
+priv struct Stats { priv median: f64, priv p95: f64, priv noise: f64 }
+
+priv fn stats(move times: Vec<u64>, ops: u64) -> Stats {
+    times.sort_u64()
+    let n = times.len()
+    let median = times[n / 2]
+    let p95 = times[n - 1 - n / 20]
+    for value in mut times {
+        value = if value >= median { value - median } else { median - value }
+    }
+    times.sort_u64()
+    Stats {
+        median: median.to_f64() / ops.to_f64(),
+        p95: p95.to_f64() / ops.to_f64(),
+        noise: 100.0 * times[n / 2].to_f64() / std.num.max(median, 1).to_f64()
+    }
+}
+
+priv fn measure(n: u64, ops: u64, run: () -> ()) -> Stats {
+    let warm = std.perf.now_ns()
+    while std.perf.now_ns() - warm < 150000000 { run() }
+    let times = Vec.with_capacity<u64>(n)
+    for _ in 0..n {
+        let start = std.perf.now_ns()
+        run()
+        times.push(std.perf.now_ns() - start)
+    }
+    stats(move times, ops)
+}
+
+priv fn rank_batch(rows: Vec<velvet.ranker.StreamCandidate>, c: velvet.ranker.DeviceCaps, r: velvet.ranker.RoomPrefs) -> u64 {
+    let list = rows.clone()
+    let start = std.perf.now_ns()
+    velvet.ranker.rank_candidates_v2(mut list.view_of_mut(), c, r, [])
+    let elapsed = std.perf.now_ns() - start
+    let _ = list[0].key.black_box()
+    let _ = list[499].score.black_box()
+    elapsed
+}
+
+priv fn consume(s: velvet.ranker.ScoreResult) {
+    let _ = s.key.black_box()
+    let _ = s.why.black_box()
+    let _ = s.veto.black_box()
+}
+
+priv fn metric(mut out: str, name: str, value: f64) {
+    out.push("METRIC $name=")
+    std.text.push_f64_ties_even(mut out, value, 2)
+    out.push("\n")
+}
+
+priv fn benchmark(n: u64) -> str {
+    let titles = corpus()
+    assert titles.len() == 48
+    let devices = devices()
+    let caps = [velvet.ranker.prepare_caps(c) for c in devices]
+    let rooms = rooms()
+    let signals = velvet.ranker.CandidateSignals {}
+    let parsed = [velvet.ranker.parse_release(t, "") for t in titles]
+    let prepared = [velvet.ranker.prepare_release(t, "") for t in titles]
+    let ops = 100 * titles.len()
+    let parse = measure(n, ops) {
+        for _ in 0..100 {
+            for i in 0..titles.len() {
+                let p = velvet.ranker.parse_kernel_fields(titles[i.black_box()], "")
+                let _ = p.height.black_box()
+                let _ = p.tags.black_box()
+                let _ = p.codec.black_box()
+                let _ = p.hdr.black_box()
+                let _ = p.dv_profile.black_box()
+                let _ = p.audio.black_box()
+                let _ = p.channels.black_box()
+                let _ = p.source.black_box()
+                let _ = p.flags.black_box()
+                let _ = p.bit_depth.black_box()
+                let _ = p.revision.black_box()
+            }
+        }
+    }
+    let v1 = measure(n, ops) {
+        for _ in 0..100 {
+            for i in 0..parsed.len() {
+                let score = velvet.ranker.score_candidate(parsed[i.black_box()], 8000000000, 50, true, devices[0])
+                let _ = score.0.black_box()
+                let _ = (score.1 == .Unknown).black_box()
+            }
+        }
+    }
+    let v2 = measure(n, ops * caps.len() * rooms.len()) {
+        for _ in 0..100 {
+            for c in caps {
+                for r in rooms {
+                    for i in 0..prepared.len() {
+                        consume(velvet.ranker.score_prepared_v2(prepared[i.black_box()], 8000000000 + i * 1000000, 50, i % 3 != 0, c, r, signals))
+                    }
+                }
+            }
+        }
+    }
+    let both = measure(n, ops) {
+        for _ in 0..100 {
+            for i in 0..titles.len() {
+                consume(velvet.ranker.score_release_v2(titles[i.black_box()], "", 8000000000, 50, true, devices[0], rooms[0], signals))
+            }
+        }
+    }
+    let rows = template(titles)
+    let warm = std.perf.now_ns()
+    while std.perf.now_ns() - warm < 150000000 { let _ = rank_batch(rows, devices[0], rooms[0]) }
+    let times: Vec<u64> = []
+    for _ in 0..std.num.min(n, 21) { times.push(rank_batch(rows, devices[0], rooms[0])) }
+    let rank = stats(move times, 1)
+    let out = ""
+    metric(mut out, "bench_ns", parse.median + v2.median)
+    metric(mut out, "parse_ns", parse.median)
+    metric(mut out, "parse_p95_ns", parse.p95)
+    metric(mut out, "score_v1_ns", v1.median)
+    metric(mut out, "score_v2_ns", v2.median)
+    metric(mut out, "parse_score_v2_ns", both.median)
+    metric(mut out, "rank500_us", rank.median / 1000.0)
+    metric(mut out, "rank_cand_ns", rank.median / 500.0)
+    metric(mut out, "noise_pct", if parse.noise > v2.noise { parse.noise } else { v2.noise })
+    out
+}
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let samples: u64 = 31
+        for i in 0..args.len() {
+            if args[i] == "--samples" && i + 1 < args.len() {
+                samples = std.num.parse_u64(args[i + 1]) ?? 31
+                break
+            }
+        }
+        std.sys.Stdio.write_out(benchmark(std.num.max(samples, 1)))?
+    }
+}

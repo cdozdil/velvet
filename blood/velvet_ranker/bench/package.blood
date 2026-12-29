@@ -1,0 +1,6 @@
+Package {
+    name: "velvet.ranker.bench"
+    entry: "velvet.ranker.bench.main"
+    caps: [.Stdio, .Env]
+    deps: [Dep { name: "velvet.ranker", source: .Path { path: ".." }, caps: [] }]
+}

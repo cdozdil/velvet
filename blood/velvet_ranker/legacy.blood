@@ -1,0 +1,124 @@
+namespace velvet.ranker
+
+priv fn profile_name(code: u8) -> Option<DolbyVisionProfile> {
+    match code {
+        5 => .Some(.Profile5), 7 => .Some(.Profile7), 8 => .Some(.Profile8),
+        9 => .Some(.Fel), 10 => .Some(.Mel), 11 => .Some(.Hybrid), 12 => .Some(.LikelyProfile7),
+        _ => .None
+    }
+}
+
+priv fn profile_code(profile: Option<DolbyVisionProfile>) -> u8 {
+    let .Some(p) = profile else { return 0 }
+    match p {
+        .Profile5 => PROFILE_5, .Profile7 => PROFILE_7, .Profile8 => PROFILE_8,
+        .Fel => FEL, .Mel => MEL, .Hybrid => HYBRID, .LikelyProfile7 => LIKELY_PROFILE_7
+    }
+}
+
+pub fn KernelRelease.parsed(r: KernelRelease) -> ParsedRelease {
+    ParsedRelease {
+        resolution: r.height
+        codec: match r.codec { 1 => "AVC", 2 => "HEVC", 3 => "AV1", _ => "UNKNOWN" }
+        bit_depth: if r.bit_depth != 0 { .Some(r.bit_depth) } else { .None }
+        hdr: match r.hdr { 2 => "HLG", 4 => "HDR10", 8 => "HDR10+", 16 => "DV", 20 => "DV+HDR10", _ => "SDR" }
+        dv_profile: profile_name(r.dv_profile)
+        audio: match r.audio {
+            1 => "AAC", 2 => "PCM", 3 => "AC3", 4 => "DTS", 5 => "EAC3", 6 => "DTS-HD", 7 => "TRUEHD", _ => "UNKNOWN"
+        }
+        channels: match r.channels { 2 => "2.0", 5 => "5.1", 7 => "7.1", _ => "" }
+        is_remux: r.source == REMUX
+        is_webdl: web(r.source)
+        is_cam: r.source == CAM
+    }
+}
+
+pub fn parse_release(title: [u8], filename: [u8]) -> ParsedRelease {
+    parse_kernel_fields(title, filename).parsed()
+}
+
+pub fn DeviceCaps.fire_tv_aftdct31() -> DeviceCaps {
+    DeviceCaps {
+        supports_hevc: true, supports_av1: true, supports_dolby_vision: true,
+        supports_hdr10: true, max_height: 2160, max_bitrate_mbps: 65
+    }
+}
+
+priv fn unsupported(codec: u8, c: DeviceCaps) -> bool {
+    (codec == AV1 && !c.supports_av1) || (codec == HEVC && !c.supports_hevc)
+}
+
+pub fn KernelRelease.score(r: KernelRelease, size: u64, seeders: u32, cached: bool, c: DeviceCaps, duration: u32) -> (i32, OpticalAudioBadge) {
+    let score = std.num.min(seeders, 80).to_i32()
+    if cached { score += 1000 }
+    score += match r.height { 2160 => 440, 1080 => 300, 720 => 160, 480 => 60, _ => 0 }
+    if c.max_height != 0 && r.height > c.max_height { score -= 1600 }
+    if unsupported(r.codec, c) { score -= 1800 }
+    let dv = r.hdr & DV != 0
+    let hdr10 = r.hdr & (HDR10 | HDR10_PLUS) != 0
+    let base = hdr10 && c.supports_hdr10
+    let fel = r.dv_profile == PROFILE_7 || r.dv_profile == FEL || r.dv_profile == LIKELY_PROFILE_7 ||
+        (r.dv_profile == 0 && r.source == REMUX)
+    if dv && c.supports_dolby_vision {
+        if fel && !c.supports_dv_fel { score += if base { 15 } else { -1800 } }
+        else { score += 110 }
+    } else if base { score += 75 }
+    else if dv { score -= 1800 }
+    else if hdr10 { score -= 120 }
+    else if r.hdr == HLG { score += 35 }
+    score += match r.source { 5 => -2500, 4 => 85, 3 | 2 => 45, _ => 0 }
+    if c.max_bitrate_mbps != 0 && size != 0 {
+        let seconds: u64 = if duration == 0 { 7200 } else { duration.to_u64() }
+        let mbps = (size - 1) / (seconds * 125000) + 1
+        if mbps > c.max_bitrate_mbps.to_u64() {
+            score -= 100 + 15 * std.num.min(mbps - c.max_bitrate_mbps.to_u64(), 100).to_i32()
+        }
+    }
+    let heavy = r.audio == TRUEHD || r.audio == DTS_HD
+    let native = r.audio == AC3 || r.audio == DTS || (r.audio == PCM && r.channels <= STEREO)
+    let badge: OpticalAudioBadge = .Unknown
+    match c.audio_output {
+        .OpticalSpdif => {
+            if native || (heavy && r.flags & OPTICAL_COMPAT != 0) {
+                score += if native { 180 } else { 60 }
+                badge = .OpticalNative
+            } else if r.audio == EAC3 || r.audio == PCM {
+                score -= 40
+                badge = .OpticalDownmix
+            } else if heavy {
+                score -= 220
+                badge = .OpticalHeavy
+            }
+        }
+        .HdmiEarc => {
+            if heavy { score += 180 }
+            else if r.audio == EAC3 { score += 50 }
+            else if native || r.audio == PCM { score += 30 }
+        }
+        .StereoPcm => {
+            let friendly = r.audio == AAC || r.audio == PCM || r.audio == AC3
+            if friendly && r.channels == STEREO { score += 180 }
+            else if friendly && r.channels == 0 { score += 60 }
+            else if r.channels >= SURROUND_51 || heavy { score -= 80 }
+        }
+    }
+    if r.flags & STEREOSCOPIC != 0 { score = std.i32.MIN }
+    (score, badge)
+}
+
+/// Public v1 fields omit secondary tracks and stereoscopic evidence.
+/// Batch scoring retains both by scoring the kernel fields directly.
+pub fn score_candidate(p: ParsedRelease, size: u64, seeders: u32, cached: bool, c: DeviceCaps) -> (i32, OpticalAudioBadge) {
+    let r = KernelRelease {
+        height: p.resolution
+        codec: match p.codec { "AVC" => AVC, "HEVC" => HEVC, "AV1" => AV1, _ => 0 }
+        hdr: match p.hdr { "HLG" => HLG, "HDR10" => HDR10, "HDR10+" => HDR10_PLUS, "DV" => DV, "DV+HDR10" => DV_HDR10, _ => SDR }
+        dv_profile: profile_code(p.dv_profile)
+        audio: match p.audio {
+            "AAC" => AAC, "PCM" => PCM, "AC3" => AC3, "DTS" => DTS, "EAC3" => EAC3, "DTS-HD" => DTS_HD, "TRUEHD" => TRUEHD, _ => 0
+        }
+        channels: match p.channels { "2.0" => 2, "5.1" => 5, "7.1" => 7, _ => 0 }
+        source: if p.is_cam { CAM } else if p.is_remux { REMUX } else if p.is_webdl { WEBDL } else { 0 }
+    }
+    r.score(size, seeders, cached, c, 7200)
+}

@@ -1,0 +1,137 @@
+namespace velvet.ranker
+
+priv fn channel_at(t: [u8], i: u64) -> u8 {
+    if i + 3 > t.len() { return 0 }
+    let first = t[i]
+    if t[i + 1] == '.' {
+        if !boundary(t, i + 3) && !tag(t, i + 3, "ch") { return 0 }
+        if first == '2' && t[i + 2] == '0' { return STEREO }
+        if first == '5' && t[i + 2] == '1' { return SURROUND_51 }
+        if first == '7' && t[i + 2] == '1' { return SURROUND_71 }
+    } else if tag(t, i + 1, "ch") {
+        return match first { '2' => STEREO, '6' => SURROUND_51, '8' => SURROUND_71, _ => 0 }
+    }
+    0
+}
+
+priv fn audio(mut s: Scan, t: [u8], end: u64, codec: u8, optical: bool, atmos: bool) -> bool {
+    if end == 0 { return false }
+    let channels: u8 = 0
+    if !boundary(t, end) {
+        channels = channel_at(t, end)
+        if channels == 0 { return false }
+    } else if end < t.len() {
+        let next = skip_separators(t, end)
+        if codec == TRUEHD || codec == EAC3 {
+            let qualifier = after(t, next, "atmos")
+            if qualifier != 0 {
+                channels = channel_at(t, qualifier)
+                if channels == 0 && boundary(t, qualifier) { next = skip_separators(t, qualifier) }
+            }
+        }
+        if channels == 0 { channels = channel_at(t, next) }
+        if channels == 0 && next > end && next < t.len() {
+            if t[next] == '2' && tag(t, next + 1, " 0") { channels = STEREO }
+            if t[next] == '5' && tag(t, next + 1, " 1") { channels = SURROUND_51 }
+            if t[next] == '7' && tag(t, next + 1, " 1") { channels = SURROUND_71 }
+        }
+        if channels != 0 { s.bound = std.num.max(s.bound, next + 1) }
+    }
+    // Atmos alone implies TrueHD only when no explicit codec wins.
+    if atmos {
+        s.atmos = true
+        s.atmos_channels = std.num.max(s.atmos_channels, channels)
+    } else {
+        if codec > s.r.audio {
+            s.r.audio = codec
+            s.r.channels = channels
+        } else if codec == s.r.audio {
+            s.r.channels = std.num.max(s.r.channels, channels)
+        }
+        if (optical && (codec != PCM || channels <= STEREO)) || (codec == AC3 && channels != 0) {
+            s.r.flags |= OPTICAL_COMPAT
+        }
+    }
+    true
+}
+
+priv fn dts(mut s: Scan, t: [u8], end: u64) {
+    if end == 0 { return }
+    let hd = after(t, end, "hd")
+    if hd == 0 { hd = after(t, end, " hd") }
+    if hd != 0 {
+        if audio(mut s, t, after(t, hd, " ma"), DTS_HD, false, false) ||
+            audio(mut s, t, after(t, hd, "ma"), DTS_HD, false, false) ||
+            audio(mut s, t, after(t, hd, " hra"), DTS_HD, false, false) ||
+            audio(mut s, t, after(t, hd, "hra"), DTS_HD, false, false) ||
+            audio(mut s, t, hd, DTS_HD, false, false) { return }
+    }
+    if audio(mut s, t, after(t, end, " ma"), DTS_HD, false, false) ||
+        audio(mut s, t, after(t, end, " x"), DTS_HD, false, false) ||
+        audio(mut s, t, after(t, end, "x"), DTS_HD, false, false) { return }
+    let _ = audio(mut s, t, end, DTS, true, false)
+}
+
+priv fn dolby(mut s: Scan, t: [u8], w: Word) {
+    if w.key != K_DOLBY {
+        if tag(t, w.start, "dolbyvision") { s.r.hdr |= DV }
+        return
+    }
+    if tag(t, w.end, " vision") {
+        s.r.hdr |= DV
+        return
+    }
+    let end = after(t, w.end, " digital")
+    if end == 0 { return }
+    if audio(mut s, t, after(t, end, " plus"), EAC3, false, false) ||
+        audio(mut s, t, after(t, end, "+"), EAC3, false, false) ||
+        audio(mut s, t, after(t, end, " +"), EAC3, false, false) { return }
+    let _ = audio(mut s, t, end, AC3, true, false)
+}
+
+priv fn audio_alias(mut s: Scan, t: [u8], w: Word, first: u8) {
+    let i = w.start
+    let second: u8 = if i + 1 < t.len() { lower(t[i + 1]) } else { 0 }
+    match first {
+        'a' => {
+            if second == 't' {
+                let _ = audio(mut s, t, after(t, i, "atmos"), TRUEHD, false, true)
+            } else if second == 'c' && !follows(t, i, "e") {
+                if !audio(mut s, t, after(t, i, "ac3"), AC3, true, false) {
+                    let _ = audio(mut s, t, after(t, i, "ac 3"), AC3, true, false)
+                }
+            } else if second == 'a' {
+                let _ = audio(mut s, t, after(t, i, "aac"), AAC, false, false)
+            }
+        }
+        'd' => {
+            if second == 'o' {
+                dolby(mut s, t, w)
+            } else if second == 't' {
+                dts(mut s, t, after(t, i, "dts"))
+            } else if second == 'd' {
+                if audio(mut s, t, after(t, i, "ddp"), EAC3, false, false) ||
+                    audio(mut s, t, after(t, i, "ddpa"), EAC3, false, false) ||
+                    audio(mut s, t, after(t, i, "dd+"), EAC3, false, false) { return }
+                let _ = audio(mut s, t, i + 2, AC3, false, false)
+            }
+        }
+        'e' => {
+            let ac = after(t, i, "e ac")
+            if ac != 0 {
+                if !audio(mut s, t, after(t, ac, "3"), EAC3, false, false) {
+                    let _ = audio(mut s, t, after(t, ac, " 3"), EAC3, false, false)
+                }
+            } else {
+                let _ = audio(mut s, t, after(t, i, "eac3"), EAC3, false, false)
+            }
+        }
+        'f' => {
+            if audio(mut s, t, after(t, i, "flac"), PCM, false, false) { s.r.tags |= TAG_FLAC }
+        }
+        'l' => { let _ = audio(mut s, t, after(t, i, "lpcm"), PCM, true, false) }
+        'p' => { let _ = audio(mut s, t, after(t, i, "pcm"), PCM, true, false) }
+        't' => { let _ = audio(mut s, t, after(t, i, "truehd"), TRUEHD, false, false) }
+        _ => {}
+    }
+}

@@ -1,0 +1,131 @@
+namespace velvet.ranker
+
+priv fn devices() -> [DeviceCaps; 5] {
+    let base = DeviceCaps { max_bitrate_mbps: 80, ..fire() }
+    let hdr = DeviceCaps { supports_dolby_vision: false, supports_av1: false, ..base }
+    let sdr = DeviceCaps { supports_hdr10: false, max_height: 1080, ..hdr }
+    [base, DeviceCaps { supports_dv_fel: true, ..base }, hdr, sdr, DeviceCaps { supports_hevc: false, ..sdr }]
+}
+
+test "every rotation on five devices ranks playable rows above vetoes" {
+    for c in devices() {
+        let hevc = c.supports_hevc
+        let dv = c.supports_dolby_vision
+        let base = dv || c.supports_hdr10
+        let cases: Vec<(str, bool)> = [
+            ("1080p.WEB-DL.AV1", c.supports_av1), ("1080p.WEB-DL.H.265", hevc),
+            ("1080p.WEB-DL.x265.10bit", hevc), ("1080p.BluRay.x264", true), ("720p.BluRay.x264", true),
+            ("1080p.BluRay.Hi10P", false), ("1080p.BluRay.x264.10bit", false),
+            ("2160p.WEB-DL.H.264", c.max_height >= 2160), ("1080p.WEB-DL.DV.P5.H.265", dv && hevc),
+            ("1080p.BluRay.REMUX.DV.P7.FEL.HEVC", dv && c.supports_dv_fel && hevc),
+            ("1080p.BluRay.REMUX.DV.P7.FEL.HDR10.HEVC", base && hevc),
+            ("1080p.WEB-DL.DV.P8.HDR10.H.265", base && hevc), ("1080p.WEB-DL.DoVi.H.265", dv && hevc)
+        ]
+        for offset in 0..cases.len() {
+            let rows: Vec<StreamCandidate> = []
+            for i in 0..cases.len() {
+                let label = cases[(i + offset) % cases.len()].0
+                rows.push(candidate("Film.2021.$label.AAC2.0"))
+            }
+            rank_candidates_v2(mut rows.view_of_mut(), c, movie(), [])
+            let vetoed = false
+            for row in rows {
+                let ok = cases[(row.input_index + offset) % cases.len()].1
+                assert !vetoed || !ok
+                assert (row.veto == 0) == ok && (row.score > 0) == ok
+                assert (row.score == std.i32.MIN) == !ok
+                let single = score_release_v2(row.raw_title, "", row.size_bytes, 40, true, c, movie(), CandidateSignals {})
+                assert single.key == row.key && single.veto == row.veto && single.why == row.why && single.compat_score() == row.score
+                vetoed = !ok
+            }
+        }
+    }
+}
+
+test "CAM warnings survive either input, directories and TS extensions do not create warnings" {
+    for name in ["CAM", "HDCAM", "HD-CAM", "CAMRip", "HQ-CAM", "TS", "HDTS", "HD-TS", "TELESYNC", "SCR", "DVDSCR", "SCREENER", "TC", "R5"] {
+        let title = "Movie.2024.1080p.$name.x264"
+        for file in ["", "Movie.2024.1080p.WEB-DL.H.264.mkv"] {
+            assert parse_release(title, file).is_cam
+            assert checked_score(title, file, 0, fire(), movie(), CandidateSignals {}).veto == VETO_CAM
+        }
+        assert parse_release("Movie 2024 1080p WEB-DL", title).is_cam
+    }
+    for pad in ["", " \t", "\r\n"] {
+        assert !parse_release("Feature.2024.720p.WEB.H264.Ts$pad", "").is_cam
+        assert !parse_release("Feature", "CAM\\Feature.720p.H264.TS$pad").is_cam
+        assert parse_release("Feature.720p.TS.x264.ts$pad", "").is_cam
+    }
+    for name in ["Telesync (2021)", "The HD Cam Archive.2021", "Feature.DVDSCR.S02E07", "HQCAM Diaries S01E02", "CAMRip Stories (2021)"] {
+        assert !parse_release("$name.1080p.WEB-DL", "").is_cam
+    }
+    assert parse_release("Feature.CAM.x264.720p", "Feature.720p.WEB.H264.mkv").is_cam
+}
+
+test "stereoscopic tags stay distinct from titles and SBS web broadcasts" {
+    for tag in ["3D.HSBS", "H-SBS", "Half-SBS", "SBS", "HOU", "H-OU", "Half-OU", "Over-Under",
+        "3D.MVC", "3D.SBS", "3D.FSBS", "3D.Full.SBS", "3D.TAB", "HTAB", "BluRay3D", "BluRay.3D.REMUX"] {
+        let t = "Film.1080p.$tag"
+        let k = parse_kernel_fields(t, "")
+        assert k.score(0, 0, true, fire(), 0).0 == std.i32.MIN
+        assert checked_score(t, "", 0, fire(), movie(), CandidateSignals {}).veto == VETO_3D_SBS
+    }
+    for name in ["Dredd.3D.2012.1080p.BluRay.x264", "3D.2023.1080p.WEB-DL", "Over-Under.2021.1080p.WEB-DL",
+        "House of Wax.1080p.WEB-DL", "Show.S01E01.1080p.SBS.WEB-DL", "Show.S01E01.1080p.WEBRip.SBS", "Film.1080p.3DAnimation.WEB-DL"] {
+        assert parse_kernel_fields(name, "").flags & STEREOSCOPIC == 0
+    }
+    assert parse_kernel_fields("Series.1080p.SBS.H264", "Series.1080p.WEB.H264.mkv").flags == 0
+    assert parse_kernel_fields("Series.1080p.SBS.H264.WEB-DL", "Series.1080p.BluRay.H264.mkv").flags == 0
+    assert parse_kernel_fields("Series.1080p.Half-SBS", "Series.1080p.WEB-DL.mkv").flags == STEREOSCOPIC
+    assert parse_kernel_fields("Film", "/3D/Film.1080p.BluRay.mkv").flags == 0
+}
+
+priv fn random(mut state: u64) -> u64 {
+    state ^= state << 13
+    state ^= state >> 7
+    state ^= state << 17
+    state
+}
+
+@budget(max_heap_allocs: 0)
+priv fn exercise(t: [u8], f: [u8], size: u64, c: DeviceCaps, room: RoomPrefs) {
+    let p = parse_release(t, f)
+    assert p.resolution == 0 || resolution_class(p.resolution) != 0
+    let score = score_candidate(p, size, std.u32.MAX, false, c)
+    let _ = score.0.black_box()
+    let v = checked_score(t, f, size, c, room, CandidateSignals {})
+    assert v.key < 1u64 << 35 && (v.compat_score() > 0) == v.feasible()
+}
+
+test "arbitrary byte prefixes and seeded malformed release labels never trap" {
+    assert std.mem.size_of<KernelRelease>() == 14
+    assert std.mem.align_of<KernelRelease>() == 2
+    let state: u64 = 0x9e3779b97f4a7c15
+    let all = devices()
+    let rooms = [movie(), RoomPrefs { domain: .Anime, audio_mode: .Sub },
+        RoomPrefs { domain: .Tv, audio_mode: .Dub, duration_secs: 1, duration_trusted: true }]
+    let tokens: Vec<str> = ["2160p", "1440p", "1080p", "720p", "4K", "UHD", "DV", "P7", "FEL", "MEL", "P5", "P8.1",
+        "HDR", "HDR10", "HDR10+", "HLG", "SDR", "REMUX", "BluRay", "WEB-DL", "WEB", "WEBRip", "CAM", "TS", "TC", "R5",
+        "x265", "x264", "AV1", "H.265", "Hi10P", "10bit", "TrueHD", "Atmos", "DDP5.1", "DTS-HD.MA.7.1", "AC3", "AAC2.0",
+        "FLAC", "Opus", "v2", "PROPER", "Dual-Audio", "Multi-Subs", "RAW", "3D", "HSBS", "1920x1080", "2560x1080", ".ts",
+        "×", "日本", "é", "🎬", "\t", "\n", "|", "\\", "S03E09v6", "P7-FEL", "Dolby Digital +"]
+    let data = std.bytes.Bytes.new()
+    for i in 0..256 { data.push_byte(i.to_u8()) }
+    for i in 0..=256 { exercise(data.view_of()[..i], data.view_of()[i..], std.u64.MAX, fire(), movie()) }
+    for i in 0..4000 {
+        data.clear()
+        for _ in 0..(random(mut state) % 24) {
+            if random(mut state) % 4 == 0 { data.push_byte(random(mut state).to_u8()) }
+            else { data.push_str(tokens[random(mut state) % tokens.len()]) }
+            if random(mut state) % 3 == 0 { data.push_byte(". -_[]()".byte(random(mut state) % 8)) }
+        }
+        let cut = random(mut state) % (data.len() + 1)
+        let size: u64 = match i % 4 { 0 => 0, 1 => std.u64.MAX, 2 => 1, _ => random(mut state) % 200000000000 }
+        exercise(data.view_of()[..cut], data.view_of()[cut..], size, all[i % 5], rooms[i % 3])
+    }
+    for _ in 0..20000 { data.push_byte('9') }
+    exercise(data.view_of(), data.view_of(), std.u64.MAX, fire(), movie())
+    for title in ["", " ", ".", "-", "2160p", "DV", "東京\0[1080p].h264", "Cats 🎬 DTSoundcam AV10 HDR10bit 10800 4KTV 12.0"] {
+        exercise(title, title, 0, fire(), movie())
+    }
+}

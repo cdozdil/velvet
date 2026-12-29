@@ -1,0 +1,80 @@
+namespace velvet.ranker
+
+@budget(max_heap_allocs: 0)
+priv fn legacy(title: [u8], size: u64) -> (i32, OpticalAudioBadge) {
+    score_candidate(parse_release(title, ""), size, 50, true, DeviceCaps.fire_tv_aftdct31())
+}
+
+test "legacy scores at the original freeze" {
+    assert legacy("2160p.HEVC.DV.HDR10.TRUEHD.7.1.REMUX", 60000000000) == (1240, OpticalAudioBadge.OpticalHeavy)
+    assert legacy("2160p.HEVC.HDR10.EAC3.5.1.WEB", 18000000000) == (1570, OpticalAudioBadge.OpticalDownmix)
+    assert legacy("1080p.AVC.SDR.AC3.5.1", 9000000000) == (1530, OpticalAudioBadge.OpticalNative)
+    assert legacy("1080p.AV1.SDR.AAC.2.0.WEB", 4000000000) == (1395, OpticalAudioBadge.Unknown)
+}
+
+test "runtime, cache, bitrate limits and extreme sizes" {
+    let r = parse_kernel_fields("Dune Part Two 2024 2160p WEB-DL HDR10 HEVC AC3 5.1", "")
+    let durations: [u32; 4] = [1320, 2700, 7200, 12600]
+    for duration in durations {
+        let budget = duration.to_u64() * 125000 * 65
+        let base = r.score(0, 40, true, fire(), duration).0
+        assert r.score(budget, 40, true, fire(), duration).0 == base
+        assert r.score(budget + 1, 40, true, fire(), duration).0 == base - 115
+        assert r.score(std.u64.MAX, 40, true, fire(), duration).0 == base - 1600
+        assert r.score(0, 40, false, fire(), duration).0 == base - 1000
+    }
+    assert r.score(65000000000, 0, false, fire(), 0) == r.score(65000000000, 0, false, fire(), 7200)
+    let high = DeviceCaps { max_bitrate_mbps: std.u16.MAX, ..fire() }
+    assert r.score(std.u64.MAX, 0, false, high, std.u32.MAX) == r.score(0, 0, false, high, std.u32.MAX)
+}
+
+test "optical relief requires a compatible second track and never changes eARC" {
+    let title = "Film.2160p.BluRay.REMUX.TrueHD.7.1"
+    let earc = DeviceCaps { audio_output: .HdmiEarc, ..fire() }
+    let heavy = parse_kernel_fields(title, "")
+    for name in ["AC3", "AC-3.5.1", "DD5.1", "DD 5.1", "Dolby Digital", "DTS", "PCM", "LPCM", "LPCM.2.0"] {
+        let k = parse_kernel_fields("$title.$name", "")
+        assert k.audio == TRUEHD
+        assert k.score(0, 0, false, fire(), 0).1 == .OpticalNative
+        assert k.score(0, 0, false, earc, 0) == heavy.score(0, 0, false, earc, 0)
+    }
+    for name in ["DTS-HD.MA.5.1", "DTS:X", "DDP5.1", "DD+5.1", "Dolby.Digital.Plus", "Dolby Digital +", "E-AC-3", "FLAC", "LPCM.5.1"] {
+        assert parse_kernel_fields("$title.$name", "").score(0, 0, false, fire(), 0).1 == .OpticalHeavy
+    }
+    let split = parse_kernel_fields("Film.2160p.REMUX.AC3", "Film.2160p.DTS-HD.MA.5.1.mkv")
+    assert split.audio == DTS_HD && split.score(0, 0, false, fire(), 0).1 == .OpticalNative
+}
+
+test "legacy optical and stereo weights and decoder limits" {
+    let cases: Vec<(str, i32, OpticalAudioBadge)> = [
+        ("AC3", 180, .OpticalNative), ("DTS", 180, .OpticalNative), ("PCM", 180, .OpticalNative),
+        ("EAC3", -40, .OpticalDownmix), ("DD+", -40, .OpticalDownmix), ("TrueHD", -220, .OpticalHeavy),
+        ("DTS-HD", -220, .OpticalHeavy), ("AAC", 0, .Unknown)
+    ]
+    for a in cases { assert score_candidate(parse_release(a.0, ""), 0, 0, false, fire()) == (a.1, a.2) }
+    let stereo = DeviceCaps { audio_output: .StereoPcm, ..fire() }
+    for name in ["AAC2.0", "PCM 2.0", "AC3 2.0"] {
+        assert score_candidate(parse_release(name, ""), 0, 0, false, stereo) == (180, OpticalAudioBadge.Unknown)
+    }
+    let limited = DeviceCaps { max_height: 1080 }
+    for name in ["1080p.WEB-DL.AV1", "1080p.WEB-DL.x265", "2160p.AVC", "1080p.DV", "720p TS"] {
+        assert score_candidate(parse_release(name, ""), 0, 0, true, limited).0 < 0
+    }
+}
+
+test "legacy DV fallback, FEL capability and stable order" {
+    let releases: Vec<str> = ["REMUX.DV.P7.FEL.HDR10", "REMUX.DV.HDR10", "REMUX.HDR10", "DV.P8.1.Hybrid.HDR10",
+        "REMUX.DV.P7.MEL.HDR10", "REMUX.DV7.FEL", "REMUX.DV.Hybrid.HDR10", "WEB-DL.DV", "WEB-DL.DV5"]
+    let outputs: [AudioOutputProfile; 3] = [.OpticalSpdif, .StereoPcm, .HdmiEarc]
+    for output in outputs {
+        let c = DeviceCaps { audio_output: output, ..fire() }
+        let rows = [candidate("Film.2024.2160p.$name.HEVC.DDP5.1") for name in releases]
+        rank_candidates(mut rows.view_of_mut(), c)
+        let expected: [u64; 9] = [4, 6, 2, 7, 8, 3, 0, 1, 5]
+        for i in 0..9 { assert rows[i].input_index == expected[i] }
+        assert rows[6].score > 0 && rows[8].score < 0
+        let fel = DeviceCaps { supports_dv_fel: true, ..c }
+        rank_candidates(mut rows.view_of_mut(), fel)
+        for i in 1..5 { assert rows[i].score == rows[0].score }
+    }
+}

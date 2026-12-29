@@ -1,0 +1,272 @@
+namespace velvet.ranker
+
+@derive(Copy)
+pub struct PreparedCaps {
+    priv device: DeviceCaps
+    priv audio_offset: u64
+}
+
+pub fn prepare_caps(c: DeviceCaps) -> PreparedCaps {
+    let audio_offset: u64 = match c.audio_output { .OpticalSpdif => 0, .HdmiEarc => 144, .StereoPcm => 288 }
+    PreparedCaps { device: c, audio_offset }
+}
+
+pub fn same_quality(a: i32, b: i32) -> bool {
+    a > 0 && b > 0 && ((a - 1) >> 2) == ((b - 1) >> 2)
+}
+
+pub fn ScoreResult.feasible(s: ScoreResult) -> bool { s.veto == 0 }
+
+pub fn ScoreResult.compat_score(s: ScoreResult) -> i32 {
+    if s.feasible() { (1 + (s.key >> 5)).to_i32() } else { std.i32.MIN }
+}
+
+pub fn ScoreResult.sort_key(s: ScoreResult) -> u64 {
+    if s.feasible() { (1u64 << 63) | s.key } else { s.key }
+}
+
+priv fn codec_code(c: TruthCodec) -> u8 {
+    match c { .Avc => AVC, .Hevc => HEVC, .Av1 => AV1, .Vp9 => VP9, .Mpeg2 => MPEG2, .Vc1 => VC1 }
+}
+
+priv fn colour(h: TruthHdr) -> u8 {
+    match h { .Sdr => SDR, .Hlg => HLG, .Hdr10 => HDR10, .Hdr10Plus => HDR10_PLUS, .Dv => DV, .DvHdr10 => DV_HDR10 }
+}
+
+priv fn hdr_class(h: u8) -> u32 {
+    match h { 2 => 1, 4 => 2, 8 => 3, 16 => 4, 20 => 5, _ => 0 }
+}
+
+priv fn resolution_class(h: u16) -> u32 {
+    match h { 480 => 1, 576 => 2, 720 => 3, 1080 => 4, 2160 => 5, 1440 => 6, _ => 0 }
+}
+
+priv fn dv_class(p: u8) -> u32 {
+    match p { 5 => 1, 7 => 2, 8 => 3, 9 => 4, 10 => 5, 11 => 6, 12 => 7, _ => 0 }
+}
+
+@derive(Copy)
+priv struct Picture {
+    priv r: KernelRelease
+    priv needs_fel: bool
+    priv inferred: bool
+    priv compat: u32 = 0
+}
+
+priv fn apply_truth(mut pic: Picture, t: ContainerTruth) {
+    if t.height != 0 { pic.r.height = t.height }
+    if t.vcodec is .Some(c) { pic.r.codec = codec_code(c) }
+    if t.bit_depth != 0 { pic.r.bit_depth = t.bit_depth }
+    let hdr: u8 = match t.hdr { .Some(h) => colour(h), .None => 0 }
+    if t.dv_profile is .Some(profile) {
+        // An enhancement flag cannot distinguish MEL from FEL. A missing
+        // layer is definitive even if the release advertised FEL.
+        let named = pic.r.dv_profile
+        pic.r.hdr = hdr
+        pic.r.dv_profile = match profile {
+            5 => PROFILE_5, 8 => PROFILE_8,
+            7 => if !t.dv_has_el { MEL } else if named == MEL || named == FEL { named } else { PROFILE_7 },
+            _ => 0
+        }
+        pic.needs_fel = t.dv_has_el && pic.r.dv_profile != MEL
+        pic.inferred = false
+        pic.compat = match (t.dv_bl_compat ?? 0) { 1 | 6 => 1, 2 => 2, 4 => 3, _ => 0 }
+    } else if hdr == SDR || hdr & (HDR10 | HDR10_PLUS | HLG) != 0 {
+        let plus = (hdr | pic.r.hdr) & HDR10_PLUS != 0 && hdr != HLG && hdr != SDR
+        pic.r.hdr = if plus { HDR10_PLUS } else { hdr }
+        pic.r.dv_profile = 0
+        pic.needs_fel = false
+        pic.inferred = false
+    }
+}
+
+// Zero means that no playable Dolby Vision layer exists.
+priv fn picture_fit(p: Picture, c: DeviceCaps) -> u64 {
+    let hdr = p.r.hdr
+    let pq = hdr & (HDR10 | HDR10_PLUS) != 0
+    if hdr & DV != 0 {
+        if !c.supports_dolby_vision { return if pq && c.supports_hdr10 { 5 } else { 0 } }
+        if (!p.needs_fel && !p.inferred) || c.supports_dv_fel { return 7 }
+        if pq && c.supports_hdr10 { return 4 }
+        if p.inferred && c.supports_hdr10 { return 3 }
+        return 0
+    }
+    if pq {
+        if !c.supports_hdr10 { return 1 }
+        return if hdr == HDR10_PLUS { 6 } else { 5 }
+    }
+    let display = c.supports_dolby_vision || c.supports_hdr10
+    if (hdr == HLG) == display { 3 } else { 2 }
+}
+
+priv fn subtitle_fit(tags: u16, mode: AudioMode, truth: Option<ContainerTruth>) -> u64 {
+    if truth is .Some(t) {
+        let sub = t.has_target_sub
+        let dub = t.has_target_audio
+        if t.tracks_complete || sub || dub {
+            match mode {
+                .Dub => {
+                    if dub { return if t.has_signs_songs { 7 } else { 6 } }
+                    if sub { return 2 }
+                }
+                .DualPreferred => {
+                    if t.has_dual_audio { return if sub { 7 } else { 6 } }
+                    if dub { return 5 }
+                    if sub { return 4 }
+                }
+                .Original | .Sub => {
+                    if sub && t.has_styled_sub { return if t.has_signs_songs { 7 } else { 6 } }
+                    if sub { return 5 }
+                    if dub { return 2 }
+                }
+            }
+            return 0
+        }
+    }
+    if tags & TAG_RAW != 0 { return 0 }
+    if mode == .Dub {
+        if tags & (TAG_DUB | TAG_DUAL_AUDIO) != 0 { return 5 }
+        if tags & TAG_MULTI_SUB != 0 { return 2 }
+    } else if mode == .DualPreferred {
+        if tags & TAG_DUAL_AUDIO != 0 { return 5 }
+        if tags & TAG_DUB != 0 { return 4 }
+    } else if tags & (TAG_MULTI_SUB | TAG_DUAL_AUDIO) != 0 { return 4 }
+    3
+}
+
+// Divide by 1250 first. Even 116 times the largest u32 duration and
+// u16 bitrate fits a u64 in these units.
+priv fn link_fit(size: u64, seconds: u32, bitrate: u16, trusted: bool, anime: bool, mut veto: u32) -> u64 {
+    if size == 0 || bitrate == 0 || (anime && !trusted) { return 6 }
+    let runtime: u64 = if seconds == 0 { 7200 } else { seconds.to_u64() }
+    let unit = runtime * bitrate.to_u64()
+    let blocks = size / 1250
+    if blocks >= unit * 116 && trusted { veto |= VETO_OVER_LINK }
+    if anime { return 0 }
+    if blocks < unit * 8 { return 7 }
+    if blocks < unit * 15 { return 8 }
+    let pct = blocks / unit
+    if pct <= 60 { return 7 + pct * 8 / 60 }
+    if pct <= 85 { return 15 }
+    if pct <= 100 { return 15 - (pct - 85) / 3 }
+    if pct <= 115 { 2 } else { 1 }
+}
+
+priv fn anime_bits(r: KernelRelease, sub: u64, audio: u32) -> u64 {
+    let anti: u64 = if r.tags & TAG_UPSCALE != 0 { 1 }
+        else if r.height == 2160 && r.source != REMUX && r.hdr & (HDR10 | HDR10_PLUS | DV) == 0 { 2 } else { 3 }
+    let source: u64 = if r.tags & TAG_HARDSUB != 0 { 0 }
+        else if r.tags & TAG_HDTV != 0 { 1 } else if r.tags & TAG_MINI != 0 { 2 }
+        else if r.source == BLURAY || r.source == REMUX { 5 } else if web(r.source) { 4 } else { 3 }
+    let res: u64 = match r.height { 2160 | 1440 | 1080 => 3, 720 => 2, 480 => 0, _ => 1 }
+    let revision: u64 = if r.revision >= 4 { 3 } else if r.revision >= 2 { r.revision.to_u64() - 1 } else { 0 }
+    (anti << 14) | (source << 11) | (res << 9) | (sub << 6) | ((audio >> 11).to_u64() << 4) | (revision << 2)
+}
+
+priv fn movie_bits(r: KernelRelease, hdr: u64, audio: u32, link: u64, suspect: bool, over: bool) -> u64 {
+    let source: u64 = match r.source { 4 => 5, 1 | 3 => 4, 2 => 3, _ => if r.tags & TAG_HDTV != 0 { 1 } else { 2 } }
+    let up = suspect || r.tags & TAG_UPSCALE != 0
+    let height: u64 = if over { 0 } else if up { 2 } else {
+        match r.height { 2160 => 6, 1440 => 5, 1080 => 4, 720 => 3, 576 | 480 => 2, _ => 1 }
+    }
+    let range: u64 = if up { 0 } else { hdr }
+    (height << 13) | (range << 10) | (((audio >> 8) & 7).to_u64() << 7) | (source << 4) | link
+}
+
+priv fn score_fields(release: KernelRelease, size: u64, seeders: u32, cached: bool,
+    caps: PreparedCaps, room: RoomPrefs, s: CandidateSignals, suspect: bool) -> ScoreResult {
+    let c = caps.device
+    let anime = room.domain == .Anime
+    let profile = release.dv_profile
+    let pic = Picture {
+        r: release
+        needs_fel: profile == PROFILE_7 || profile == FEL
+        inferred: profile == LIKELY_PROFILE_7 || (profile == 0 && release.source == REMUX)
+    }
+    let veto: u32 = 0
+    let why: u32 = 0
+    let key: u64 = 0
+    let audio = named_audio(release, caps.audio_offset)
+    let bytes = size
+    let seconds = room.duration_secs
+    let duration_trusted = room.duration_trusted && seconds != 0
+    let size_trusted = s.size_trusted
+    if s.truth is .Some(t) {
+        why |= 1
+        apply_truth(mut pic, t)
+        if t.audio_codec_mask != 0 { audio = verified_audio(t, c.audio_output) }
+        if t.stereo_3d { veto |= VETO_3D_SBS }
+        if t.container == .Avi { veto |= VETO_LEGACY_CONTAINER }
+        if t.container == .Mkv && t.cues == .Absent { veto |= VETO_NOT_SEEKABLE }
+        if t.has_ordered_chapters && !c.supports_ordered_chapters { veto |= VETO_ORDERED_CHAPTERS }
+        if t.container == .Mp4 || t.cues == .Present { key |= 1 << 7 }
+        if t.has_dual_audio { why |= 1 << 28 }
+        if t.has_signs_songs { why |= 1 << 29 }
+        if t.verified_size_bytes != 0 {
+            bytes = t.verified_size_bytes
+            size_trusted = true
+            if t.verified_duration_secs != 0 {
+                seconds = t.verified_duration_secs
+                duration_trusted = true
+            }
+        }
+    }
+    let r = pic.r
+    if r.flags & STEREOSCOPIC != 0 { veto |= VETO_3D_SBS }
+    if r.source == CAM { veto |= VETO_CAM }
+    if s.legacy_container { veto |= VETO_LEGACY_CONTAINER }
+    if unsupported(r.codec, c) { veto |= VETO_CODEC_UNSUPPORTED }
+    if r.codec == AVC && r.bit_depth >= 10 && !c.has_hi10p_hw { veto |= VETO_HI10P_NO_HW_DECODE }
+    if c.max_height != 0 && r.height > c.max_height { veto |= VETO_OVER_RESOLUTION }
+    if s.identity == .Ambiguous { veto |= VETO_IDENTITY_AMBIGUOUS }
+    if s.outcome.decoder_fails >= 2 { veto |= VETO_OUTCOME_FAILED }
+    if s.lang_unfit { veto |= VETO_NO_TARGET_SUB_OR_AUDIO }
+    let hdr = picture_fit(pic, c)
+    if hdr == 0 { veto |= VETO_DV_EL_UNSUPPORTED }
+    let link = link_fit(bytes, seconds, c.max_bitrate_mbps, size_trusted && duration_trusted, anime, mut veto)
+    let curation: u32 = match s.curation { .None => 0, .Alt => 1, .Best => 2 }
+    let bits = curation.to_u64() << 16
+    if anime {
+        let sub = subtitle_fit(r.tags, room.audio_mode, s.truth)
+        if sub == 0 { veto |= VETO_NO_TARGET_SUB_OR_AUDIO }
+        bits |= anime_bits(r, sub, audio)
+    } else {
+        bits |= movie_bits(r, hdr, audio, link, suspect || s.suspected_upscale, veto & VETO_OVER_RESOLUTION != 0)
+    }
+
+    // The low seven bits are the only seeder tie-break. All higher
+    // bits retain their ordering across local and remote media.
+    let outcome = 8u64 + std.num.min(s.outcome.plays_ok, 4).to_u64()
+    if s.outcome.decoder_fails != 0 { outcome -= 4 }
+    if s.outcome.heavy_drops { outcome -= 2 }
+    if cached {
+        key |= 1 << 34
+        why |= 1 << 26
+    }
+    if s.identity == .Exact { key |= 1 << 33 }
+    if s.pin_lineage_match { key |= 1 << 32 }
+    key |= std.num.min(s.lang_fit, 3).to_u64() << 30
+    key |= (bits << 12) | (outcome << 8) | std.num.min(seeders, 127).to_u64()
+
+    let source: u32 = if r.source >= BLURAY && r.source <= REMUX { r.source.to_u32() }
+        else if r.tags & TAG_HDTV != 0 { 5 } else { 0 }
+    why |= (resolution_class(r.height) << 1) | (hdr_class(r.hdr) << 4)
+    if r.hdr & DV != 0 { why |= (dv_class(r.dv_profile) << 7) | (pic.compat << 10) }
+    why |= ((audio & 63) << 12) | (source << 18) | (curation << 21) | (((audio >> 6) & 3) << 23)
+    if r.bit_depth >= 10 { why |= 1 << 25 }
+    if s.outcome.plays_ok != 0 && s.outcome.decoder_fails == 0 { why |= 1 << 27 }
+    if r.tags & TAG_DUAL_AUDIO != 0 { why |= 1 << 28 }
+    if anime { why |= 2 << 30 }
+    else if room.domain == .Tv { why |= 1 << 30 }
+    ScoreResult { key, veto, why }
+}
+
+pub fn score_prepared_v2(release: PreparedRelease, size: u64, seeders: u32, cached: bool,
+    caps: PreparedCaps, room: RoomPrefs, signals: CandidateSignals) -> ScoreResult {
+    score_fields(release.fields, size, seeders, cached, caps, room, signals, false)
+}
+
+pub fn score_release_v2(title: [u8], filename: [u8], size: u64, seeders: u32, cached: bool,
+    caps: DeviceCaps, room: RoomPrefs, signals: CandidateSignals) -> ScoreResult {
+    score_prepared_v2(prepare_release(title, filename), size, seeders, cached, prepare_caps(caps), room, signals)
+}

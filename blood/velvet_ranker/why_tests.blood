@@ -1,0 +1,61 @@
+namespace velvet.ranker
+
+test "provenance reports display fallback while the Print describes the file" {
+    let title = "Film.2024.2160p.UHD.BluRay.REMUX.DV.P7.FEL.HDR10.HEVC.TrueHD.7.1.Atmos"
+    let hdmi = DeviceCaps { audio_output: .HdmiEarc, ..fire() }
+    let w = score(title, hdmi, movie(), CandidateSignals {}).explain()
+    assert w.cached() && !w.verified() && w.height() == 2160 && w.hdr_class() == 5 && w.source_class() == 4
+    assert w.dv_profile() == .Some(.Fel) && w.audio() == .Some(.TrueHd) && w.channels() == .Some("7.1")
+    assert w.optical_badge() == .Unknown
+    assert w.line() == .Some("DV 7 FEL · TrueHD 7.1 · Remux")
+    assert w.line_for(hdmi, 0) == .Some("HDR10 · TrueHD 7.1 · Remux")
+    assert w.line_for(DeviceCaps { supports_dv_fel: true, ..hdmi }, 0) == w.line()
+    assert w.line_for(hdmi, VETO_DV_EL_UNSUPPORTED) == w.line()
+    assert w.print(.Some(62000), PrintEvidence {}) == .Some("4K · Dolby Vision · TrueHD 7.1 · Remux")
+    let checked = Why { word: w.word | 1 }
+    let read = PrintEvidence { height: 2160, hdr: .Some(.DvHdr10), dv_profile: .Some(8), bit_depth: 10, audio: true }
+    assert checked.print(.Some(62400), read) == .Some("4K · Dolby Vision P8 · TrueHD 7.1 · 62 Mbps · Remux")
+    assert checked.print(.Some(8250), read) == .Some("4K · Dolby Vision P8 · TrueHD 7.1 · 8.3 Mbps · Remux")
+    let partial = PrintEvidence { height: 0, dv_profile: .None, ..read }
+    assert checked.print(.Some(62400), partial) == .Some("Dolby Vision · TrueHD 7.1 · 62 Mbps · Remux")
+    let p7 = PrintEvidence { dv_profile: .Some(7), ..read }
+    assert checked.print(.None, p7) == .Some("4K · Dolby Vision P7 · TrueHD 7.1 · Remux")
+    let empty = Why { word: 0 }
+    assert empty.line().is_none() && empty.print(.None, PrintEvidence {}).is_none()
+}
+
+test "verified prints omit unmeasured range, depth, track and resolution" {
+    let named = score("[Grp] Show - 01 [1080p HEVC 10bit AAC 2.0].mkv", fire(), movie(), CandidateSignals {}).explain()
+    assert named.ten_bit() && named.print(.None, PrintEvidence {}) == .Some("1080p · 10-bit · AAC 2.0")
+    let w = Why { word: named.word | 1 }
+    let sdr = PrintEvidence { hdr: .Some(.Sdr), height: 2160, audio: true }
+    assert w.print(.None, sdr) == .Some("4K · AAC 2.0")
+    assert w.print(.None, PrintEvidence { bit_depth: 10, ..sdr }) == .Some("4K · 10-bit · AAC 2.0")
+    assert w.print(.None, PrintEvidence { bit_depth: 12, ..sdr }) == .Some("4K · 12-bit · AAC 2.0")
+    assert w.print(.None, PrintEvidence { bit_depth: 12 }) == .Some("12-bit")
+    assert w.print(.Some(99), PrintEvidence {}).is_none()
+    let t = ContainerTruth { height: 1440, hdr: .Some(.Hdr10), audio_codec_mask: AUDIO_EAC3, channels_by_codec: [0,0,6,0,0,0,0,0,0,0] }
+    let rows = [candidate("Feature.2024.1080p.WEB-DL.HDR10+.HEVC.DDP5.1")]
+    let signals = [CandidateSignals { truth: .Some(t), measured_kbps: .Some(14600) }]
+    rank_candidates_v2(mut rows, fire(), movie(), signals)
+    assert rows[0].print == .Some("1440p · HDR10 · DD+ 5.1 · 15 Mbps · WEB-DL")
+    assert rows[0].parsed.hdr == "HDR10+" && rows[0].parsed.resolution == 1440
+    for tag in ["1440p", "2560x1072"] {
+        let a = score("Feature.2024.$tag.WEB-DL.HEVC.DDP5.1", fire(), movie(), CandidateSignals {})
+        assert a.explain().print(.None, PrintEvidence {}) == .Some("1440p · DD+ 5.1 · WEB-DL")
+    }
+}
+
+test "provenance respects display, anime curation and origin" {
+    let title = "Film.2160p.WEB-DL.DV.HDR10.HEVC.DDP5.1"
+    let w = score(title, fire(), movie(), CandidateSignals {}).explain()
+    assert w.line_for(fire(), 0) == .Some("DV · DD+ 5.1 · WEB-DL")
+    assert w.line_for(DeviceCaps { supports_hdr10: true }, 0) == .Some("HDR10 · DD+ 5.1 · WEB-DL")
+    let sdr = score("Film.1080p.BluRay.HDR10.x265.AC3.5.1", fire(), movie(), CandidateSignals {}).explain()
+    assert sdr.line_for(DeviceCaps {}, 0) == .Some("DD 5.1 · Blu-ray")
+    let best = CandidateSignals { curation: .Best }
+    let show = score("[G] Show - 01 [1080p BD HEVC FLAC 2.0 Dual Audio]", fire(), anime(.Sub), best)
+    assert show.explain().line_for(fire(), 0) == .Some("FLAC 2.0 · Dual audio · Community pick")
+    let alt = score("1080p BD HEVC FLAC 2.0", fire(), anime(.Sub), CandidateSignals { curation: .Alt })
+    assert alt.explain().line() == .Some("FLAC 2.0 · Blu-ray")
+}

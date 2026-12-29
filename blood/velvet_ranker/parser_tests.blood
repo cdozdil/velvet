@@ -1,0 +1,167 @@
+namespace velvet.ranker
+
+test "short word slots preserve the complete key" {
+    for i in 0..512 {
+        let key = TAG_KEYS[i]
+        if key != 0 {
+            assert key.wrapping_mul(TAG_HASH) >> 55 == i
+            assert TAG_ACTIONS[i] != 0
+        }
+    }
+    assert read_word("aVc1", 0).key == K_AVC1
+}
+
+test "metadata begins at the year or a reordered technical tag" {
+    assert prefix("The DTS 2024").suffix == 8
+    assert prefix("Feature.AV1.1080p").suffix == 8
+}
+
+test "channel counts follow the selected codec" {
+    let s = Scan {}
+    context(mut s, "DD+5.1", read_word("DD+5.1", 0), Prefix {})
+    assert s.r.channels == 5
+}
+
+test "filename raster wins over disc hints and directories" {
+    let k = parse_kernel_fields("Feature.2024.UHD", "3840x2160/Feature.1920×800.mkv")
+    assert k.height == 1080
+    assert k.tags == 0
+}
+
+test "reported Torrentio and Comet labels" {
+    let a = parse_release("Sketch 2024 1080p WEBRip\n👤 100 💾 1.55 GB ⚙️ YTS", "Sketch.2024.1080p.WEBRip.x265.10bit.AAC5.1-[YTS.MX].mp4")
+    assert a.resolution == 1080 && a.codec == "HEVC" && a.hdr == "SDR"
+    assert a.audio == "AAC" && a.channels == "5.1" && a.is_webdl
+    let b = parse_release("Weapons (2025) mkv 720p WEB-DL DDP 5 1 iTA ENG H264 - FHC", "")
+    assert b.resolution == 720 && b.codec == "AVC" && b.is_webdl
+    assert b.audio == "EAC3" && b.channels == "5.1"
+}
+
+test "explicit rasters, hints, dimensions and scope crops" {
+    let cases: Vec<(str, str, u16)> = [
+        ("Feature.2024.1080p", "Feature.UHD.mkv", 1080),
+        ("Feature.UHD", "UHD/Feature.1920x800.mkv", 1080),
+        ("Feature.1920x800", "3840x2160/Feature.mkv", 1080),
+        ("Feature.3840x2160", "Feature.1920x800.mkv", 1080),
+        ("Feature.2160p", "Feature.1440P.mkv", 1440),
+        ("Feature.1440p", "Feature.3840x2160.mkv", 1440),
+        ("Feature.UHD", "Feature.2560×1072.mkv", 1440),
+        ("Feature.1080p", "Feature.2560x1440.mkv", 1080),
+        ("Feature", "3840x2160/Feature.mkv", 0),
+        ("Feature.UHD", "", 2160), ("4096x2160.DCP", "", 2160),
+        ("1920X800", "", 1080), ("1280×720", "", 720), ("720x480", "", 0),
+        ("12345x2160", "", 0), ("Фильм ☃ 1920×1080 русский", "", 1080),
+        ("Матрица 3840×2160", "", 2160), ("1280×7200 ×× x", "", 0),
+        ("480i", "", 480), ("576P", "", 576), ("720p", "", 720), ("1080I", "", 1080),
+        ("BD1440p", "", 1440), ("2160p", "", 2160), ("720i", "", 0), ("1440i", "", 0),
+        ("2160i", "", 0), ("1080px", "", 0), ("2160p60", "", 0),
+        ("Trailer", "Dune-Part-Three_IMAX_TLR-1_3840x2160_HEVC_10bit_DTS-HD_MA_AC3_51.mkv", 2160)
+    ]
+    for item in cases {
+        let k = parse_kernel_fields(item.0, item.1)
+        assert k.height == item.2
+        assert k.tags & TAG_HEIGHT_HINT == 0
+    }
+}
+
+test "codec and colour aliases respect release context" {
+    let aliases: Vec<(str, u16, str)> = [
+        ("2160 HEVC", 2160, "HEVC"), ("4K H.265", 2160, "HEVC"), ("UHD x265", 2160, "HEVC"),
+        ("1080.AV1", 1080, "AV1"), ("720.x264", 720, "AVC"), ("480.H.264", 480, "AVC"),
+        ("480p.AVC", 480, "AVC"), ("[x.265 1080p]", 1080, "HEVC"), ("AV1.1080p", 1080, "AV1"),
+        ("H.265.1080p", 1080, "HEVC"), ("720p.AVC10", 720, "UNKNOWN")
+    ]
+    for a in aliases {
+        let p = parse_release("Film.${a.0}", "")
+        assert p.resolution == a.1 && p.codec == a.2
+    }
+    let colours: Vec<(str, str)> = [
+        ("DV+HDR10", "DV+HDR10"), ("HDR10.DoVi", "DV+HDR10"), ("Dolby Vision", "DV"),
+        ("Dolby.Vision", "DV"), ("HDR10+", "HDR10+"), ("HDR10", "HDR10"), ("HLG", "HLG"), ("SDR", "SDR")
+    ]
+    for a in colours { assert parse_release(a.0, "").hdr == a.1 }
+    let k = parse_kernel_fields("Lens.DTS.AV1.DV.2020.1080p.WEB.AAC2.0.H264", "")
+    assert k.audio == AAC && k.codec == AVC && k.hdr == SDR && k.source == WEBDL
+    assert parse_release("The Remux Archive (2021) [1080p WEBRip]", "").is_webdl
+    assert parse_release("Feature [REMUX HEVC 1080p]", "").is_remux
+    let merged = parse_release("Film 2160p AV1 Dolby Vision TRUEHD 7.1", "CAM/Season 01/Film.S01E03.1080p.WEB-DL.HDR10.x264.DD5.1.ts")
+    assert merged.resolution == 1080 && merged.codec == "AVC" && merged.hdr == "DV+HDR10"
+    assert merged.audio == "AC3" && merged.channels == "5.1" && merged.is_webdl && !merged.is_cam
+}
+
+test "channel aliases and track ownership" {
+    let cases: Vec<(str, str, str)> = [
+        ("TRUEHD.7.1.Atmos", "TRUEHD", "7.1"), ("ATMOS.7.1", "TRUEHD", "7.1"),
+        ("DDP5.1.Atmos", "EAC3", "5.1"), ("DTS-HD MA 7.1", "DTS-HD", "7.1"),
+        ("DTS-MA 5.1", "DTS-HD", "5.1"), ("DTS:X.7.1", "DTS-HD", "7.1"),
+        ("DTSHDMA7.1", "DTS-HD", "7.1"), ("EAC3.5.1", "EAC3", "5.1"),
+        ("DD+5.1", "EAC3", "5.1"), ("AC3.5.1", "AC3", "5.1"), ("DD5.1", "AC3", "5.1"),
+        ("DTS.5.1", "DTS", "5.1"), ("AAC2.0", "AAC", "2.0"), ("FLAC.2.0", "PCM", "2.0"),
+        ("PCM.2.0", "PCM", "2.0"), ("AC3.2.0.DTS-HD.MA.5.1", "DTS-HD", "5.1"),
+        ("DD+8CH.Atmos", "EAC3", "7.1"), ("DTS-HD.MA.7.1ch", "DTS-HD", "7.1"),
+        ("FLAC 2CH", "PCM", "2.0"), ("AC3-6ch", "AC3", "5.1"), ("AAC2.0CH", "AAC", "2.0"),
+        ("TrueHD2.0ch.AC3.6ch", "TRUEHD", "2.0"), ("DTS-ES.6.1ch", "DTS", ""), ("AAC.2channels", "AAC", ""),
+        ("DTS-HD.HRA.EAC3.2CH", "DTS-HD", ""), ("DTS-HD.HRA.EAC3.2.0", "DTS-HD", ""), ("AC3.5.1.DTS", "DTS", ""),
+        ("TrueHD.Atmos.5.1.EAC3.7.1", "TRUEHD", "5.1"), ("TrueHD-Atmos6CH.EAC3.7.1", "TRUEHD", "5.1"),
+        ("TrueHD.5.1.Atmos.EAC3.7.1", "TRUEHD", "5.1"), ("DD+.Atmos.5.1.AAC.7.1", "EAC3", "5.1"),
+        ("DDPA.Atmos.5.1ch.AAC.7.1", "EAC3", "5.1")
+    ]
+    for a in cases {
+        let p = parse_release("Feature.720p.AVC1.${a.0}", "")
+        assert p.codec == "AVC" && p.audio == a.1 && p.channels == a.2
+    }
+    for name in ["DTS-HD.HRA.5.1", "DTSHDHRA6CH", "DTSHD-MA 5.1", "DTS-HD.MA5.1"] {
+        let p = parse_release("Feature.1080p.$name.EAC3.7.1", "")
+        assert p.audio == "DTS-HD" && p.channels == "5.1"
+    }
+    assert parse_release("Film 5.1", "Film.1080p.AC3.mkv").channels == "5.1"
+    assert parse_release("Film TrueHD 7.1", "Film.1080p.AC3.mkv").channels == ""
+}
+
+test "Dolby Vision profile, layer, release group and filename precedence" {
+    let profiles: Vec<(str, u8)> = [
+        ("FEL", 9), ("MEL", 10), ("P7", 7), ("Profile 7", 7), ("Profile.7", 7), ("DV7", 7),
+        ("DV.P7", 7), ("P8", 8), ("Profile 8", 8), ("Profile.8", 8), ("DV8", 8), ("DV.P8", 8),
+        ("P8.1", 8), ("P8.1.10bit", 8), ("P8.4", 8), ("DV-P7-FEL", 9), ("Hybrid", 11),
+        ("P5", 5), ("Profile 5", 5), ("DV5", 5), ("DV.P5", 5)
+    ]
+    for a in profiles {
+        let k = parse_kernel_fields("Film.2024.2160p.UHD.BluRay.REMUX.DoVi.HDR10.[${a.0}].HEVC-GRP", "")
+        assert k.dv_profile == a.1 && k.hdr == DV_HDR10
+    }
+    for title in ["MEL", "Hybrid", "Profile.7", "P7", "FEL"] {
+        assert parse_kernel_fields("$title.2024.2160p.UHD.BluRay.REMUX.DV.HDR10.HEVC-GRP.mkv", "").dv_profile == LIKELY_PROFILE_7
+    }
+    for m in ["FELLOW", "Melancholia", "Hybridize", "P70", "Profile.70", "xDV7", "DV70", "FEL2", "P8K", "P8.10", "DV7.1", "DVDSCR", "DVRip"] {
+        assert parse_kernel_fields("Film.2024.2160p.WEB-DL.DoVi.HEVC.$m.mkv", "").dv_profile == 0
+    }
+    for group in ["HYBRID.mkv", "HYBRID 🇫🇷", "MEL.mp4", "P8\n💾 52 GB"] {
+        assert parse_kernel_fields("Film.2024.2160p.UHD.BluRay.REMUX.DV.HDR10.HEVC-$group", "").dv_profile == LIKELY_PROFILE_7
+    }
+    let label = "Film.2024.2160p.UHD.BluRay.REMUX.DV.P7.FEL.HDR10"
+    assert parse_kernel_fields(label, "Film.2024.2160p.UHD.BluRay.REMUX.DV.P8.1.HEVC.mkv").dv_profile == PROFILE_8
+    assert parse_kernel_fields(label, "Film.2024.2160p.UHD.BluRay.REMUX.DV.Hybrid.HEVC.mkv").dv_profile == FEL
+    assert parse_kernel_fields("Film.2024.2160p.REMUX.P7.MEL", "Season.P8/Film.2024.2160p.REMUX.DV.P7.HDR10.HEVC.mkv").dv_profile == MEL
+    assert parse_kernel_fields("Film.2024.2160p.HDR10.HEVC.P7.Hybrid.MEL", "").dv_profile == 0
+}
+
+test "episode revisions and anime evidence stay contextual" {
+    let k = parse_kernel_fields("[Group] Show - 01v2 [1080p Hi10P].mkv", "")
+    assert k.codec == AVC && k.bit_depth == 10 && k.revision == 2
+    assert parse_kernel_fields("Series S03E09v6 720p", "").revision == 0
+    assert parse_kernel_fields("Series.S03E09v6.720p.WEB.H264", "").revision == 6
+    assert parse_kernel_fields("Show v3 1080p", "").revision == 3
+    assert parse_kernel_fields("Show - 03v4 1080p", "").revision == 4
+    assert parse_kernel_fields("Show 1080p Dual Audio", "Show.01v2.10bit.mkv").revision == 2
+    assert parse_kernel_fields("Raw (2016) 1080p BluRay x264", "").tags & TAG_RAW == 0
+    assert parse_kernel_fields("Show 1080p RAW x264", "").tags & TAG_RAW != 0
+    assert parse_kernel_fields("Feature [720p][Multi-Subs]", "[Anvil-Raws] Feature [720p].mkv").tags == TAG_MULTI_SUB
+    assert parse_kernel_fields("[Erai-Raws] Feature 720p", "").tags & TAG_RAW == 0
+    assert parse_kernel_fields("HC 1080p WEB-DL", "").tags & TAG_HARDSUB == 0
+    assert parse_kernel_fields("Dual 2022 1080p WEB-DL", "").tags & TAG_DUAL_AUDIO == 0
+    let tags = parse_kernel_fields("Show S01E01 1080p BD x264 10bit FLAC Dual Audio Multi-Subs", "").tags
+    assert tags == TAG_FLAC | TAG_DUAL_AUDIO | TAG_MULTI_SUB
+    let words: Vec<(str,u16)> = [("Opus", TAG_OPUS), ("AI Upscale", TAG_UPSCALE), ("HDTV", TAG_HDTV),
+        ("HC", TAG_HARDSUB), ("Hardsub", TAG_HARDSUB), ("English Dub", TAG_DUB), ("Dual", TAG_DUAL_AUDIO), ("mini", TAG_MINI)]
+    for a in words { assert parse_kernel_fields("Show.1080p.${a.0}", "").tags & a.1 != 0 }
+}

@@ -1,3 +1,233 @@
 namespace velvet.ranker
 
 pub fn version() -> u32 { velvet.proto.PROTOCOL_VERSION }
+
+pub fn kernel_engine_name() -> str { "blood" }
+
+/// Only the device fields used for ranking. Empty containers means the
+/// native TV defaults. Browser profiles never receive the MKV preference.
+pub struct DeviceProfile {
+    pub caps: DeviceCaps
+    pub is_tv: bool = true
+    pub containers: Vec<str> = []
+}
+
+/// Provider metadata moves with the row. An empty filename means absent.
+/// input_index maps a sorted row back to its original signal and payload.
+pub struct StreamCandidate {
+    pub id: str = ""
+    pub provider: str = ""
+    pub debrid_provider: Option<str> = .None
+    pub raw_title: str
+    pub filename: str = ""
+    pub info_hash: Option<str> = .None
+    pub file_idx: Option<u32> = .None
+    pub direct_url: Option<str> = .None
+    pub release_group: Option<str> = .None
+    pub size_bytes: u64 = 0
+    pub seeders: u32 = 0
+    pub cached: bool = false
+    pub parsed: ParsedRelease = ParsedRelease {}
+    pub score: i32 = 0
+    pub optical_badge: OpticalAudioBadge = .Unknown
+    pub veto: u32 = 0
+    pub key: u64 = 0
+    pub why: u32 = 0
+    pub provenance: Option<str> = .None
+    pub veto_line: Option<str> = .None
+    pub print: Option<str> = .None
+    pub input_index: u64 = 0
+    pub fields: KernelRelease = KernelRelease {}
+    pub order: u64 = 0
+}
+
+@derive(Copy)
+priv struct Position { priv key: u64 = 0, priv index: u64 = 0 }
+
+priv fn sort_rows(mut rows: [StreamCandidate]) {
+    if rows.len() < 2 { return }
+    // Bound stack usage even for untrusted list sizes. For a typical TV
+    // pool, sort compact positions and swap large records only
+    // when applying the permutation. Other pools use the same order directly.
+    if rows.len() < 16 || rows.len() > 512 {
+        std.slice.sort_unstable_by(mut rows) { a, b =>
+            if a.order != b.order { b.order.cmp(a.order) } else { a.input_index.cmp(b.input_index) }
+        }
+        return
+    }
+    let positions: [Position; 512] = [Position {}; 512]
+    for i in 0..rows.len() { positions[i] = Position { key: rows[i].order, index: i } }
+    std.slice.sort_unstable_by(mut positions[..rows.len()]) { a, b =>
+        if a.key != b.key { b.key.cmp(a.key) } else { a.index.cmp(b.index) }
+    }
+    for start in 0..rows.len() {
+        let i = start
+        while positions[i].index != start {
+            let next = positions[i].index
+            positions[i].index = i
+            std.slice.swap(mut rows, i, next)
+            i = next
+        }
+        positions[i].index = i
+    }
+}
+
+pub fn rank_candidates(mut rows: [StreamCandidate], device: DeviceCaps) {
+    rank_candidates_for_duration(mut rows, device, 7200)
+}
+
+pub fn rank_candidates_for_duration(mut rows: [StreamCandidate], device: DeviceCaps, seconds: u32) {
+    let index: u64 = 0
+    for row in mut rows {
+        let r = parse_kernel_fields(row.raw_title, row.filename)
+        let result = r.score(row.size_bytes, row.seeders, row.cached, device, seconds)
+        row.fields = r
+        row.parsed = r.parsed()
+        row.score = result.0
+        row.optical_badge = result.1
+        row.input_index = index
+        row.order = (result.0.to_u32() ^ 0x80000000).to_u64()
+        index += 1
+    }
+    sort_rows(mut rows)
+}
+
+// Filename suffix takes priority. In a title the tokens can occur anywhere,
+// but a Unicode letter adjacent to "mkv" still belongs to the same word.
+priv fn extension(text: str, filename: bool) -> u64 {
+    let t: [u8] = text
+    if filename {
+        let end = t.len()
+        while end > 0 {
+            let start = text.floor_char_boundary(end - 1)
+            if !std.text.is_whitespace(std.text.decode_char(text, start).c) { break }
+            end = start
+        }
+        if end < 4 { return 1 }
+        if after(t, end - 4, ".mkv") != 0 { return 2 }
+        if after(t, end - 4, ".mp4") != 0 || after(t, end - 4, ".m4v") != 0 { return 0 }
+        return 1
+    }
+    let key: u64 = 0
+    let count: u64 = 0
+    let tie: u64 = 1
+    for c in text.chars() {
+        if std.text.is_alphanumeric(c) {
+            if count < 3 { key = (key << 8) | lower(c.to_u8()).to_u64() }
+            count += 1
+            if c > 127 { count = 4 }
+        } else {
+            if count == 3 && key == 0x6d6b76 { return 2 }
+            if count == 3 && (key == 0x6d7034 || key == 0x6d3476) { tie = 0 }
+            key = 0
+            count = 0
+        }
+    }
+    if count == 3 && key == 0x6d6b76 { return 2 }
+    if count == 3 && (key == 0x6d7034 || key == 0x6d3476) { return 0 }
+    tie
+}
+
+priv fn container_tie(row: StreamCandidate, s: CandidateSignals) -> u64 {
+    if s.truth is .Some(t) {
+        if t.container == .Mkv { return 2 }
+        if t.container == .Mp4 { return 0 }
+    }
+    let file = extension(row.filename, true)
+    if file == 1 { extension(row.raw_title, false) } else { file }
+}
+
+priv fn external(s: CandidateSignals) -> bool { !s.is_local && s.source_label.is_none() }
+
+priv fn score_row(mut row: StreamCandidate, caps: PreparedCaps, room: RoomPrefs, s: CandidateSignals,
+    flag: bool, prefer_mkv: bool) {
+    let r = row.fields
+    let suspect = flag && external(s) && r.height >= 2160 && r.source == 0
+    let result = score_fields(r, row.size_bytes, row.seeders, row.cached, caps, room, s, suspect)
+    let w = result.explain()
+    let adjusted = r
+    if s.truth is .Some(t) { overlay(mut adjusted, w, t) }
+    row.parsed = adjusted.parsed()
+    row.score = result.compat_score()
+    row.optical_badge = w.optical_badge()
+    row.veto = result.veto
+    row.key = result.key
+    row.why = result.why
+    row.provenance = .None
+    row.veto_line = .None
+    row.print = .None
+    // Insert the two extra preferences between quality and seeders.
+    let order = ((result.key & ~127u64) << 3) | (result.key & 127)
+    if result.feasible() {
+        order |= 1 << 63
+        if s.prefer_tie { order |= 1 << 9 }
+        if prefer_mkv { order |= container_tie(row, s) << 7 }
+    }
+    row.order = order
+}
+
+/// Rank and populate all scalar fields without allocating. Rendering the
+/// optional owned display strings is a separate step.
+pub fn rank_fields_v2(mut rows: [StreamCandidate], c: DeviceCaps, room: RoomPrefs, signals: [CandidateSignals], prefer_mkv: bool) {
+    let caps = prepare_caps(c)
+    let hd: u64 = 0
+    let uhd = false
+    let i: u64 = 0
+    for row in mut rows {
+        let r = parse_kernel_fields(row.raw_title, row.filename)
+        row.fields = r
+        row.input_index = i
+        if room.domain == .Movie {
+            if r.height == 1080 && (r.source == BLURAY || r.source == WEBDL || r.source == REMUX) { hd += 1 }
+            if r.height >= 2160 && r.tags & TAG_UPSCALE == 0 && r.source >= BLURAY && r.source <= REMUX &&
+                (i >= signals.len() || external(signals[i])) { uhd = true }
+        }
+        i += 1
+    }
+    let flag = !uhd && hd >= 2
+    let fallback = CandidateSignals {}
+    for row in mut rows {
+        let index = row.input_index
+        if index < signals.len() { score_row(mut row, caps, room, signals[index], flag, prefer_mkv) }
+        else { score_row(mut row, caps, room, fallback, flag, prefer_mkv) }
+    }
+    sort_rows(mut rows)
+}
+
+priv fn describe(mut row: StreamCandidate, c: DeviceCaps, s: CandidateSignals) {
+    let why = Why { word: row.why }
+    let line = why.line_for(c, row.veto)
+    if row.veto == 0 && !external(s) {
+        let prefix = s.source_label.clone() ?? "Local disk"
+        if line is .Some(text) {
+            prefix.push(" · ")
+            prefix.push(text)
+        }
+        line = .Some(move prefix)
+    }
+    row.provenance = move line
+    row.print = why.print(s.measured_kbps, PrintEvidence.from_truth(s.truth))
+    row.veto_line = veto_line(row.veto)
+}
+
+priv fn rank_and_render(mut rows: [StreamCandidate], c: DeviceCaps, room: RoomPrefs, signals: [CandidateSignals], prefer_mkv: bool) {
+    rank_fields_v2(mut rows, c, room, signals, prefer_mkv)
+    let fallback = CandidateSignals {}
+    for row in mut rows {
+        let index = row.input_index
+        if index < signals.len() { describe(mut row, c, signals[index]) }
+        else { describe(mut row, c, fallback) }
+    }
+}
+
+pub fn rank_candidates_v2(mut rows: [StreamCandidate], c: DeviceCaps, room: RoomPrefs, signals: [CandidateSignals]) {
+    rank_and_render(mut rows, c, room, signals, false)
+}
+
+pub fn rank_candidates_v2_for_profile(mut rows: [StreamCandidate], profile: DeviceProfile, room: RoomPrefs, signals: [CandidateSignals]) {
+    let mkv = profile.containers.is_empty()
+    for name in profile.containers {
+        if name.len() == 3 && tag(name, 0, "mkv") { mkv = true }
+    }
+    rank_and_render(mut rows, profile.caps, room, signals, profile.is_tv && mkv)
+}

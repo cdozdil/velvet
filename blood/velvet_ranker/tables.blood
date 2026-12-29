@@ -1,0 +1,437 @@
+// Kernel: fold ASCII and dispatch short words by a collision-free slot.
+// Reference: crates/velvet-ranker/goose/ranker.goose#scan_word
+// Test: short word slots preserve the complete key
+namespace velvet.ranker
+
+priv const AVC: u8 = 1
+priv const HEVC: u8 = 2
+priv const AV1: u8 = 3
+priv const SDR: u8 = 1
+priv const HLG: u8 = 2
+priv const HDR10: u8 = 4
+priv const HDR10_PLUS: u8 = 8
+priv const DV: u8 = 16
+priv const DV_HDR10: u8 = 20
+priv const PROFILE_5: u8 = 5
+priv const PROFILE_7: u8 = 7
+priv const PROFILE_8: u8 = 8
+priv const FEL: u8 = 9
+priv const MEL: u8 = 10
+priv const HYBRID: u8 = 11
+priv const LIKELY_PROFILE_7: u8 = 12
+priv const AAC: u8 = 1
+priv const PCM: u8 = 2
+priv const AC3: u8 = 3
+priv const DTS: u8 = 4
+priv const EAC3: u8 = 5
+priv const DTS_HD: u8 = 6
+priv const TRUEHD: u8 = 7
+priv const STEREO: u8 = 2
+priv const SURROUND_51: u8 = 5
+priv const SURROUND_71: u8 = 7
+priv const BLURAY: u8 = 1
+priv const WEBRIP: u8 = 2
+priv const WEBDL: u8 = 3
+priv const REMUX: u8 = 4
+priv const CAM: u8 = 5
+priv const OPTICAL_NATIVE: u32 = 1
+priv const OPTICAL_DOWNMIX: u32 = 2
+priv const OPTICAL_HEAVY: u32 = 3
+priv const OPTICAL_COMPAT: u8 = 1
+priv const STEREOSCOPIC: u8 = 2
+priv const PENDING_SBS: u8 = 4
+pub const TAG_DUAL_AUDIO: u16 = 1
+pub const TAG_MULTI_SUB: u16 = 2
+pub const TAG_RAW: u16 = 4
+pub const TAG_HARDSUB: u16 = 8
+pub const TAG_MINI: u16 = 16
+pub const TAG_UPSCALE: u16 = 32
+pub const TAG_HDTV: u16 = 64
+pub const TAG_DUB: u16 = 128
+pub const TAG_FLAC: u16 = 256
+pub const TAG_OPUS: u16 = 512
+priv const TAG_HEIGHT_HINT: u16 = 1024
+priv const WORD_BYTE: u16 = 0x100
+priv const SEPARATOR_BYTE: u16 = 0x200
+priv const DIGIT_BYTE: u16 = 0x400
+priv const BRACKET_BYTE: u16 = 0x800
+priv const K_BLURAY: u64 = 0x626c75726179
+priv const K_BLURAY3D: u64 = 0x626c757261793364
+priv const K_BLU: u64 = 0x626c75
+priv const K_BR: u64 = 0x6272
+priv const K_BRRIP: u64 = 0x6272726970
+priv const K_BDRIP: u64 = 0x6264726970
+priv const K_BDREMUX: u64 = 0x626472656d7578
+priv const K_1080: u64 = 0x31303830
+priv const K_1080I: u64 = 0x3130383069
+priv const K_1080P: u64 = 0x3130383070
+priv const K_1440P: u64 = 0x3134343070
+priv const K_2160: u64 = 0x32313630
+priv const K_2160P: u64 = 0x3231363070
+priv const K_2CH: u64 = 0x326368
+priv const K_3D: u64 = 0x3364
+priv const K_480: u64 = 0x343830
+priv const K_480I: u64 = 0x34383069
+priv const K_480P: u64 = 0x34383070
+priv const K_4K: u64 = 0x346b
+priv const K_576I: u64 = 0x35373669
+priv const K_576P: u64 = 0x35373670
+priv const K_6CH: u64 = 0x366368
+priv const K_720: u64 = 0x373230
+priv const K_720P: u64 = 0x37323070
+priv const K_8CH: u64 = 0x386368
+priv const K_AV1: u64 = 0x617631
+priv const K_AVC: u64 = 0x617663
+priv const K_AVC1: u64 = 0x61766331
+priv const K_BD: u64 = 0x6264
+priv const K_CAM: u64 = 0x63616d
+priv const K_CAMRIP: u64 = 0x63616d726970
+priv const K_DOVI: u64 = 0x646f7669
+priv const K_DUAL: u64 = 0x6475616c
+priv const K_DUB: u64 = 0x647562
+priv const K_DUBBED: u64 = 0x647562626564
+priv const K_DUBS: u64 = 0x64756273
+priv const K_DV: u64 = 0x6476
+priv const K_DVDSCR: u64 = 0x647664736372
+priv const K_FEL: u64 = 0x66656c
+priv const K_FSBS: u64 = 0x66736273
+priv const K_FTAB: u64 = 0x66746162
+priv const K_FULL: u64 = 0x66756c6c
+priv const K_H: u64 = 0x68
+priv const K_H264: u64 = 0x68323634
+priv const K_H265: u64 = 0x68323635
+priv const K_HALF: u64 = 0x68616c66
+priv const K_HARDSUB: u64 = 0x68617264737562
+priv const K_HARDSUBS: u64 = 0x6861726473756273
+priv const K_HC: u64 = 0x6863
+priv const K_HDCAM: u64 = 0x686463616d
+priv const K_HDR: u64 = 0x686472
+priv const K_HDR10: u64 = 0x6864723130
+priv const K_HDR10P: u64 = 0x686472313070
+priv const K_HDTC: u64 = 0x68647463
+priv const K_HDTS: u64 = 0x68647473
+priv const K_HDTV: u64 = 0x68647476
+priv const K_HDTVRIP: u64 = 0x68647476726970
+priv const K_HEVC: u64 = 0x68657663
+priv const K_HI10: u64 = 0x68693130
+priv const K_HI10P: u64 = 0x6869313070
+priv const K_HLG: u64 = 0x686c67
+priv const K_HOU: u64 = 0x686f75
+priv const K_HQ: u64 = 0x6871
+priv const K_HQCAM: u64 = 0x687163616d
+priv const K_HSBS: u64 = 0x68736273
+priv const K_HTAB: u64 = 0x68746162
+priv const K_HYBRID: u64 = 0x687962726964
+priv const K_MEL: u64 = 0x6d656c
+priv const K_MINI: u64 = 0x6d696e69
+priv const K_MINIHD: u64 = 0x6d696e696864
+priv const K_MULTI: u64 = 0x6d756c7469
+priv const K_MULTIPLE: u64 = 0x6d756c7469706c65
+priv const K_MULTISUB: u64 = 0x6d756c7469737562
+priv const K_MVC: u64 = 0x6d7663
+priv const K_OPUS: u64 = 0x6f707573
+priv const K_OVER: u64 = 0x6f766572
+priv const K_PROPER: u64 = 0x70726f706572
+priv const K_R5: u64 = 0x7235
+priv const K_RAW: u64 = 0x726177
+priv const K_REMUX: u64 = 0x72656d7578
+priv const K_REPACK: u64 = 0x72657061636b
+priv const K_SBS: u64 = 0x736273
+priv const K_SCR: u64 = 0x736372
+priv const K_SCREENER: u64 = 0x73637265656e6572
+priv const K_SDR: u64 = 0x736472
+priv const K_TC: u64 = 0x7463
+priv const K_TELECINE: u64 = 0x74656c6563696e65
+priv const K_TELESYNC: u64 = 0x74656c6573796e63
+priv const K_TS: u64 = 0x7473
+priv const K_UHD: u64 = 0x756864
+priv const K_AI: u64 = 0x6169
+priv const K_UPSCALE: u64 = 0x75707363616c65
+priv const K_UPSCALED: u64 = 0x75707363616c6564
+priv const K_WEB: u64 = 0x776562
+priv const K_WEBDL: u64 = 0x776562646c
+priv const K_WEBRIP: u64 = 0x776562726970
+priv const K_X: u64 = 0x78
+priv const K_X264: u64 = 0x78323634
+priv const K_X265: u64 = 0x78323635
+priv const K_HD: u64 = 0x6864
+priv const K_DOLBY: u64 = 0x646f6c6279
+priv const K_10: u64 = 0x3130
+priv const K_12: u64 = 0x3132
+priv const K_10BIT: u64 = 0x3130626974
+priv const K_12BIT: u64 = 0x3132626974
+priv const K_AC: u64 = 0x6163
+priv const K_AC3: u64 = 0x616333
+priv const K_AAC: u64 = 0x616163
+priv const K_ATMOS: u64 = 0x61746d6f73
+priv const K_DV5: u64 = 0x647635
+priv const K_DV7: u64 = 0x647637
+priv const K_DV8: u64 = 0x647638
+priv const K_DTS: u64 = 0x647473
+priv const K_DTSHD: u64 = 0x6474736864
+priv const K_DTSHDMA: u64 = 0x64747368646d61
+priv const K_DTSHDHRA: u64 = 0x6474736864687261
+priv const K_DTSMA: u64 = 0x6474736d61
+priv const K_DTSX: u64 = 0x64747378
+priv const K_DD: u64 = 0x6464
+priv const K_DDP: u64 = 0x646470
+priv const K_DDPA: u64 = 0x64647061
+priv const K_E: u64 = 0x65
+priv const K_EAC3: u64 = 0x65616333
+priv const K_FLAC: u64 = 0x666c6163
+priv const K_LPCM: u64 = 0x6c70636d
+priv const K_PCM: u64 = 0x70636d
+priv const K_P5: u64 = 0x7035
+priv const K_P7: u64 = 0x7037
+priv const K_P8: u64 = 0x7038
+priv const K_PROFILE: u64 = 0x70726f66696c65
+priv const K_TRUEHD: u64 = 0x747275656864
+priv const K_RAWS: u64 = 0x72617773
+priv const K_V2: u64 = 0x7632
+priv const K_V3: u64 = 0x7633
+priv const K_V4: u64 = 0x7634
+priv const K_V5: u64 = 0x7635
+priv const K_V6: u64 = 0x7636
+priv const K_V7: u64 = 0x7637
+priv const K_V8: u64 = 0x7638
+priv const K_V9: u64 = 0x7639
+priv const K_DDP7: u64 = 0x64647037
+priv const K_AAC2: u64 = 0x61616332
+priv const K_DD7: u64 = 0x646437
+priv const VP9: u8 = 4
+priv const MPEG2: u8 = 5
+priv const VC1: u8 = 6
+pub const VETO_CODEC_UNSUPPORTED: u32 = 1
+pub const VETO_HI10P_NO_HW_DECODE: u32 = 2
+pub const VETO_DV_EL_UNSUPPORTED: u32 = 4
+pub const VETO_OVER_LINK: u32 = 8
+pub const VETO_CAM: u32 = 16
+pub const VETO_3D_SBS: u32 = 32
+pub const VETO_LEGACY_CONTAINER: u32 = 64
+pub const VETO_NOT_SEEKABLE: u32 = 128
+pub const VETO_ORDERED_CHAPTERS: u32 = 256
+pub const VETO_IDENTITY_AMBIGUOUS: u32 = 512
+pub const VETO_NO_TARGET_SUB_OR_AUDIO: u32 = 1024
+pub const VETO_OUTCOME_FAILED: u32 = 2048
+pub const VETO_OVER_RESOLUTION: u32 = 4096
+priv const A_AAC: u32 = 1
+priv const A_PCM: u32 = 2
+priv const A_FLAC: u32 = 3
+priv const A_OPUS: u32 = 4
+priv const A_AC3: u32 = 5
+priv const A_EAC3: u32 = 6
+priv const A_DTS: u32 = 7
+priv const A_DTS_HD: u32 = 8
+priv const A_TRUEHD: u32 = 9
+priv const A_OTHER: u32 = 10
+priv const TAG_HASH: u64 = 3533171134120093425
+
+// Low byte folds case. Upper bits classify words, separators, digits and brackets.
+priv const ASCII: [u16; 256] = [
+    0x000, 0x001, 0x002, 0x003, 0x004, 0x005, 0x006, 0x007, 0x008, 0x209, 0x00a, 0x00b, 0x00c, 0x00d, 0x00e, 0x00f,
+    0x010, 0x011, 0x012, 0x013, 0x014, 0x015, 0x016, 0x017, 0x018, 0x019, 0x01a, 0x01b, 0x01c, 0x01d, 0x01e, 0x01f,
+    0x220, 0x021, 0x022, 0x023, 0x024, 0x025, 0x026, 0x027, 0x828, 0x829, 0x02a, 0x02b, 0x02c, 0x22d, 0x22e, 0x02f,
+    0x530, 0x531, 0x532, 0x533, 0x534, 0x535, 0x536, 0x537, 0x538, 0x539, 0x23a, 0x03b, 0x03c, 0x03d, 0x03e, 0x03f,
+    0x040, 0x161, 0x162, 0x163, 0x164, 0x165, 0x166, 0x167, 0x168, 0x169, 0x16a, 0x16b, 0x16c, 0x16d, 0x16e, 0x16f,
+    0x170, 0x171, 0x172, 0x173, 0x174, 0x175, 0x176, 0x177, 0x178, 0x179, 0x17a, 0x85b, 0x05c, 0x85d, 0x05e, 0x25f,
+    0x060, 0x161, 0x162, 0x163, 0x164, 0x165, 0x166, 0x167, 0x168, 0x169, 0x16a, 0x16b, 0x16c, 0x16d, 0x16e, 0x16f,
+    0x170, 0x171, 0x172, 0x173, 0x174, 0x175, 0x176, 0x177, 0x178, 0x179, 0x17a, 0x07b, 0x07c, 0x07d, 0x07e, 0x07f,
+    0x080, 0x081, 0x082, 0x083, 0x084, 0x085, 0x086, 0x087, 0x088, 0x089, 0x08a, 0x08b, 0x08c, 0x08d, 0x08e, 0x08f,
+    0x090, 0x091, 0x092, 0x093, 0x094, 0x095, 0x096, 0x097, 0x098, 0x099, 0x09a, 0x09b, 0x09c, 0x09d, 0x09e, 0x09f,
+    0x0a0, 0x0a1, 0x0a2, 0x0a3, 0x0a4, 0x0a5, 0x0a6, 0x0a7, 0x0a8, 0x0a9, 0x0aa, 0x0ab, 0x0ac, 0x0ad, 0x0ae, 0x0af,
+    0x0b0, 0x0b1, 0x0b2, 0x0b3, 0x0b4, 0x0b5, 0x0b6, 0x0b7, 0x0b8, 0x0b9, 0x0ba, 0x0bb, 0x0bc, 0x0bd, 0x0be, 0x0bf,
+    0x0c0, 0x0c1, 0x0c2, 0x0c3, 0x0c4, 0x0c5, 0x0c6, 0x0c7, 0x0c8, 0x0c9, 0x0ca, 0x0cb, 0x0cc, 0x0cd, 0x0ce, 0x0cf,
+    0x0d0, 0x0d1, 0x0d2, 0x0d3, 0x0d4, 0x0d5, 0x0d6, 0x0d7, 0x0d8, 0x0d9, 0x0da, 0x0db, 0x0dc, 0x0dd, 0x0de, 0x0df,
+    0x0e0, 0x0e1, 0x0e2, 0x0e3, 0x0e4, 0x0e5, 0x0e6, 0x0e7, 0x0e8, 0x0e9, 0x0ea, 0x0eb, 0x0ec, 0x0ed, 0x0ee, 0x0ef,
+    0x0f0, 0x0f1, 0x0f2, 0x0f3, 0x0f4, 0x0f5, 0x0f6, 0x0f7, 0x0f8, 0x0f9, 0x0fa, 0x0fb, 0x0fc, 0x0fd, 0x0fe, 0x0ff,
+]
+priv const TAG_KEYS: [u64; 512] = [
+    K_HARDSUBS, 0, 0, 0, 0, 0, 0, 0,
+    0, K_HDR, 0, 0, 0, K_DTSMA, 0, K_BR,
+    0, K_HQ, 0, K_1080I, 0, K_DUBBED, 0, K_HDR10P,
+    0, 0, 0, 0, 0, 0, K_HDTVRIP, 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, K_RAWS, 0, 0, 0, 0, 0,
+    0, K_HEVC, 0, 0, 0, 0, 0, 0,
+    0, 0, K_DV8, 0, 0, K_BLURAY, 0, K_AC,
+    K_DUB, 0, 0, K_DTSHDHRA, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, K_MINIHD, 0,
+    0, K_HARDSUB, 0, 0, 0, K_WEB, K_FULL, 0,
+    K_HLG, K_12, 0, 0, 0, 0, K_P7, 0,
+    K_4K, K_V6, 0, 0, K_WEBDL, 0, 0, 0,
+    0, K_WEBRIP, 0, K_FEL, 0, 0, 0, 0,
+    K_480I, 0, K_X264, K_2160, 0, 0, 0, 0,
+    K_CAM, 0, 0, 0, 0, 0, 0, 0,
+    0, K_DDP, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, K_OVER, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
+    K_UPSCALED, 0, 0, 0, 0, 0, 0, K_HQCAM,
+    K_AVC, 0, 0, 0, 0, 0, K_HDTV, 0,
+    K_DUBS, 0, K_RAW, K_PROFILE, K_DD7, 0, 0, 0,
+    K_E, K_HSBS, K_BD, K_DTS, K_HC, 0, 0, 0,
+    0, 0, K_12BIT, K_REMUX, 0, 0, 0, 0,
+    0, K_P8, K_1080P, K_V7, 0, 0, 0, 0,
+    0, K_H264, 0, 0, 0, 0, K_HTAB, 0,
+    0, 0, K_2160P, K_DD, K_X265, K_2CH, 0, K_DDP7,
+    K_V2, 0, 0, 0, 0, 0, 0, K_DTSHD,
+    0, 0, 0, 0, 0, 0, 0, 0,
+    K_HYBRID, 0, 0, K_MVC, K_HI10, K_MULTI, K_DDPA, 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, K_8CH, K_FSBS, 0, K_DTSX, K_576I, 0,
+    K_AC3, K_MINI, 0, 0, 0, K_10BIT, 0, 0,
+    0, K_1080, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, K_DV5, K_MULTISUB, K_HD, 0,
+    K_FTAB, 0, 0, 0, 0, K_TELESYNC, 0, K_480P,
+    0, 0, 0, 0, 0, K_V8, 0, K_ATMOS,
+    0, 0, K_TELECINE, K_H265, 0, 0, 0, 0,
+    0, 0, 0, 0, K_HI10P, 0, 0, 0,
+    0, 0, K_V3, 0, 0, 0, K_EAC3, 0,
+    0, K_MEL, K_AAC, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
+    K_TRUEHD, 0, 0, 0, K_DVDSCR, 0, 0, K_HDTC,
+    0, 0, 0, K_HDR10, K_REPACK, 0, 0, 0,
+    K_UPSCALE, K_1440P, 0, 0, K_DOLBY, 0, 0, 0,
+    0, K_AAC2, 0, 0, 0, 0, 0, 0,
+    0, K_AV1, 0, 0, K_TC, 0, 0, 0,
+    K_HDTS, 0, 0, 0, 0, K_HDCAM, 0, K_V9,
+    0, K_720P, 0, 0, 0, 0, 0, K_BLU,
+    0, K_AVC1, K_SCR, K_MULTIPLE, K_10, K_PCM, 0, 0,
+    0, K_6CH, K_P5, 0, K_V4, K_TS, 0, 0,
+    0, K_3D, K_SDR, 0, K_720, 0, 0, 0,
+    0, 0, 0, 0, K_576P, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
+    K_DV, 0, 0, 0, K_R5, 0, K_CAMRIP, K_DTSHDMA,
+    0, 0, 0, 0, 0, 0, 0, 0,
+    0, K_BLURAY3D, 0, 0, 0, K_LPCM, 0, 0,
+    0, 0, 0, 0, 0, K_OPUS, K_H, 0,
+    K_DV7, 0, K_PROPER, 0, 0, 0, 0, 0,
+    0, 0, 0, K_SBS, 0, 0, 0, K_HOU,
+    0, K_DUAL, K_UHD, 0, 0, K_HALF, 0, K_SCREENER,
+    0, 0, 0, K_BRRIP, K_FLAC, 0, K_480, K_X,
+    0, 0, 0, K_BDREMUX, K_DOVI, 0, K_V5, K_BDRIP,
+]
+
+// Top nibble selects the action. Low twelve bits are its operand (see reduce).
+priv const TAG_ACTIONS: [u16; 512] = [
+    20488, 0, 0, 0, 0, 0, 0, 0,
+    0, 12292, 0, 0, 0, 36964, 0, 36962,
+    0, 36968, 0, 1080, 0, 20608, 0, 12296,
+    0, 0, 0, 0, 0, 0, 24640, 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 36978, 0, 0, 0, 0, 0,
+    0, 8194, 0, 0, 0, 0, 0, 0,
+    0, 0, 36964, 0, 0, 28673, 0, 36961,
+    20608, 0, 0, 36964, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 20496, 0,
+    0, 20488, 0, 0, 0, 36983, 36966, 0,
+    12290, 36913, 0, 0, 0, 0, 36976, 0,
+    6256, 40966, 0, 0, 28675, 0, 0, 0,
+    0, 28674, 0, 36966, 0, 0, 0, 0,
+    480, 0, 8193, 6256, 0, 0, 0, 0,
+    36963, 0, 0, 0, 0, 0, 0, 0,
+    0, 49157, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 36975, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
+    20512, 0, 0, 0, 0, 0, 0, 45056,
+    8193, 0, 0, 0, 0, 0, 24640, 0,
+    20608, 0, 36978, 36976, 49283, 0, 0, 0,
+    36965, 16386, 36962, 49164, 36968, 0, 0, 0,
+    0, 0, 36913, 36978, 0, 0, 0, 0,
+    0, 36976, 1080, 40967, 0, 0, 0, 0,
+    0, 8193, 0, 0, 0, 0, 16386, 0,
+    0, 0, 2160, 36964, 8194, 32770, 0, 49285,
+    40962, 0, 0, 0, 0, 0, 0, 36964,
+    0, 0, 0, 0, 0, 0, 0, 0,
+    36968, 0, 0, 36973, 36968, 36973, 49157, 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 32775, 16386, 0, 36964, 576, 0,
+    49179, 36973, 0, 0, 0, 36913, 0, 0,
+    0, 5176, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 36964, 20482, 36968, 0,
+    16386, 0, 0, 0, 0, 45056, 0, 480,
+    0, 0, 0, 0, 0, 40968, 0, 49191,
+    0, 0, 36980, 8194, 0, 0, 0, 0,
+    0, 0, 0, 0, 36968, 0, 0, 0,
+    0, 0, 40963, 0, 0, 0, 49157, 0,
+    0, 36973, 49153, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
+    49159, 0, 0, 0, 45056, 0, 0, 45056,
+    0, 0, 0, 36968, 36978, 0, 0, 0,
+    20512, 1440, 0, 0, 36964, 0, 0, 0,
+    0, 49281, 0, 0, 0, 0, 0, 0,
+    0, 8195, 0, 0, 36980, 0, 0, 0,
+    45056, 0, 0, 0, 0, 45056, 0, 40969,
+    0, 720, 0, 0, 0, 0, 0, 36962,
+    0, 8193, 36979, 36973, 36913, 49162, 0, 0,
+    0, 32773, 36976, 0, 40964, 36980, 0, 0,
+    0, 36915, 12289, 0, 4816, 0, 0, 0,
+    0, 0, 0, 0, 576, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
+    12304, 0, 0, 0, 36978, 0, 45056, 36964,
+    0, 0, 0, 0, 0, 0, 0, 0,
+    0, 28689, 0, 0, 0, 49162, 0, 0,
+    0, 0, 0, 0, 0, 25088, 36968, 0,
+    36964, 0, 36976, 0, 0, 0, 0, 0,
+    0, 0, 0, 36979, 0, 0, 0, 36968,
+    0, 36964, 6256, 0, 0, 36968, 0, 36979,
+    0, 0, 0, 28673, 49218, 0, 4576, 36984,
+    0, 0, 0, 28676, 12304, 0, 40965, 28673,
+]
+
+// Name-only audio by output, channels, compatibility, Opus and main codec.
+// Bits 0..5 carry class and channels, 6..7 badge, 8..10 movie fit, 11..12 anime fit.
+priv const NAMED_AUDIO: [u16; 432] = [
+    // Optical: four channel groups, then (compat, Opus), then main codec.
+    0x0c00, 0x1b01, 0x1f42, 0x1f45, 0x1f47, 0x1586, 0x01c8, 0x01c9, 0x1b03,
+    0x1b04, 0x1b01, 0x1f42, 0x1f45, 0x1f47, 0x1586, 0x01c8, 0x01c9, 0x1b03,
+    0x1f45, 0x1f45, 0x1f45, 0x1f45, 0x1f45, 0x1f45, 0x1f45, 0x1f45, 0x1f45,
+    0x1f45, 0x1f45, 0x1f45, 0x1f45, 0x1f45, 0x1f45, 0x1f45, 0x1f45, 0x1f45,
+    0x0c10, 0x1e51, 0x1f52, 0x1f55, 0x1f57, 0x1596, 0x01d8, 0x01d9, 0x1e53,
+    0x1e54, 0x1e51, 0x1f52, 0x1f55, 0x1f57, 0x1556, 0x0158, 0x0159, 0x1e53,
+    0x1f45, 0x1f45, 0x1f55, 0x1f55, 0x1f55, 0x1f45, 0x1f45, 0x1f45, 0x1f45,
+    0x1f45, 0x1f45, 0x1f55, 0x1f55, 0x1f55, 0x1f45, 0x1f45, 0x1f45, 0x1f45,
+    0x0c20, 0x0321, 0x03a2, 0x1f65, 0x1f67, 0x15a6, 0x01e8, 0x01e9, 0x0323,
+    0x0324, 0x0321, 0x03a2, 0x1f65, 0x1f67, 0x15a6, 0x01e8, 0x01e9, 0x0323,
+    0x1f45, 0x1f45, 0x1f65, 0x1f65, 0x1f65, 0x1f45, 0x1f45, 0x1f45, 0x1f45,
+    0x1f45, 0x1f45, 0x1f65, 0x1f65, 0x1f65, 0x1f45, 0x1f45, 0x1f45, 0x1f45,
+    0x0c30, 0x0331, 0x03b2, 0x1f75, 0x1f77, 0x15b6, 0x01f8, 0x01f9, 0x0333,
+    0x0334, 0x0331, 0x03b2, 0x1f75, 0x1f77, 0x15b6, 0x01f8, 0x01f9, 0x0333,
+    0x1f45, 0x1f45, 0x1f75, 0x1f75, 0x1f75, 0x1f45, 0x1f45, 0x1f45, 0x1f45,
+    0x1f45, 0x1f45, 0x1f75, 0x1f75, 0x1f75, 0x1f45, 0x1f45, 0x1f45, 0x1f45,
+    // eARC: four channel groups, then (compat, Opus), then main codec.
+    0x0b00, 0x1201, 0x1d02, 0x1505, 0x1507, 0x1606, 0x1f08, 0x1f09, 0x1d03,
+    0x1204, 0x1204, 0x1d02, 0x1505, 0x1507, 0x1606, 0x1f08, 0x1f09, 0x1d03,
+    0x1505, 0x1505, 0x1505, 0x1505, 0x1505, 0x1606, 0x1f08, 0x1f09, 0x1505,
+    0x1505, 0x1505, 0x1505, 0x1505, 0x1505, 0x1606, 0x1f08, 0x1f09, 0x1505,
+    0x0b10, 0x1211, 0x1d12, 0x1515, 0x1517, 0x1616, 0x1d18, 0x1d19, 0x1d13,
+    0x1214, 0x1214, 0x1d12, 0x1515, 0x1517, 0x1616, 0x1d18, 0x1d19, 0x1d13,
+    0x1505, 0x1505, 0x1515, 0x1515, 0x1515, 0x1616, 0x1d18, 0x1d19, 0x1505,
+    0x1505, 0x1505, 0x1515, 0x1515, 0x1515, 0x1616, 0x1d18, 0x1d19, 0x1505,
+    0x0b20, 0x1421, 0x1f22, 0x1525, 0x1527, 0x1626, 0x1f28, 0x1f29, 0x1f23,
+    0x1424, 0x1424, 0x1f22, 0x1525, 0x1527, 0x1626, 0x1f28, 0x1f29, 0x1f23,
+    0x1505, 0x1505, 0x1525, 0x1525, 0x1525, 0x1626, 0x1f28, 0x1f29, 0x1505,
+    0x1505, 0x1505, 0x1525, 0x1525, 0x1525, 0x1626, 0x1f28, 0x1f29, 0x1505,
+    0x0b30, 0x1431, 0x1f32, 0x1535, 0x1537, 0x1636, 0x1f38, 0x1f39, 0x1f33,
+    0x1434, 0x1434, 0x1f32, 0x1535, 0x1537, 0x1636, 0x1f38, 0x1f39, 0x1f33,
+    0x1505, 0x1505, 0x1535, 0x1535, 0x1535, 0x1636, 0x1f38, 0x1f39, 0x1505,
+    0x1505, 0x1505, 0x1535, 0x1535, 0x1535, 0x1636, 0x1f38, 0x1f39, 0x1505,
+    // Stereo: four channel groups, then (compat, Opus), then main codec.
+    0x0c00, 0x1501, 0x1502, 0x1505, 0x1107, 0x1106, 0x1108, 0x1109, 0x1503,
+    0x1504, 0x1501, 0x1502, 0x1505, 0x1107, 0x1106, 0x1108, 0x1109, 0x1503,
+    0x1505, 0x1501, 0x1502, 0x1505, 0x1505, 0x1505, 0x1505, 0x1505, 0x1505,
+    0x1505, 0x1501, 0x1502, 0x1505, 0x1505, 0x1505, 0x1505, 0x1505, 0x1505,
+    0x0c10, 0x1f11, 0x1f12, 0x1f15, 0x0117, 0x0116, 0x0118, 0x0119, 0x1f13,
+    0x1f14, 0x1f11, 0x1f12, 0x1f15, 0x1917, 0x1916, 0x1918, 0x1919, 0x1f13,
+    0x0105, 0x1f11, 0x1f12, 0x1f15, 0x0115, 0x0105, 0x0105, 0x0105, 0x0105,
+    0x0105, 0x1f11, 0x1f12, 0x1f15, 0x0115, 0x0105, 0x0105, 0x0105, 0x0105,
+    0x0c20, 0x0121, 0x0122, 0x0125, 0x0127, 0x0126, 0x0128, 0x0129, 0x0123,
+    0x0124, 0x0121, 0x0122, 0x0125, 0x0127, 0x0126, 0x0128, 0x0129, 0x0123,
+    0x0105, 0x0121, 0x0122, 0x0125, 0x0125, 0x0105, 0x0105, 0x0105, 0x0105,
+    0x0105, 0x0121, 0x0122, 0x0125, 0x0125, 0x0105, 0x0105, 0x0105, 0x0105,
+    0x0c30, 0x0131, 0x0132, 0x0135, 0x0137, 0x0136, 0x0138, 0x0139, 0x0133,
+    0x0134, 0x0131, 0x0132, 0x0135, 0x0137, 0x0136, 0x0138, 0x0139, 0x0133,
+    0x0105, 0x0131, 0x0132, 0x0135, 0x0135, 0x0105, 0x0105, 0x0105, 0x0105,
+    0x0105, 0x0131, 0x0132, 0x0135, 0x0135, 0x0105, 0x0105, 0x0105, 0x0105,
+]
