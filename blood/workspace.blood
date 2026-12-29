@@ -3,8 +3,10 @@ Workspace {
     members: [
         "velvet_proto",
         "velvet_ranker",
+        "velvet_ranker/bench",
         "velvet_policy",
         "velvet_artwork",
+        "velvet_artwork/bench",
         "velvet_parse",
         "velvet_readahead",
         "velvet_mcp",
