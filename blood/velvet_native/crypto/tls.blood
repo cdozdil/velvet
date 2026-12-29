@@ -1,0 +1,115 @@
+/// A nonblocking TLS 1.2/1.3 client over memory: it never sees a socket. The transport feeds it
+/// ciphertext with [[Client.put]] and sends whatever [[Client.take]] hands out.
+///
+/// Certificates are always verified, against the system roots, for the host the client was opened
+/// for. There is no way to turn that off.
+namespace velvet.native.crypto
+
+priv const WANT_IO: i32 = -10
+priv const CLOSED: i32 = -11
+priv const UNTRUSTED: i32 = -12
+
+@derive(Eq, Show)
+pub enum TlsError {
+    /// The peer's certificate was refused.
+    Untrusted { reason: str }
+    /// A handshake or record error, or a stream that ended without `close_notify`.
+    Protocol
+    /// Out of memory, or a host name that is empty or holds a NUL.
+    Setup
+}
+
+/// Trust roots shared by every connection.
+pub linear struct TlsRoots { priv ctx: TlsCtxPtr }
+
+pub fn TlsRoots.system() -> TlsRoots needs { Sys } fails { TlsError } { TlsRoots.with_extra_ca("")? }
+
+/// The system roots and one more CA, in PEM, for a server behind a private CA.
+pub fn TlsRoots.with_extra_ca(pem: [u8]) -> TlsRoots needs { Sys } fails { TlsError } {
+    let .Some(ctx) = Sys.tls_ctx_new(pem) else { fail .Setup }
+    TlsRoots { ctx }
+}
+
+pub fn TlsRoots.close(move r: TlsRoots) needs { Sys } {
+    let TlsRoots { ctx } = move r
+    Sys.tls_ctx_free(ctx)
+}
+
+pub linear struct TlsClient { priv conn: TlsPtr }
+
+/// What an operation came to when it did not fail.
+@derive(Copy, Eq, Show)
+pub enum TlsStep {
+    /// Done; for reads and writes, how many bytes.
+    Ready(u64)
+    /// Move ciphertext both ways, then ask again.
+    WantIo
+    /// The peer ended the stream properly.
+    Closed
+}
+
+/// `host` is a DNS name or an IP literal. OpenSSL keeps its own reference to the roots, so they may
+/// be closed first.
+pub fn TlsClient.open(roots: TlsRoots, host: str) -> TlsClient needs { Sys } fails { TlsError } {
+    let conn = provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str(host) catch { std.Malformed { .. } => fail TlsError.Setup }
+        Sys.tls_new(roots.ctx, name)
+    }
+    let .Some(conn) = conn else { fail .Setup }
+    TlsClient { conn }
+}
+
+pub fn TlsClient.close(move c: TlsClient) needs { Sys } {
+    let TlsClient { conn } = move c
+    Sys.tls_free(conn)
+}
+
+priv fn TlsClient.step(c: TlsClient, rc: i32) -> TlsStep needs { Sys } fails { TlsError } {
+    if rc >= 0 { return .Ready(rc.to_u64()) }
+    if rc == WANT_IO { return .WantIo }
+    if rc == CLOSED { return .Closed }
+    if rc == UNTRUSTED {
+        let text: [u8; 256] = [0; 256]
+        let n = Sys.tls_verify_error(c.conn, mut text).to_u64()
+        fail .Untrusted { reason: std.text.from_utf8_lossy(text[0..n]) }
+    }
+    fail .Protocol
+}
+
+pub fn TlsClient.handshake(c: TlsClient) -> TlsStep needs { Sys } fails { TlsError } {
+    c.step(Sys.tls_handshake(c.conn))?
+}
+
+/// Ciphertext that arrived from the peer.
+pub fn TlsClient.put(c: TlsClient, data: [u8]) needs { Sys } fails { TlsError } {
+    let _ = c.step(Sys.tls_put(c.conn, data))?
+}
+
+/// The transport reached end of stream.
+pub fn TlsClient.put_eof(c: TlsClient) needs { Sys } { Sys.tls_put_eof(c.conn) }
+
+/// Ciphertext to send: fills the front of `out` and returns its length, 0 when there is none.
+pub fn TlsClient.take(c: TlsClient, mut out: [u8]) -> u64 needs { Sys } fails { TlsError } {
+    match c.step(Sys.tls_take(c.conn, mut out))? {
+        .Ready(n) => n
+        .WantIo | .Closed => 0
+    }
+}
+
+pub fn TlsClient.read(c: TlsClient, mut out: [u8]) -> TlsStep needs { Sys } fails { TlsError } {
+    c.step(Sys.tls_read(c.conn, mut out))?
+}
+
+pub fn TlsClient.write(c: TlsClient, data: [u8]) -> TlsStep needs { Sys } fails { TlsError } {
+    c.step(Sys.tls_write(c.conn, data))?
+}
+
+/// Queue `close_notify`; the caller still has to send what [[TlsClient.take]] returns.
+pub fn TlsClient.finish(c: TlsClient) needs { Sys } { Sys.tls_close(c.conn) }
+
+@derive(Copy, Eq, Show)
+pub enum TlsVersion { Tls12, Tls13 }
+
+pub fn TlsClient.version(c: TlsClient) -> TlsVersion needs { Sys } {
+    if Sys.tls_version(c.conn) == 0x0304 { .Tls13 } else { .Tls12 }
+}

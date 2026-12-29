@@ -1,0 +1,51 @@
+/// Bindings to `velvet_crypto_shim.c`. Every operation is `priv`: code outside this namespace uses
+/// the checked functions in `crypto.blood`, `identity.blood` and `tls.blood`, and names [[Sys]] only
+/// to say `needs { Sys }` or to provide it at a root.
+namespace velvet.native.crypto
+
+/// A non-null `EVP_PKEY *`, `SSL_CTX *` or `SSL *`. Copyable so that a borrowed owner can pass it to
+/// C; the `linear` structs that hold one decide when it is freed.
+@derive(Copy)
+@repr(transparent)
+priv struct KeyPtr { priv raw: u64 }
+
+@derive(Copy)
+@repr(transparent)
+priv struct TlsCtxPtr { priv raw: u64 }
+
+@derive(Copy)
+@repr(transparent)
+priv struct TlsPtr { priv raw: u64 }
+
+/// OpenSSL 3 (`libcrypto`, `libssl`). Thread-safe: the shim has no state of its own, and the handles
+/// that do are linear.
+pub shareable extern service Sys {
+    priv fn openssl_version() -> u64 = "vc_openssl_version"
+    priv fn sha256(data: [u8], mut out: [u8]) -> i32 = "vc_sha256"
+    priv fn hmac_sha256(key: [u8], data: [u8], mut out: [u8]) -> i32 = "vc_hmac_sha256"
+    priv fn pbkdf2_sha256(password: [u8], salt: [u8], iterations: u32, mut out: [u8]) -> i32 = "vc_pbkdf2_sha256"
+    priv fn random(mut out: [u8]) -> i32 = "vc_random"
+    priv fn equal(a: [u8], b: [u8]) -> i32 = "vc_equal"
+
+    priv fn p256_generate() -> Option<KeyPtr> = "vc_p256_generate"
+    priv fn p256_from_pkcs8(der: [u8]) -> Option<KeyPtr> = "vc_p256_from_pkcs8"
+    priv fn p256_to_pkcs8(key: KeyPtr, mut out: [u8]) -> i32 = "vc_p256_to_pkcs8"
+    priv fn p256_public(key: KeyPtr, mut out: [u8]) -> i32 = "vc_p256_public"
+    priv fn p256_sign(key: KeyPtr, message: [u8], mut out: [u8]) -> i32 = "vc_p256_sign"
+    priv fn p256_verify(point: [u8], message: [u8], signature: [u8]) -> i32 = "vc_p256_verify"
+    priv fn p256_free(key: KeyPtr) = "vc_p256_free"
+
+    priv fn tls_ctx_new(extra_ca: [u8]) -> Option<TlsCtxPtr> = "vc_tls_ctx_new"
+    priv fn tls_ctx_free(ctx: TlsCtxPtr) = "vc_tls_ctx_free"
+    priv fn tls_new(ctx: TlsCtxPtr, host: std.ffi.CStr) -> Option<TlsPtr> = "vc_tls_new"
+    priv fn tls_handshake(conn: TlsPtr) -> i32 = "vc_tls_handshake"
+    priv fn tls_put(conn: TlsPtr, data: [u8]) -> i32 = "vc_tls_put"
+    priv fn tls_put_eof(conn: TlsPtr) = "vc_tls_put_eof"
+    priv fn tls_take(conn: TlsPtr, mut out: [u8]) -> i32 = "vc_tls_take"
+    priv fn tls_read(conn: TlsPtr, mut out: [u8]) -> i32 = "vc_tls_read"
+    priv fn tls_write(conn: TlsPtr, data: [u8]) -> i32 = "vc_tls_write"
+    priv fn tls_close(conn: TlsPtr) = "vc_tls_close"
+    priv fn tls_version(conn: TlsPtr) -> i32 = "vc_tls_version"
+    priv fn tls_verify_error(conn: TlsPtr, mut out: [u8]) -> i32 = "vc_tls_verify_error"
+    priv fn tls_free(conn: TlsPtr) = "vc_tls_free"
+}

@@ -1,0 +1,155 @@
+/// The brain's identity key, interchangeable with `crates/velvet-brain/src/identity.rs`: the same
+/// `brain-identity.pk8`, fingerprint, challenge message and proof.
+namespace velvet.native.crypto
+
+/// Signed messages start with this, so a proof can never be mistaken for another protocol's.
+priv const CHALLENGE_CONTEXT: [u8; 25] = b"velvet-brain-identity-v1\0"
+priv const IDENTITY_FILE: str = "brain-identity.pk8"
+priv const PRIVATE_MODE: u32 = 0o600
+/// Any P-256 PKCS#8 document is far smaller (138 bytes from `ring` and from OpenSSL).
+priv const MAX_KEY_FILE: u64 = 1024
+priv const MAX_SIGNATURE: u64 = 72
+
+/// A P-256 signing key inside OpenSSL. Linear: the private key is freed (and wiped by OpenSSL)
+/// exactly once, and forgetting to is a compile error.
+pub linear struct SigningKey { priv key: KeyPtr }
+
+pub fn SigningKey.generate() -> SigningKey needs { Sys } fails { Error } {
+    let .Some(key) = Sys.p256_generate() else { fail .Backend }
+    SigningKey { key }
+}
+
+pub fn SigningKey.from_pkcs8(der: [u8]) -> SigningKey needs { Sys } fails { Error } {
+    let .Some(key) = Sys.p256_from_pkcs8(der) else { fail .BadKey }
+    SigningKey { key }
+}
+
+pub fn SigningKey.close(move k: SigningKey) needs { Sys } {
+    let SigningKey { key } = move k
+    Sys.p256_free(key)
+}
+
+/// The caller owns, and wipes, the private key bytes.
+pub fn SigningKey.to_pkcs8(k: SigningKey) -> Vec<u8> needs { Sys } fails { Error } {
+    let out = std.Vec.zeroed_u8(MAX_KEY_FILE)
+    let n = Sys.p256_to_pkcs8(k.key, mut out.view_of_mut())
+    if n <= 0 { fail .Backend }
+    out.truncate(n.to_u64())
+    out
+}
+
+/// The uncompressed SEC1 point.
+pub fn SigningKey.public_key(k: SigningKey) -> [u8; 65] needs { Sys } fails { Error } {
+    let out: [u8; 65] = [0; 65]
+    check(Sys.p256_public(k.key, mut out))?
+    out
+}
+
+/// ASN.1 DER ECDSA over SHA-256.
+pub fn SigningKey.sign(k: SigningKey, message: [u8]) -> Vec<u8> needs { Sys } fails { Error } {
+    let out = std.Vec.zeroed_u8(MAX_SIGNATURE)
+    let n = Sys.p256_sign(k.key, message, mut out.view_of_mut())
+    if n <= 0 { fail .Backend }
+    out.truncate(n.to_u64())
+    out
+}
+
+/// Whether `signature` (DER) is `public_key`'s over `message`. A malformed key verifies nothing.
+pub fn verify(public_key: [u8], message: [u8], signature: [u8]) -> bool needs { Sys } {
+    Sys.p256_verify(public_key, message, signature) == OK
+}
+
+/// What a TV checks when it meets a brain again. Hex, as on the wire.
+@derive(std.Json)
+pub struct IdentityProof {
+    public_key: str
+    signature: str
+    require_auth: bool
+}
+
+pub linear struct BrainIdentity { priv key: SigningKey }
+
+@derive(Copy, Eq, Show)
+pub enum IdentityError {
+    /// The key file can be read or written by someone else.
+    NotPrivate
+}
+
+/// Load `brain-identity.pk8` from `data_dir`, creating it on first start. A key that exists but does
+/// not load is an error, never replaced: TVs have pinned its fingerprint.
+pub fn BrainIdentity.load_or_create(data_dir: str) -> BrainIdentity
+    needs { Sys, std.sys.Fs }
+    fails { Error, IdentityError, std.sys.IoError }
+{
+    let path = std.path.join(data_dir, IDENTITY_FILE)
+    if !std.sys.Fs.exists(path)? {
+        create_identity(data_dir, path)?
+    }
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    // Judged through the descriptor that is read, not through the path.
+    if std.sys.Fs.stat_fd(fd)?.mode.to_u32() & 0o7777 != PRIVATE_MODE {
+        fail IdentityError.NotPrivate
+    }
+    let der = std.sys.Fs.read_regular_bounded_fd(fd, MAX_KEY_FILE)?.into_vec()
+    defer std.Vec.truncate_zeroize(mut der, 0)
+    BrainIdentity { key: SigningKey.from_pkcs8(der)? }
+}
+
+/// Publish a complete private file without ever replacing one: a concurrent starter may win.
+priv fn create_identity(data_dir: str, path: str)
+    needs { Sys, std.sys.Fs }
+    fails { Error, std.sys.IoError }
+{
+    std.sys.Fs.make_dir_all(data_dir)?
+    let key = SigningKey.generate()?
+    defer key.close()
+    let der = key.to_pkcs8()?
+    defer std.Vec.truncate_zeroize(mut der, 0)
+    let suffix = random_hex(8)?
+    let temp = std.path.OsPath.from_str("$path.tmp-$suffix")
+    let fd = std.sys.Fs.open_mode_os(temp, .CreateNew, PRIVATE_MODE)?
+    defer { let _ = try std.sys.Fs.remove_os(temp) }
+    write_synced(move fd, der)?
+    match try std.sys.Fs.link_os(temp, std.path.OsPath.from_str(path)) {
+        .Err(e) if !(e.kind is .Exists) => fail e
+        _ => ()
+    }
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(data_dir))?
+}
+
+priv fn write_synced(move fd: std.os.Fd, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes)?
+    std.sys.Fs.sync(fd, .Stable)?
+}
+
+pub fn BrainIdentity.close(move id: BrainIdentity) needs { Sys } {
+    let BrainIdentity { key } = move id
+    key.close()
+}
+
+/// Lowercase hex SHA-256 of the uncompressed public key.
+pub fn BrainIdentity.fingerprint(id: BrainIdentity) -> str needs { Sys } fails { Error } {
+    sha256_hex(id.key.public_key()?)?
+}
+
+pub fn BrainIdentity.prove(id: BrainIdentity, nonce: [u8; 32], require_auth: bool) -> IdentityProof
+    needs { Sys }
+    fails { Error }
+{
+    IdentityProof {
+        public_key: std.enc.hex_str(id.key.public_key()?),
+        signature: std.enc.hex_str(id.key.sign(challenge(nonce, require_auth))?),
+        require_auth,
+    }
+}
+
+/// What a proof signs: the context, the verifier's nonce, and whether the brain requires pairing.
+pub fn challenge(nonce: [u8; 32], require_auth: bool) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(CHALLENGE_CONTEXT.len() + 33)
+    out.push_bytes(CHALLENGE_CONTEXT)
+    out.push_bytes(nonce)
+    out.push(if require_auth { 1 } else { 0 })
+    out
+}

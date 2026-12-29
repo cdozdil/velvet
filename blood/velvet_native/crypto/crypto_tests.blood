@@ -1,0 +1,126 @@
+namespace velvet.native.crypto
+
+/// A throwaway key `ring` generated through the Rust brain's `BrainIdentity`, the fingerprint Rust
+/// printed for it, and a proof Rust signed with it for a nonce of 32 `0x2a` bytes, pairing required.
+priv const RUST_PK8: str = "308187020100301306072a8648ce3d020106082a8648ce3d030107046d306b02010104203c27256d6ac38fe582bef9f93b9d2b6cdc7b0861ed6e41aca1bddfb818993a03a1440342000470992edc89521f7d31924bf331540ae881dfbd642c536ef99aacab78e8b48a2edf37fd99cc71e325af1ec71335d9bc7748a646ade4b190c5c64b8a11ffdbf7bd"
+priv const RUST_FINGERPRINT: str = "d0d65a01c3a52840a2ee66ae0c157c4a8cfe6a22f6fc78a46f3f0bd55b1acb48"
+priv const RUST_SIGNATURE: str = "3044022079f5333499367ef9a395718c3c69428511b231c364f772dde3db3423f5b2132e022005d8686e03af43ad942e9d4b684b1b1bb7230b4841e660b3351ffbb2f394d079"
+
+test "digests, MACs and key derivation match published vectors" {
+    provide { Sys } {
+        assert openssl_version() >= 0x30000000 && openssl_version() < 0x40000000
+        assert sha256_hex("")? == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        assert sha256_hex("abc")? == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        // RFC 4231, test case 2.
+        assert std.enc.hex_str(hmac_sha256("Jefe", "what do ya want for nothing?")?)
+            == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        // RFC 7914, section 11.
+        assert std.enc.hex_str(pbkdf2_sha256("passwd", "salt", 1)?)
+            == "55ac046e56e3089fec1691c22544b605f94185216dde0465e68b9d57c20dacbc"
+        assert (try pbkdf2_sha256("passwd", "salt", 0)) is .Err(.Invalid)
+    }
+}
+
+test "comparison and randomness" {
+    provide { Sys } {
+        assert equal("", "") && equal("same", "same")
+        assert !equal("same", "sama") && !equal("same", "same ")
+        let a = random_hex(32)?
+        assert a.len() == 64 && a != random_hex(32)?
+    }
+}
+
+test "a key that Rust made loads with Rust's fingerprint and verifies Rust's signature" {
+    provide { Sys } {
+        let id = BrainIdentity { key: SigningKey.from_pkcs8(std.enc.hex_decode_vec(RUST_PK8)?)? }
+        defer id.close()
+        assert id.fingerprint()? == RUST_FINGERPRINT
+        // OpenSSL writes the very document `ring` wrote.
+        assert std.enc.hex_str(id.key.to_pkcs8()?) == RUST_PK8
+
+        let nonce: [u8; 32] = [42; 32]
+        let public_key = id.key.public_key()?
+        assert verify(public_key, challenge(nonce, true), std.enc.hex_decode_vec(RUST_SIGNATURE)?)
+
+        let ours = std.enc.hex_decode_vec(id.prove(nonce, true)?.signature)?
+        assert verify(public_key, challenge(nonce, true), ours)
+        assert !verify(public_key, challenge(nonce, false), ours)
+        assert !verify(public_key, challenge([0; 32], true), ours)
+        assert !verify(public_key[0..64], challenge(nonce, true), ours)
+    }
+}
+
+test "only a whole P-256 PKCS#8 document is a key" {
+    provide { Sys } {
+        let der = std.enc.hex_decode_vec(RUST_PK8)?
+        assert_refused(der[0..der.len() - 1])
+        assert_refused("")
+        let trailing = der.clone()
+        trailing.push(0)
+        assert_refused(trailing)
+        // A private scalar that no longer belongs to the public point.
+        der[40] = der[40] ^ 1
+        assert_refused(der)
+    }
+}
+
+priv fn assert_refused(der: [u8]) needs { Sys } {
+    match try SigningKey.from_pkcs8(der) {
+        .Ok(key) => {
+            key.close()
+            assert false
+        }
+        .Err(e) => assert e == .BadKey
+    }
+}
+
+priv fn fingerprint_in(dir: str) -> str
+    needs { Sys, std.sys.Fs }
+    fails { Error, IdentityError, std.sys.IoError }
+{
+    let id = BrainIdentity.load_or_create(dir)?
+    defer id.close()
+    id.fingerprint()?
+}
+
+test "an identity persists, stays private, and is never replaced" {
+    provide { Sys, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("velvet-id-")?
+        defer dir.close()?
+        let fingerprint = fingerprint_in(dir.path())?
+        assert fingerprint_in(dir.path())? == fingerprint
+
+        let path = dir.join("brain-identity.pk8")?
+        assert std.sys.Fs.list(dir.path())?.len() == 1
+        assert std.sys.Fs.stat(path)?.mode & 0o777 == 0o600
+
+        std.sys.Fs.write(path, b"not a key")?
+        let refused = try {
+            BrainIdentity.load_or_create(dir.path())?.close()
+            false
+        } catch {
+            Error.BadKey => true
+            Error.Backend | Error.Invalid | IdentityError.NotPrivate | std.sys.IoError { .. } => false
+        }
+        assert refused
+        assert std.sys.Fs.read(path)? == b"not a key"
+    }
+}
+
+test "a TLS client offers a handshake, waits for the peer, and refuses garbage" {
+    provide { Sys } {
+        let roots = TlsRoots.system()?
+        defer roots.close()
+        let client = TlsClient.open(roots, "example.com")?
+        defer client.close()
+        assert client.handshake()? == .WantIo
+        let hello: [u8; 4096] = [0; 4096]
+        let n = client.take(mut hello)?
+        // A handshake record that names the host.
+        assert n > 100 && hello[0] == 0x16
+        assert std.bytes.find(hello[0..n], 0, n, "example.com") < n
+        assert client.take(mut hello)? == 0
+        client.put(b"HTTP/1.1 400 Bad Request\r\n\r\n")?
+        assert (try client.handshake()) is .Err(.Protocol)
+    }
+}

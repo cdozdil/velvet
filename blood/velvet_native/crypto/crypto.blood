@@ -1,0 +1,64 @@
+/// Digests, MACs, key derivation, randomness and comparison.
+namespace velvet.native.crypto
+
+pub const SHA256_LEN: u64 = 32
+pub const P256_POINT_LEN: u64 = 65
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// OpenSSL failed on valid input: out of memory, or no entropy.
+    Backend
+    /// A length or parameter outside what the primitive accepts.
+    Invalid
+    /// Not an unencrypted PKCS#8 document with a consistent P-256 key pair.
+    BadKey
+}
+
+priv const OK: i32 = 0
+priv const INVALID: i32 = -2
+
+priv fn check(rc: i32) fails { Error } {
+    if rc == OK { return }
+    if rc == INVALID { fail .Invalid }
+    fail .Backend
+}
+
+/// `OPENSSL_VERSION_NUMBER` of the library that is running, not of the headers.
+pub fn openssl_version() -> u64 needs { Sys } { Sys.openssl_version() }
+
+pub fn sha256(data: [u8]) -> [u8; 32] needs { Sys } fails { Error } {
+    let out: [u8; 32] = [0; 32]
+    check(Sys.sha256(data, mut out))?
+    out
+}
+
+pub fn sha256_hex(data: [u8]) -> str needs { Sys } fails { Error } {
+    std.enc.hex_str(sha256(data)?)
+}
+
+pub fn hmac_sha256(key: [u8], data: [u8]) -> [u8; 32] needs { Sys } fails { Error } {
+    let out: [u8; 32] = [0; 32]
+    check(Sys.hmac_sha256(key, data, mut out))?
+    out
+}
+
+/// PBKDF2-HMAC-SHA256, as profile PINs are hashed.
+pub fn pbkdf2_sha256(password: [u8], salt: [u8], iterations: u32) -> [u8; 32] needs { Sys } fails { Error } {
+    let out: [u8; 32] = [0; 32]
+    check(Sys.pbkdf2_sha256(password, salt, iterations, mut out))?
+    out
+}
+
+/// Fill `out` from OpenSSL's CSPRNG.
+pub fn random_into(mut out: [u8]) needs { Sys } fails { Error } {
+    check(Sys.random(mut out))?
+}
+
+pub fn random_hex(bytes: u64) -> str needs { Sys } fails { Error } {
+    let raw = std.Vec.zeroed_u8(bytes)
+    random_into(mut raw.view_of_mut())?
+    std.enc.hex_str(raw)
+}
+
+/// Compares contents in constant time. The lengths are not secret.
+pub fn equal(a: [u8], b: [u8]) -> bool needs { Sys } { Sys.equal(a, b) == 1 }

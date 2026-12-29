@@ -1,0 +1,48 @@
+/// `velvet.native.crypto`: the brain's only cryptography. Everything here is OpenSSL 3 reached
+/// through `velvet_crypto_shim.c`; no Blood code computes a digest, a signature or a TLS record.
+///
+/// The include and library paths pin OpenSSL 3 on distributions that ship a newer major version
+/// as the default (`/usr/lib/openssl-3` on Arch). Elsewhere those directories do not exist and
+/// `-lssl -lcrypto` finds the system's OpenSSL 3.
+Package {
+    name: "velvet.native.crypto"
+    version: "0.6.0"
+    caps: [.Fs]
+    test_caps: [.Fs, .Env, .Process, .Net]
+    ffi: Ffi {
+        symbols: [
+            "vc_openssl_version",
+            "vc_sha256",
+            "vc_hmac_sha256",
+            "vc_pbkdf2_sha256",
+            "vc_random",
+            "vc_equal",
+            "vc_p256_generate",
+            "vc_p256_from_pkcs8",
+            "vc_p256_to_pkcs8",
+            "vc_p256_public",
+            "vc_p256_sign",
+            "vc_p256_verify",
+            "vc_p256_free",
+            "vc_tls_ctx_new",
+            "vc_tls_ctx_free",
+            "vc_tls_new",
+            "vc_tls_handshake",
+            "vc_tls_put",
+            "vc_tls_put_eof",
+            "vc_tls_take",
+            "vc_tls_read",
+            "vc_tls_write",
+            "vc_tls_close",
+            "vc_tls_version",
+            "vc_tls_verify_error",
+            "vc_tls_free",
+        ]
+        linux: Link {
+            c_sources: ["velvet_crypto_shim.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-I/usr/include/openssl-3"]
+            libs: ["ssl", "crypto"]
+            ld_flags: ["-L/usr/lib/openssl-3"]
+        }
+    }
+}
