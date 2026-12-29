@@ -8,6 +8,7 @@ namespace velvet.artwork.bench
 
 priv struct Corpus { priv specs: Vec<Spec>, priv images: Vec<Vec<u8>> }
 
+@derive(Copy)
 priv struct Options {
     priv tuning: velvet.artwork.Etc2Tuning
     priv samples: u64
@@ -35,7 +36,7 @@ priv fn encode(
             velvet.artwork.build_container_parallel(rgb, w, h, mipmaps, tuning, mut stats)?
         }
     } catch {
-        velvet.artwork.Etc2Error.BadDimensions { .. } | velvet.artwork.Etc2Error.LengthMismatch { .. } => []
+        velvet.artwork.ImageError.BadDimensions { .. } | velvet.artwork.ImageError.LengthMismatch { .. } => []
     }
     assert out.len() != 0
     out

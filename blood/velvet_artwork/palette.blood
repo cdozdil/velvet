@@ -1,0 +1,179 @@
+/// Card and stage colours picked from artwork.
+namespace velvet.artwork
+
+/// The colours a card takes from its artwork, like `velvet_proto::AdaptivePalette`.
+@derive(Copy, Eq, Show)
+pub struct AdaptivePalette {
+    /// Focus ring, glow and metadata labels: at least 4.5:1 against Mineral Obsidian.
+    pub focus_rgb: [u8; 3]
+    /// The deep tint behind the stage.
+    pub ambient_rgb: [u8; 3]
+    /// Text on a `focus_rgb` badge.
+    pub on_focus_rgb: [u8; 3]
+}
+
+/// Quiet Champagne on Smoked Espresso, for a card without usable artwork.
+pub const AdaptivePalette.DEFAULT: AdaptivePalette = AdaptivePalette {
+    focus_rgb: [233, 218, 187]
+    ambient_rgb: [24, 19, 16]
+    on_focus_rgb: [18, 16, 14]
+}
+
+priv const GROUND: [u8; 3] = [10, 9, 8]
+priv const LIGHT_INK: [u8; 3] = [242, 239, 234]
+priv const DARK_INK: [u8; 3] = [18, 16, 14]
+
+/// WCAG AA contrast for body text.
+priv const MIN_CONTRAST: f32 = 4.5
+
+/// Pixels sampled at most, roughly.
+priv const PALETTE_SAMPLES: u64 = 12_000
+
+/// Vibrance-weighted sums of the sampled pixels that share their four high bits per channel.
+@derive(Copy)
+priv struct Bucket { priv weight: f32, priv r: f32, priv g: f32, priv b: f32 }
+
+/// How much a pixel counts, from its brightest and darkest channel: saturated mid-tones most.
+priv fn vibrance(high: u8, low: u8) -> f32 {
+    let max = high.to_f32() / 255.0
+    let min = low.to_f32() / 255.0
+    let lightness = (max + min) / 2.0
+    let saturation = if high == low { 0.0 }
+        else if lightness > 0.5 { (max - min) / (2.0 - max - min) }
+        else { (max - min) / (max + min) }
+    let rich = 0.12 + saturation
+    rich * rich * std.f32.max(1.0 - (lightness - 0.52).abs() * 0.72, 0.16)
+}
+
+/// The palette of an image's most vibrant colour, or a champagne one for greys. Pixels under
+/// half alpha do not count.
+pub fn extract_adaptive_palette(img: Image) -> AdaptivePalette {
+    let (hue, saturation, lightness) = rgb_to_hsl(dominant_colour(img))
+    if saturation < 0.18 {
+        hue = 40.0
+        saturation = 0.48
+    } else {
+        saturation = std.f32.clamp(saturation, 0.46, 0.9)
+    }
+
+    let focus = readable_focus(hue, saturation, std.f32.clamp(lightness, 0.5, 0.72))
+    let ambient_saturation = std.f32.clamp(saturation * 0.46, 0.16, 0.42)
+    AdaptivePalette {
+        focus_rgb: focus
+        ambient_rgb: hsl_to_rgb(hue, ambient_saturation, 0.095)
+        on_focus_rgb: ink_on(focus)
+    }
+}
+
+/// Lightens a colour until it reads against the ground.
+priv fn readable_focus(hue: f32, saturation: f32, lightness: f32) -> [u8; 3] {
+    let level = lightness
+    for _ in 0..=80 {
+        let rgb = hsl_to_rgb(hue, saturation, level)
+        if contrast_ratio(rgb, GROUND) >= MIN_CONTRAST { return rgb }
+        level = std.f32.min(level + 0.008, 1.0)
+    }
+    hsl_to_rgb(hue, saturation * 0.35, 0.88)
+}
+
+/// The tinted ink with more contrast, or pure black or white where neither tint reaches 4.5:1.
+priv fn ink_on(focus: [u8; 3]) -> [u8; 3] {
+    let (light, dark) = (contrast_ratio(LIGHT_INK, focus), contrast_ratio(DARK_INK, focus))
+    if std.f32.max(light, dark) < MIN_CONTRAST {
+        return if relative_luminance(focus) >= 0.179 { [0, 0, 0] } else { [255, 255, 255] }
+    }
+    if light >= dark { LIGHT_INK } else { DARK_INK }
+}
+
+/// The mean of the heaviest [[Bucket]].
+priv fn dominant_colour(img: Image) -> [u8; 3] {
+    let (width, height, channels) = (img.width.to_u64(), img.height.to_u64(), img.channels.count())
+    let step = std.num.max(width * height / PALETTE_SAMPLES, 1).to_f64().sqrt().ceil().to_u64()
+    // Slot 0 means no bucket yet, else the bucket's index plus one.
+    let slots = Vec.filled(4096, 0u16)
+    let buckets: Vec<Bucket> = []
+    let y: u64 = 0
+    while y < height {
+        let x: u64 = 0
+        while x < width {
+            let at = (y * width + x) * channels
+            x += step
+            if channels == 4 && img.pixels[at + 3] < 128 { continue }
+            let (r, g, b) = (img.pixels[at], img.pixels[at + 1], img.pixels[at + 2])
+            let weight = vibrance(std.num.max(std.num.max(r, g), b), std.num.min(std.num.min(r, g), b))
+            let key = (r >> 4).to_u64() << 8 | (g >> 4).to_u64() << 4 | (b >> 4).to_u64()
+            if slots[key] == 0 {
+                buckets.push(Bucket { weight: 0.0, r: 0.0, g: 0.0, b: 0.0 })
+                slots[key] = buckets.len().to_u16()
+            }
+            let i = slots[key].to_u64() - 1
+            buckets[i].weight += weight
+            buckets[i].r += r.to_f32() * weight
+            buckets[i].g += g.to_f32() * weight
+            buckets[i].b += b.to_f32() * weight
+        }
+        y += step
+    }
+    if buckets.is_empty() { return AdaptivePalette.DEFAULT.focus_rgb }
+    let best = buckets[0]
+    // The last of equals wins.
+    for bucket in buckets { if bucket.weight >= best.weight { best = bucket } }
+    [to_channel(best.r / best.weight), to_channel(best.g / best.weight), to_channel(best.b / best.weight)]
+}
+
+/// WCAG contrast ratio of two sRGB colours, from 1 to 21.
+pub fn contrast_ratio(a: [u8; 3], b: [u8; 3]) -> f32 {
+    let (la, lb) = (relative_luminance(a), relative_luminance(b))
+    (std.f32.max(la, lb) + 0.05) / (std.f32.min(la, lb) + 0.05)
+}
+
+priv fn relative_luminance(rgb: [u8; 3]) -> f32 {
+    0.2126 * linear(rgb[0]) + 0.7152 * linear(rgb[1]) + 0.0722 * linear(rgb[2])
+}
+
+priv fn linear(channel: u8) -> f32 {
+    let v = channel.to_f32() / 255.0
+    if v <= 0.04045 { return v / 12.92 }
+    // Through f64, which rounds like the C library's powf.
+    ((v + 0.055) / 1.055).to_f64().pow(2.4f32.to_f64()).to_f32()
+}
+
+/// Rounds to a byte, clamping.
+@inline
+priv fn to_channel(v: f32) -> u8 { std.f32.clamp(v.round(), 0.0, 255.0).to_u8() }
+
+/// Hue in degrees, saturation and lightness in `0..=1`.
+priv fn rgb_to_hsl(rgb: [u8; 3]) -> (f32, f32, f32) {
+    let (r, g, b) = (rgb[0].to_f32() / 255.0, rgb[1].to_f32() / 255.0, rgb[2].to_f32() / 255.0)
+    let max = std.f32.max(std.f32.max(r, g), b)
+    let min = std.f32.min(std.f32.min(r, g), b)
+    let lightness = (max + min) / 2.0
+    let delta = max - min
+    if delta == 0.0 { return (0.0, 0.0, lightness) }
+    let saturation = if lightness > 0.5 { delta / (2.0 - max - min) } else { delta / (max + min) }
+    let hue = if max == r { 60.0 * ((g - b) / delta) }
+        else if max == g { 60.0 * ((b - r) / delta + 2.0) }
+        else { 60.0 * ((r - g) / delta + 4.0) }
+    (hue.rem_euclid(360.0), saturation, lightness)
+}
+
+priv fn hsl_to_rgb(hue: f32, saturation: f32, lightness: f32) -> [u8; 3] {
+    let turn = hue.rem_euclid(360.0) / 360.0
+    let q = if lightness < 0.5 { lightness * (1.0 + saturation) } else { lightness + saturation - lightness * saturation }
+    let p = 2.0 * lightness - q
+    [
+        to_channel(hue_channel(p, q, turn + 1.0 / 3.0) * 255.0),
+        to_channel(hue_channel(p, q, turn) * 255.0),
+        to_channel(hue_channel(p, q, turn - 1.0 / 3.0) * 255.0),
+    ]
+}
+
+priv fn hue_channel(p: f32, q: f32, turn: f32) -> f32 {
+    let t = turn
+    if t < 0.0 { t += 1.0 }
+    if t > 1.0 { t -= 1.0 }
+    if t < 1.0 / 6.0 { p + (q - p) * 6.0 * t }
+        else if t < 0.5 { q }
+        else if t < 2.0 / 3.0 { p + (q - p) * (2.0 / 3.0 - t) * 6.0 }
+        else { p }
+}

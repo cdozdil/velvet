@@ -1,0 +1,212 @@
+// Kernel: sum_rows weighs the rows of a vertical tap window eight f32 channels at a time.
+// Reference: blood/velvet_artwork/resample.blood#sum_rows_scalar
+// Test: blood/velvet_artwork/artwork_tests.blood#SIMD vertical taps match the scalar sums for every row length
+namespace velvet.artwork
+
+@derive(Copy, Eq, Show)
+pub enum Filter { Lanczos3, Triangle }
+
+/// One axis of a scaled image, and the span of it to produce.
+@derive(Copy)
+priv struct Axis { priv size: u32, priv start: u32, priv count: u32 }
+
+/// The source samples behind one output sample: `weights` from `start` on.
+priv struct Tap { priv start: u64, priv weights: Vec<f32> }
+
+priv fn sinc(x: f32) -> f32 {
+    if x == 0.0 { return 1.0 }
+    let angle = x * std.f32.PI
+    // Through f64: correctly rounded, so every platform scales to the same bytes.
+    angle.to_f64().sin().to_f32() / angle
+}
+
+priv fn Filter.radius(f: Filter) -> f32 { match f { .Lanczos3 => 3.0, .Triangle => 1.0 } }
+
+priv fn Filter.weight(f: Filter, x: f32) -> f32 {
+    if x.abs() >= f.radius() { return 0.0 }
+    match f { .Lanczos3 => sinc(x) * sinc(x / 3.0), .Triangle => 1.0 - x.abs() }
+}
+
+/// Normalized weights over a `size`-long source for every output sample of `axis`.
+priv fn taps(size: u32, axis: Axis, filter: Filter) -> Vec<Tap> {
+    let ratio = size.to_f32() / axis.size.to_f32()
+    let scale = std.f32.max(ratio, 1.0)
+    let support = filter.radius() * scale
+    let out = Vec.with_capacity<Tap>(axis.count.to_u64())
+    for dst in axis.start..axis.start + axis.count {
+        let center = (dst.to_f32() + 0.5) * ratio
+        let left = std.num.min((center - support).floor().to_u32(), size - 1)
+        let right = std.num.clamp((center + support).ceil().to_u32(), left + 1, size)
+        let weights: Vec<f32> = []
+        let sum: f32 = 0.0
+        for p in left..right {
+            let w = filter.weight((p.to_f32() - (center - 0.5)) / scale)
+            weights.push(w)
+            sum += w
+        }
+        // The bounds may include a sample just outside the kernel at either end.
+        let (from, to) = (0u64, weights.len())
+        while from + 1 < to && weights[from] == 0.0 { from += 1 }
+        while to > from + 1 && weights[to - 1] == 0.0 { to -= 1 }
+        out.push(Tap { start: left.to_u64() + from, weights: [weights[i] / sum for i in from..to] })
+    }
+    out
+}
+
+/// Scales `img` to exactly `width x height`.
+priv fn resize(img: Image, width: u32, height: u32, filter: Filter) -> Image {
+    window(img, (width, height), (0, 0, width, height), filter)
+}
+
+/// Scales `img` to cover `width x height` and keeps the centre.
+priv fn fill(img: Image, width: u32, height: u32) -> Image {
+    let (w, h) = (img.width.to_f64(), img.height.to_f64())
+    let ratio = std.f64.max(width.to_f64() / w, height.to_f64() / h)
+    let (sw, sh) = ((w * ratio).round().to_u32(), (h * ratio).round().to_u32())
+    window(img, (sw, sh), ((sw - width) / 2, (sh - height) / 2, width, height), .Lanczos3)
+}
+
+/// The `(x, y, width, height)` part of `img` scaled to `scaled`. Only that part is computed, on
+/// the whole image's sampling grid, so a window equals a crop of the full result.
+priv fn window(img: Image, scaled: (u32, u32), part: (u32, u32, u32, u32), filter: Filter) -> Image {
+    if img.width == scaled.0 && img.height == scaled.1 { return crop(img, part.0, part.1, part.2, part.3) }
+    if part.2 == 0 || part.3 == 0 { return blank_image(part.2, part.3, img.channels) }
+    let across = taps(img.width, Axis { size: scaled.0, start: part.0, count: part.2 }, filter)
+    let down = taps(img.height, Axis { size: scaled.1, start: part.1, count: part.3 }, filter)
+    let c = img.channels.count()
+    let stride = img.width.to_u64() * c
+    // Rows are weighed first, over just the columns that the horizontal taps read.
+    let first = across[0].start
+    let last = across[across.len() - 1]
+    // A spare float at the end lets the last RGB pixel load as four.
+    let row_len = (last.start + last.weights.len() - first) * c
+    let row = Vec.filled(row_len + 1, 0.0f32)
+    let out = blank_image(part.2, part.3, img.channels)
+    let out_len = part.2.to_u64() * c
+    for y in 0..down.len() {
+        sum_rows(img.pixels.view_of()[down[y].start * stride + first * c..], stride, down[y].weights, mut row.slice_mut(0, row_len))
+        sum_columns(row, first, across, c, mut out.pixels.slice_mut(y * out_len, (y + 1) * out_len))
+    }
+    out
+}
+
+/// `out[x]` becomes the weighted sum of `src[x + i * stride]` over the taps `i`.
+priv fn sum_rows(src: [u8], stride: u64, weights: [f32], mut out: [f32]) {
+    let wide = out.len() / 8 * 8
+    let x: u64 = 0
+    while x < wide {
+        let sum = std.simd.f32x8.splat(0.0)
+        for i in 0..weights.len() {
+            let v = widen_eight(src, i * stride + x).to_f32()
+            sum = sum + v * std.simd.f32x8.splat(weights[i])
+        }
+        sum.store_slice(mut out, x)
+        x += 8
+    }
+    sum_rows_scalar(src, stride, weights, wide, mut out)
+}
+
+/// [[sum_rows]] from channel `from` on, one at a time.
+priv fn sum_rows_scalar(src: [u8], stride: u64, weights: [f32], from: u64, mut out: [f32]) {
+    for x in from..out.len() {
+        let sum: f32 = 0.0
+        for i in 0..weights.len() { sum += src[i * stride + x].to_f32() * weights[i] }
+        out[x] = sum
+    }
+}
+
+/// Eight bytes as eight lanes.
+@inline(always)
+priv fn widen_eight(src: [u8], at: u64) -> simd<i32, 8> {
+    let b = src[at..at + 8]
+    std.simd.i32x8.from_array([
+        b[0].to_i32(), b[1].to_i32(), b[2].to_i32(), b[3].to_i32(),
+        b[4].to_i32(), b[5].to_i32(), b[6].to_i32(), b[7].to_i32(),
+    ])
+}
+
+/// Weighs one row's columns into finished pixels. `row` starts at source column `first` and has
+/// one float to spare.
+priv fn sum_columns(row: [f32], first: u64, taps: Vec<Tap>, channels: u64, mut out: [u8]) {
+    for i in 0..taps.len() {
+        let weights = taps[i].weights.view_of()
+        let at = (taps[i].start - first) * channels
+        let sum = std.simd.f32x4.splat(0.0)
+        for t in 0..weights.len() {
+            sum = sum + std.simd.f32x4.load_slice(row, at + t * channels) * std.simd.f32x4.splat(weights[t])
+        }
+        let pixel = sum.to_array()
+        for c in 0..channels { out[i * channels + c] = (std.f32.clamp(pixel[c], 0.0, 255.0) + 0.5).to_u8() }
+    }
+}
+
+/// Scales `img` to fit inside `width x height` by averaging the source pixels under each output
+/// pixel, or blending the nearest two or four where none falls inside.
+priv fn thumbnail(img: Image, width: u32, height: u32) -> Image {
+    let (w, h) = (img.width.to_f64(), img.height.to_f64())
+    let ratio = std.f64.min(width.to_f64() / w, height.to_f64() / h)
+    let out = blank_image(
+        std.num.max((w * ratio).round().to_u32(), 1), std.num.max((h * ratio).round().to_u32(), 1), img.channels,
+    )
+    let channels = img.channels.count()
+    let across = [cover(x, img.width, out.width) for x in 0..out.width]
+    for y in 0..out.height {
+        let v = cover(y, img.height, out.height)
+        for x in 0..out.width {
+            let u = across[x.to_u64()]
+            let at = (y.to_u64() * out.width.to_u64() + x.to_u64()) * channels
+            for c in 0..channels { out.pixels[at + c] = average(img, u, v, c) }
+        }
+    }
+    out
+}
+
+/// The source pixels `from..to` under one output pixel. When that is empty, the output lies
+/// `blend` of the way from pixel `from - 1` to `from`.
+@derive(Copy)
+priv struct Cover { priv from: u32, priv to: u32, priv blend: f32 }
+
+priv fn cover(i: u32, size: u32, out_size: u32) -> Cover {
+    let ratio = size.to_f32() / out_size.to_f32()
+    let (low, high) = (i.to_f32() * ratio, i.to_f32() * ratio + ratio)
+    let from = std.num.min(low.ceil().to_u32(), size - 1)
+    Cover { from, to: std.num.clamp(high.ceil().to_u32(), from, size), blend: (low.fract() + high.fract()) / 2.0 }
+}
+
+priv fn average(img: Image, u: Cover, v: Cover, c: u64) -> u8 {
+    let (columns, rows) = (u.to - u.from, v.to - v.from)
+    if columns != 0 && rows != 0 {
+        let n = columns * rows
+        return ((channel_sum(img, u.from, u.to, v.from, v.to, c) + n / 2) / n).to_u8()
+    }
+    if rows != 0 {
+        let n = rows.to_f32()
+        let left = channel_sum(img, u.from - 1, u.from, v.from, v.to, c).to_f32()
+        let right = channel_sum(img, u.from, u.from + 1, v.from, v.to, c).to_f32()
+        return ((1.0 - u.blend) / n * left + u.blend / n * right).to_u8()
+    }
+    if columns != 0 {
+        let n = columns.to_f32()
+        let above = channel_sum(img, u.from, u.to, v.from - 1, v.from, c).to_f32()
+        let below = channel_sum(img, u.from, u.to, v.from, v.from + 1, c).to_f32()
+        return ((1.0 - v.blend) / n * above + v.blend / n * below).to_u8()
+    }
+    let (x, y, across, down) = (u.from - 1, v.from - 1, u.blend, v.blend)
+    let above_left = channel_sum(img, x, x + 1, y, y + 1, c).to_f32()
+    let above_right = channel_sum(img, x + 1, x + 2, y, y + 1, c).to_f32()
+    let below_left = channel_sum(img, x, x + 1, y + 1, y + 2, c).to_f32()
+    let below_right = channel_sum(img, x + 1, x + 2, y + 1, y + 2, c).to_f32()
+    ((1.0 - down) * across * above_right + down * across * below_right
+        + (1.0 - down) * (1.0 - across) * above_left + down * (1.0 - across) * below_left).to_u8()
+}
+
+/// Channel `c` summed over a block of pixels.
+priv fn channel_sum(img: Image, left: u32, right: u32, top: u32, bottom: u32, c: u64) -> u32 {
+    let sum: u32 = 0
+    for y in top..bottom {
+        for x in left..right {
+            sum += img.pixels[(y.to_u64() * img.width.to_u64() + x.to_u64()) * img.channels.count() + c].to_u32()
+        }
+    }
+    sum
+}

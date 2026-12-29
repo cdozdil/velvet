@@ -1,0 +1,166 @@
+namespace velvet.artwork
+
+priv const FRAMED_SIZES: [(u32, u32); 10] = [
+    (500, 750), (1000, 400), (1900, 400), (300, 450), (640, 360), (1280, 720), (97, 61), (230, 325), (40, 13), (1, 1),
+]
+
+/// FNV-1a of each variant's pixels in declaration order, then the focus, ambient and on-focus
+/// colours: noisy then smooth, by [[FRAMED_SIZES]], RGB then RGBA.
+///
+/// The Rust crate takes its Lanczos sines from the C library's `sinf`, whose last bit varies by
+/// platform and moves some samples by one. These come from the crate with that one call rounded
+/// correctly, `(x as f64).sin() as f32`, which is what `sinc` does here on every platform.
+priv const FRAMED_GOLDEN: [[u64; 7]; 40] = [
+    [0x34e2e128b024caec, 0x30cd8e241bf1f2c8, 0x7eb55bea11bd53bf, 0x1bd3c5dd8358a998, 0x40f20d, 0x13220e, 0x12100e],
+    [0x73bdcffce315ee9a, 0xbdb5e225afb900bb, 0x7eb55bea11bd53bf, 0xdabc3885f3c67c2a, 0x4b6ef6, 0x0e1222, 0x000000],
+    [0xf6595bf05c7a5966, 0xde2793e9a88b3cb8, 0x606f5be51c639d8a, 0xed75233e707f1501, 0xf20ddb, 0x220e20, 0x12100e],
+    [0x17e18f4cf460f4e7, 0x4ba5ea5ce082b921, 0x606f5be51c639d8a, 0xb9bbc02698ea1699, 0x0ef25c, 0x0e2215, 0x12100e],
+    [0x7d851972fbf4171e, 0x65e1fee53a593a15, 0xe71482afa37a9421, 0xddc2e176c89abb59, 0x68f53b, 0x13220e, 0x12100e],
+    [0x6ced2d0c983435b3, 0x32e9c24ed32d3965, 0xe71482afa37a9421, 0xe64d83cceda67a92, 0x67f539, 0x13220e, 0x12100e],
+    [0x767641959aeab01d, 0xf6dc1e73fc39457a, 0xd8e886a6ef830f79, 0xa492695d8fa45957, 0xcaf20d, 0x1f220e, 0x12100e],
+    [0x5ef7c6ba7feb4bf5, 0xe3055905e754055b, 0xd8e886a6ef830f79, 0x4637795750f1421f, 0xccf20d, 0x1f220e, 0x12100e],
+    [0xbc997edf10586366, 0x8aa902db9b2152d9, 0xdf574b38ce78cdd3, 0x2b7e76c5e5284267, 0xf20d38, 0x220e12, 0x000000],
+    [0xc1c051b936e7b43b, 0x5c6d1060bc42a0e5, 0x0df37dc2acad38aa, 0xac1733e0806ca179, 0xf31988, 0x220e18, 0x12100e],
+    [0x8448f21e504f42c3, 0xe9462571905c9d4f, 0x0ce54ac07e731931, 0xe816807d704e2920, 0x0df2cd, 0x0e221f, 0x12100e],
+    [0xa7ce294cc008821b, 0x00d16f1344f789da, 0x7cbe11cc78cb1021, 0xd4a53c1bbf07d8d2, 0xe82c2d, 0x210f0f, 0x000000],
+    [0xb5ed31b0da13b288, 0xb06b1ff6a58f795d, 0x7b6c48dbfe48c8e1, 0x4c02d521f77154b4, 0xf20d98, 0x220e1a, 0x12100e],
+    [0x18de31a5f5a3e336, 0xe357cfb51ccf3028, 0x3c9003a588dfc0af, 0x112b9c2de18f0a28, 0xf20d6a, 0x220e16, 0x12100e],
+    [0xa943bb7497bb938a, 0x653ef4742bd5601f, 0x6d82de45c372f187, 0x7361c7a38a86be43, 0x7bf64c, 0x14220e, 0x12100e],
+    [0xf4093cee2f2927ae, 0x56084c5807fe677b, 0x6d82de45c372f187, 0x13170a5ebbef8b25, 0x5e68f7, 0x0e1022, 0x000000],
+    [0x3783b1dbe802deb5, 0x88d199de2532fbf8, 0xeb91a0b6fd38e809, 0xf467209edd5b557b, 0x44f20d, 0x13220e, 0x12100e],
+    [0x0655561e01bf9f13, 0x3b0ccb2a98e527f2, 0xeb91a0b6fd38e809, 0xceabfbdfe4cc838f, 0xd8f877, 0x1d220e, 0x12100e],
+    [0x1a9b00432a3dd1c5, 0x4581757b44c71325, 0x632d500de5279525, 0x90a471bd4f135f25, 0xbd9442, 0x1e1a13, 0x12100e],
+    [0x5f6e44f0e8869ea5, 0x4bd87a07a4536325, 0x632d500de5279525, 0x326e0739b4ae7325, 0xdcc493, 0x1e1a13, 0x12100e],
+    [0x071e0e99d80746dd, 0xfe35899397e7989f, 0x89f13464a2a155b8, 0x80926e59b6648f45, 0xf59739, 0x22180e, 0x12100e],
+    [0x56333bddfc896589, 0xf99319ce66ff6378, 0x89f13464a2a155b8, 0x2bc3ebe079b64a57, 0xf59739, 0x22180e, 0x12100e],
+    [0x9884d80f063c13f8, 0xcaf3985f90c1321d, 0x173e59ce74189303, 0x5c00d039690afee5, 0xf20e0d, 0x220e0e, 0x000000],
+    [0x6c39ec4769c67dbf, 0x81243d13867fd61c, 0x173e59ce74189303, 0x529b077b8f2aed4f, 0xf20e0d, 0x220e0e, 0x000000],
+    [0x806fb5ac23469394, 0xa60648a21fae0bb7, 0x22097b51b860f850, 0x7ec1716f836ce405, 0x0ef0f2, 0x0e2222, 0x12100e],
+    [0x1f8f4dced23f8cf2, 0xd5d754ed62d89601, 0x22097b51b860f850, 0xdbe9ec205cfed276, 0x0ef0f2, 0x0e2222, 0x12100e],
+    [0x7d2f807807cd1310, 0x4702184eedf5a9b2, 0x95a964d6611b4e53, 0x3e0ea206813e6163, 0x1cf37a, 0x0e2217, 0x12100e],
+    [0x91eada9131259c86, 0x7483bce9c386569e, 0x95a964d6611b4e53, 0xfe394ef89fd8b360, 0x1cf37a, 0x0e2217, 0x12100e],
+    [0xc57176bcfb2fc270, 0xed584e1bd8374ad9, 0x421eef773050d0d7, 0x4abec7429e1a58c9, 0xf20e0d, 0x220e0e, 0x000000],
+    [0x1ebe69002e3d4521, 0x0865ab90e88eca09, 0xf170d5ba9e741890, 0x0a54bbd188df58f5, 0xf20e0d, 0x220e0e, 0x000000],
+    [0x5f59611480994f39, 0x58e23651062c18a0, 0x32af2929155f7ddd, 0x31c6cdcfae079f57, 0xf20e4d, 0x220e14, 0x000000],
+    [0x2f90b47e7791093a, 0xdbac8d26675ab99d, 0xa1e66e9eaa2f7ac1, 0x86dc5f78581bba22, 0xf20e4d, 0x220e14, 0x000000],
+    [0x7b1baae106304e3d, 0xb638e7a0c25b9c2f, 0xeaf65e2e03c12e70, 0xc7658f3cfc550a5b, 0x5070ec, 0x0f1321, 0x000000],
+    [0x44c8aa50826df773, 0x381d6c90d2602338, 0x4292f7cae63b504f, 0x72bd27a5b0bd4b39, 0x5070ec, 0x0f1321, 0x000000],
+    [0x7b0ef6a2a01b042e, 0x43b16060e839ddcb, 0xe5b4aa99a988f588, 0xce6357c7508dfc2d, 0x4872e8, 0x101421, 0x000000],
+    [0x6af926a28eec34b8, 0xa981abb0f68c9518, 0xe5b4aa99a988f588, 0x0433de5b178c9bf7, 0x4872e8, 0x101421, 0x000000],
+    [0x704c29717173f893, 0xc0b608e6869709f4, 0x62b52c805fc4b2ff, 0x580ef1ddbee26a0c, 0x4f6ef6, 0x0e1222, 0x000000],
+    [0xacf09eefddde7157, 0xee870359bb3a461e, 0x62b52c805fc4b2ff, 0x1dbd448a22b6b60a, 0x4f6ef6, 0x0e1222, 0x000000],
+    [0xe518641c21e39d45, 0xf225051f00809325, 0x4d7e202e55412f65, 0x02d17b266341bf25, 0x4b6df6, 0x0e1222, 0x000000],
+    [0xa50c1750049ead25, 0x6fc5fd557c912325, 0x4d7e202e55412f65, 0x8bd01078e83de325, 0x4b6df6, 0x0e1222, 0x000000],
+]
+
+priv fn rgb_word(c: [u8; 3]) -> u64 { c[0].to_u64() << 16 | c[1].to_u64() << 8 | c[2].to_u64() }
+
+test "framing and palettes match the Rust crate for every variant, aspect and channel layout" {
+    let variants: [ArtworkVariant; 4] = [.Poster, .Landscape, .Backdrop, .Clearlogo]
+    for case in 0..40 {
+        let (width, height) = FRAMED_SIZES[case % 20 / 2]
+        let channels: Channels = if case % 2 == 0 { .Rgb } else { .Rgba }
+        let img = test_image(if case < 20 { .Noisy } else { .Smooth }, width, height, channels)
+        for v in 0..4 {
+            let framed = pre_size(img, variants[v])
+            assert std.hash.fnv1a(framed.pixels()) == FRAMED_GOLDEN[case][v]
+        }
+        let palette = extract_adaptive_palette(img)
+        assert rgb_word(palette.focus_rgb) == FRAMED_GOLDEN[case][4]
+        assert rgb_word(palette.ambient_rgb) == FRAMED_GOLDEN[case][5]
+        assert rgb_word(palette.on_focus_rgb) == FRAMED_GOLDEN[case][6]
+    }
+}
+
+test "opaque variants fill their frame and clearlogos keep their shape" {
+    let img = test_image(.Smooth, 50, 40, .Rgba)
+    for variant in [ArtworkVariant.Poster, ArtworkVariant.Landscape, ArtworkVariant.Backdrop] {
+        let framed = pre_size(img, variant)
+        assert framed.width() == variant.target_size().0 && framed.height() == variant.target_size().1
+    }
+    let logo = pre_size(img, .Clearlogo)
+    assert logo.width() == 300 && logo.height() == 240 && logo.channels() is .Rgba
+}
+
+test "palettes of every flat colour match the Rust crate and stay readable" {
+    let out: Vec<u8> = []
+    for n in 0..4096u64 {
+        let rgb: [u8; 3] = [((n >> 8) * 17).to_u8(), ((n >> 4 & 15) * 17).to_u8(), ((n & 15) * 17).to_u8()]
+        let img = Image { width: 1, height: 1, channels: .Rgb, pixels: [rgb[0], rgb[1], rgb[2]] }
+        let p = extract_adaptive_palette(img)
+        assert contrast_ratio(p.focus_rgb, [10, 9, 8]) >= 4.5
+        assert contrast_ratio(p.on_focus_rgb, p.focus_rgb) >= 4.5
+        for colour in [p.focus_rgb, p.ambient_rgb, p.on_focus_rgb] { out.push_bytes(colour) }
+    }
+    assert std.hash.fnv1a(out) == 0xe44bb81e4f975f57
+}
+
+test "a transparent image falls back to a champagne accent" {
+    let palette = extract_adaptive_palette(blank_image(8, 8, .Rgba))
+    assert palette == extract_adaptive_palette(Image { width: 1, height: 1, channels: .Rgb, pixels: [233, 218, 187] })
+}
+
+test "the blur matches the image crate's fast_blur at sigma 9" {
+    let blurred = blur(test_image(.Noisy, 128, 72, .Rgb))
+    assert std.hash.fnv1a(blurred.pixels()) == 0xc14b8792f8445398
+}
+
+test "SIMD vertical taps match the scalar sums for every row length" {
+    let src = test_pixels(.Noisy, 40, 5, .Rgb)
+    let weights: [f32; 5] = [-0.0625, 0.21, 0.71, 0.2, -0.0575]
+    for len in 1..=60u64 {
+        let simd = Vec.filled(len, 0.0f32)
+        let scalar = Vec.filled(len, 0.0f32)
+        sum_rows(src, 120, weights, mut simd.view_of_mut())
+        sum_rows_scalar(src, 120, weights, 0, mut scalar.view_of_mut())
+        for i in 0..len { assert simd[i].to_bits() == scalar[i].to_bits() }
+    }
+}
+
+priv fn refused(width: u32, height: u32, len: u64) -> bool {
+    (try { Image.new(width, height, .Rgb, Vec.filled(len, 0u8))? }).is_err()
+}
+
+test "images refuse bad sizes and lengths" {
+    assert !refused(2, 3, 18)
+    assert refused(2, 3, 17) && refused(0, 3, 0) && refused(3, 0, 0) && refused(4097, 1, 12_291)
+}
+
+test "cache keys match the Rust crate" {
+    let tmdb = "https://image.tmdb.org/t/p/w1280/a.jpg"
+    let anilist = "https://s4.anilist.co/b.png"
+    assert artwork_cache_key(.Backdrop, tmdb) == "4fa2353bac176efac82d6dd202070c771383a3f2a7fd3753fab9818620d3f760"
+    assert artwork_cache_key(.Backdrop, "https://IMAGE.tmdb.org./t/p/w1280/a.jpg") == "a64a5cbf45c396dbf93a753f8f0f6dffabccb38944fd1f641d28424576310e93"
+    assert artwork_cache_key(.Backdrop, anilist) == "8335efe1e4d4249289526ac40a3492c595357d8cd949e8540229de346ce888e2"
+    assert artwork_cache_key(.Landscape, anilist) == "c42c19e0d75cfe66002f8575057f7ca886315477f1e9915829b2f84eb681e592"
+    assert artwork_cache_key(.Poster, anilist) == "7e0f034f4246414bcc299bfc6463843702ab5e7476492a4ab88b29d58d012f8f"
+    assert artwork_cache_key(.Backdrop, "not a url") == "62a4592668623debbc40ed334be463319543da67cf27df15124830bc4f66f2ef"
+}
+
+test "variants round-trip through their names" {
+    for variant in [ArtworkVariant.Poster, ArtworkVariant.Landscape, ArtworkVariant.Backdrop, ArtworkVariant.Clearlogo] {
+        assert ArtworkVariant.parse(variant.as_str()) == .Some(variant)
+        assert variant.is_opaque() == (variant != .Clearlogo)
+    }
+    assert ArtworkVariant.parse("Poster") == .None
+}
+
+test "cache file names" {
+    let key = artwork_cache_key(.Poster, "x")
+    let path = artwork_cache_path("/data", .Poster, key)
+    assert path == "/data/artwork/poster/$key.webp"
+    assert etc2_cache_path(path) == "/data/artwork/poster/$key.etc2"
+    assert hash_of_filename("$key.webp") == .Some(key.clone())
+    assert hash_of_filename("$key.etc2") == .None
+    assert hash_of_filename("../${key[..61]}.webp") == .None
+    assert hash_of_filename("é${key[..62]}.webp") == .None
+    assert hash_of_filename("") == .None
+}
+
+test "content types come from the first bytes" {
+    assert sniff_content_type(b"\xff\xd8\xff") == "image/jpeg"
+    assert sniff_content_type(b"RIFF\x00\x00\x00\x00WEBP") == "image/webp"
+    assert sniff_content_type(b"RIFF\x00\x00\x00\x00WEB") == "application/octet-stream"
+    assert sniff_content_type(b"\x89PNG\r\n\x1a\n") == "image/png"
+    assert sniff_content_type(b"") == "application/octet-stream"
+}

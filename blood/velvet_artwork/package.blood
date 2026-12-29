@@ -2,4 +2,5 @@ Package {
     name: "velvet.artwork"
     version: "0.6.0"
     caps: []
+    test_caps: [.Scheduler]
 }

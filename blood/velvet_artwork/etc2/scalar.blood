@@ -1,5 +1,5 @@
-/// The scalar reference encoder. It keeps Blood's checked arithmetic, so every run also shows
-/// that no intermediate overflows, and it is the only path for partly out-of-bounds tiles.
+/// The scalar reference encoder: every candidate scored in turn, with checked arithmetic. It is
+/// also the only path for partly out-of-bounds tiles.
 namespace velvet.artwork
 
 /// A tile's row-major RGB bytes. Bit `y * 4 + x` of `mask` marks an in-bounds pixel.
@@ -195,13 +195,13 @@ priv fn extend_676(q: [i32; 3]) -> [i32; 3] { [extend_6to8(q[0]), extend_7to8(q[
 /// Quantizes the three corners and measures the plane the decoder will draw.
 priv fn planar_fit(t: ScalarTile, o: [i32; 3], h: [i32; 3], v: [i32; 3]) -> PlanarFit {
     let planar = Planar { o: quant_676(o), h: quant_676(h), v: quant_676(v) }
-    let (o, h, v) = (extend_676(planar.o), extend_676(planar.h), extend_676(planar.v))
+    let (at_o, at_h, at_v) = (extend_676(planar.o), extend_676(planar.h), extend_676(planar.v))
     let err: i32 = 0
     for i in 0..16 {
         if !t.has(i) { continue }
         let (x, y) = ((i % 4).to_i32(), (i / 4).to_i32())
         let plane = [0i32; 3]
-        for c in 0..3 { plane[c] = std.num.clamp(planar_at(o[c], h[c], v[c], x, y), 0, 255) }
+        for c in 0..3 { plane[c] = std.num.clamp(planar_at(at_o[c], at_h[c], at_v[c], x, y), 0, 255) }
         err += weighted_error(t.at(i), plane)
     }
     PlanarFit { planar, err }

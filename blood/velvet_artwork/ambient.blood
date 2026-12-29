@@ -1,0 +1,55 @@
+/// The blurred, darkened canvas behind composed backdrops.
+namespace velvet.artwork
+
+/// Luma ceiling of the canvas, so pale art never reads as a neutral grey band.
+priv const AMBIENT_MAX_LUMA: f32 = 15.0
+priv const AMBIENT_BRIGHTNESS: f32 = 0.31
+/// Warm Mineral Obsidian, and how far the canvas leans toward it.
+priv const OBSIDIAN: [f32; 3] = [10.0, 9.0, 8.0]
+priv const OBSIDIAN_BIAS: f32 = 0.35
+
+/// Darkens an RGB image, caps its luma and leans it toward [[OBSIDIAN]].
+priv fn tint(mut img: Image) {
+    for i in 0..img.pixels.len() / 3 {
+        let at = i * 3
+        let (r, g, b) = (img.pixels[at].to_f32(), img.pixels[at + 1].to_f32(), img.pixels[at + 2].to_f32())
+        let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b
+        let scale = if luma * AMBIENT_BRIGHTNESS > AMBIENT_MAX_LUMA { AMBIENT_MAX_LUMA / luma } else { AMBIENT_BRIGHTNESS }
+        for c in 0..3 {
+            let dark = img.pixels[at + c].to_f32() * scale
+            img.pixels[at + c] = std.f32.clamp((dark + (OBSIDIAN[c] - dark) * OBSIDIAN_BIAS).round(), 0.0, 255.0).to_u8()
+        }
+    }
+}
+
+/// Three box blurs of radius 9: the usual approximation of a Gaussian with a sigma of 9.
+priv const BLUR_RADIUS: u64 = 9
+priv const BLUR_PASSES: u32 = 3
+
+priv fn blur(img: Image) -> Image {
+    let (width, height, channels) = (img.width.to_u64(), img.height.to_u64(), img.channels.count())
+    let from = img.clone()
+    let to = blank_image(img.width, img.height, img.channels)
+    for _ in 0..BLUR_PASSES {
+        for y in 0..height {
+            for c in 0..channels { box_blur(from.pixels, y * width * channels + c, channels, width, mut to.pixels.view_of_mut()) }
+        }
+        for x in 0..width * channels { box_blur(to.pixels, x, width * channels, height, mut from.pixels.view_of_mut()) }
+    }
+    from
+}
+
+/// Averages `2 * BLUR_RADIUS + 1` neighbours of each of `count` samples, `step` bytes apart from
+/// `at` on. Samples past either end repeat the edge.
+priv fn box_blur(src: [u8], at: u64, step: u64, count: u64, mut dst: [u8]) {
+    let last = count - 1
+    let sum = src[at].to_u32() * (BLUR_RADIUS + 1).to_u32()
+    for i in 1..=BLUR_RADIUS { sum += src[at + std.num.min(i, last) * step].to_u32() }
+    let weight = 1.0 / (2 * BLUR_RADIUS + 1).to_f32()
+    for i in 0..count {
+        dst[at + i * step] = (sum.to_f32() * weight).round().to_u8()
+        let next = src[at + std.num.min(i + BLUR_RADIUS + 1, last) * step].to_u32()
+        let previous = src[at + (if i > BLUR_RADIUS { i - BLUR_RADIUS } else { 0 }) * step].to_u32()
+        sum = sum + next - previous
+    }
+}

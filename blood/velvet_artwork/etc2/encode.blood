@@ -9,6 +9,7 @@ priv const JOB_BLOCKS: u64 = 48
 priv const PARALLEL_BLOCKS: u64 = 192
 
 /// One level's pixels.
+@derive(Copy)
 priv struct Raster { priv rgb: [u8], priv width: u64, priv height: u64 }
 
 /// Encodes blocks `first..first + out.len() / 8` of a level, in row-major order.
@@ -88,7 +89,7 @@ priv fn encode_payload(plan: Plan, first: u64, mut out: [u8], tuning: Etc2Tuning
 }
 
 /// Checks the input and lays out the header and a zeroed payload.
-priv fn start_container(rgb: [u8], width: u32, height: u32, levels: u8) -> Vec<u8> fails { Etc2Error } {
+priv fn start_container(rgb: [u8], width: u32, height: u32, levels: u8) -> Vec<u8> fails { ImageError } {
     let .Some(payload) = etc2_payload_len(width, height, levels) else { fail .BadDimensions { width, height } }
     let expected = width.to_u64() * height.to_u64() * 3
     if rgb.len() != expected { fail .LengthMismatch { expected, actual: rgb.len() } }
@@ -105,7 +106,7 @@ priv fn start_container(rgb: [u8], width: u32, height: u32, levels: u8) -> Vec<u
 }
 
 /// Encodes one RGB8 level to packed ETC2 blocks.
-pub fn encode_level(rgb: [u8], width: u32, height: u32) -> Vec<u8> fails { Etc2Error } {
+pub fn encode_level(rgb: [u8], width: u32, height: u32) -> Vec<u8> fails { ImageError } {
     let container = build_container(rgb, width, height, false)?
     container.consume(ETC2_HEADER_BYTES)
     container
@@ -113,7 +114,7 @@ pub fn encode_level(rgb: [u8], width: u32, height: u32) -> Vec<u8> fails { Etc2E
 
 /// A complete container for an RGB8 image, with the full mip chain unless `mipmaps` is `false`
 /// (backdrops, which are drawn 1:1).
-pub fn build_container(rgb: [u8], width: u32, height: u32, mipmaps: bool) -> Vec<u8> fails { Etc2Error } {
+pub fn build_container(rgb: [u8], width: u32, height: u32, mipmaps: bool) -> Vec<u8> fails { ImageError } {
     let stats = Etc2Stats {}
     build_container_tuned(rgb, width, height, mipmaps, Etc2Tuning.DEFAULT, mut stats)?
 }
@@ -121,7 +122,7 @@ pub fn build_container(rgb: [u8], width: u32, height: u32, mipmaps: bool) -> Vec
 /// [[build_container]] with explicit thresholds, adding its work to `stats`.
 pub fn build_container_tuned(
     rgb: [u8], width: u32, height: u32, mipmaps: bool, tuning: Etc2Tuning, mut stats: Etc2Stats,
-) -> Vec<u8> fails { Etc2Error } {
+) -> Vec<u8> fails { ImageError } {
     let levels = etc2_level_count(width, height, mipmaps)
     let out = start_container(rgb, width, height, levels)?
     let plan = plan_levels(rgb, width, height, levels, tuning)
@@ -132,7 +133,7 @@ pub fn build_container_tuned(
 /// [[build_container_tuned]] spread over the caller's task pool, with the same bytes and stats.
 pub fn build_container_parallel(
     rgb: [u8], width: u32, height: u32, mipmaps: bool, tuning: Etc2Tuning, mut stats: Etc2Stats,
-) -> Vec<u8> needs { std.tasks.Tasks } fails { Etc2Error } {
+) -> Vec<u8> needs { std.tasks.Tasks } fails { ImageError } {
     let levels = etc2_level_count(width, height, mipmaps)
     let out = start_container(rgb, width, height, levels)?
     let plan = plan_levels(rgb, width, height, levels, tuning)
@@ -155,6 +156,6 @@ pub fn build_container_parallel(
 }
 
 priv fn plan_levels(rgb: [u8], width: u32, height: u32, levels: u8, tuning: Etc2Tuning) -> Plan {
-    let (width, height) = (width.to_u64(), height.to_u64())
-    Plan { rgb, width, height, mips: build_mips(rgb, width, height, levels.to_u64() - 1, tuning.force_scalar) }
+    let (w, h) = (width.to_u64(), height.to_u64())
+    Plan { rgb, width: w, height: h, mips: build_mips(rgb, w, h, levels.to_u64() - 1, tuning.force_scalar) }
 }

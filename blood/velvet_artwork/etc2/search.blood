@@ -37,8 +37,8 @@ priv trait SearchTile {
 @inline(always)
 @overflow(wrap)
 priv fn weighted_error(a: [i32; 3], b: [i32; 3]) -> i32 {
-    let (r, g, b) = (a[0] - b[0], a[1] - b[1], a[2] - b[2])
-    W_R * r * r + W_G * g * g + W_B * b * b
+    let (dr, dg, db) = (a[0] - b[0], a[1] - b[1], a[2] - b[2])
+    W_R * dr * dr + W_G * dg * dg + W_B * db * db
 }
 
 @inline(always)
@@ -73,11 +73,11 @@ priv fn subblock_bits(fit: PairFit, flip: bool) -> u64 {
 @inline(always)
 @overflow(wrap)
 priv fn clearer_flip(across: [[i32; 3]; 2], down: [[i32; 3]; 2], margin_pct: u32) -> Option<bool> {
-    let across = weighted_error(across[0], across[1]).to_i64()
-    let down = weighted_error(down[0], down[1]).to_i64()
+    let gap_across = weighted_error(across[0], across[1]).to_i64()
+    let gap_down = weighted_error(down[0], down[1]).to_i64()
     let scale = 100 + margin_pct.to_i64()
-    if across * 100 > down * scale { .Some(false) }
-    else if down * 100 > across * scale { .Some(true) }
+    if gap_across * 100 > gap_down * scale { .Some(false) }
+    else if gap_down * 100 > gap_across * scale { .Some(true) }
     else { .None }
 }
 

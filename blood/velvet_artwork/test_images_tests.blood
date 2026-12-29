@@ -1,0 +1,35 @@
+/// Synthetic images shared by the tests. The golden values next to them come from the Rust crate
+/// running on the same pixels.
+namespace velvet.artwork
+
+/// `Noisy` has no structure at all; `Smooth` mixes gradients with hard wrap-around edges.
+@derive(Copy, Eq, Show)
+pub enum Pattern { Noisy, Smooth }
+
+@overflow(wrap)
+pub fn Pattern.at(p: Pattern, x: u32, y: u32) -> [u8; 4] {
+    match p {
+        .Noisy => {
+            let n = 0x85eb_ca6b * x ^ 0x9e37_79b9 * y
+            [n.to_u8(), (n >> 13).to_u8(), (n >> 24).to_u8(), (n >> 5).to_u8()]
+        }
+        .Smooth => [
+            ((x * 3 + y) / 4).to_u8(), ((x + y * 2) / 5 + 40).to_u8(), (200 - x / 3).to_u8(), (x * y / 16 | 128).to_u8(),
+        ]
+    }
+}
+
+pub fn test_pixels(p: Pattern, width: u32, height: u32, channels: Channels) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for y in 0..height {
+        for x in 0..width {
+            let pixel = p.at(x, y)
+            for c in 0..channels.count() { out.push(pixel[c]) }
+        }
+    }
+    out
+}
+
+pub fn test_image(p: Pattern, width: u32, height: u32, channels: Channels) -> Image {
+    Image { width, height, channels, pixels: test_pixels(p, width, height, channels) }
+}

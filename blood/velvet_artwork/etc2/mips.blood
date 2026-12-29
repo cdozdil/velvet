@@ -82,6 +82,7 @@ priv fn halve_row(top: [u8], bottom: [u8], mut dst: [u8]) -> u64 {
 
 /// Bytes `at..at + 16` and `at + 12..at + 28`: four pixels from the start of each half.
 @inline(always)
+@overflow(wrap)
 priv fn load_halves(row: [u8], at: u64) -> simd<u8, 32> {
     let raw = [0u8; 32]
     std.simd.u8x16.load(row, at).store(mut raw, 0)

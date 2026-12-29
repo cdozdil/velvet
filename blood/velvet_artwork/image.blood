@@ -1,0 +1,79 @@
+/// Packed 8-bit images, the input and output of the artwork pipeline.
+namespace velvet.artwork
+
+@derive(Copy, Eq, Show)
+pub enum Channels { Rgb, Rgba }
+
+/// Bytes per pixel.
+pub fn Channels.count(c: Channels) -> u64 { match c { .Rgb => 3, .Rgba => 4 } }
+
+/// `width * height` packed pixels. Only [[Image.new]] builds one from outside bytes, so the
+/// length always matches and pixel access cannot run past the end.
+pub struct Image {
+    priv width: u32
+    priv height: u32
+    priv channels: Channels
+    priv pixels: Vec<u8>
+}
+
+/// Why bytes are not a usable image.
+@derive(Copy, Eq, Show)
+pub enum ImageError {
+    /// A side is zero or above [[MAX_ARTWORK_DIMENSION]].
+    BadDimensions { width: u32, height: u32 }
+    /// The buffer is not `width * height` pixels.
+    LengthMismatch { expected: u64, actual: u64 }
+}
+
+pub fn Image.new(width: u32, height: u32, channels: Channels, move pixels: Vec<u8>) -> Image fails { ImageError } {
+    if !dimensions_ok(width, height) { fail .BadDimensions { width, height } }
+    let expected = width.to_u64() * height.to_u64() * channels.count()
+    if pixels.len() != expected { fail .LengthMismatch { expected, actual: pixels.len() } }
+    Image { width, height, channels, pixels }
+}
+
+/// An all-zero image. The sides come from the pipeline's own arithmetic.
+priv fn blank_image(width: u32, height: u32, channels: Channels) -> Image {
+    Image { width, height, channels, pixels: Vec.filled(width.to_u64() * height.to_u64() * channels.count(), 0u8) }
+}
+
+pub fn Image.width(img: Image) -> u32 { img.width }
+
+pub fn Image.height(img: Image) -> u32 { img.height }
+
+pub fn Image.channels(img: Image) -> Channels { img.channels }
+
+pub fn Image.pixels(img: Image) -> [u8] { img.pixels }
+
+/// Width over height.
+pub fn Image.aspect(img: Image) -> f32 { img.width.to_f32() / img.height.to_f32() }
+
+/// Drops the alpha channel, if there is one.
+priv fn into_rgb(move img: Image) -> Image {
+    if img.channels is .Rgb { return img }
+    let out = blank_image(img.width, img.height, .Rgb)
+    for i in 0..out.pixels.len() / 3 {
+        for c in 0..3 { out.pixels[i * 3 + c] = img.pixels[i * 4 + c] }
+    }
+    out
+}
+
+/// The `width x height` pixels at `(x, y)`.
+priv fn crop(img: Image, x: u32, y: u32, width: u32, height: u32) -> Image {
+    let out = blank_image(width, height, img.channels)
+    let c = img.channels.count()
+    let row_len = width.to_u64() * c
+    for row in 0..height.to_u64() {
+        let from = ((y.to_u64() + row) * img.width.to_u64() + x.to_u64()) * c
+        std.slice.copy_bytes(mut out.pixels.slice_mut(row * row_len, (row + 1) * row_len), img.pixels.view_of()[from..from + row_len])
+    }
+    out
+}
+
+/// Encodes an RGB image. Alpha is dropped, since ETC2 RGB8 has none.
+pub fn build_container_image(img: Image, mipmaps: bool) -> Vec<u8> fails { ImageError } {
+    match img.channels {
+        .Rgb => build_container(img.pixels, img.width, img.height, mipmaps)?
+        .Rgba => build_container(into_rgb(img.clone()).pixels, img.width, img.height, mipmaps)?
+    }
+}

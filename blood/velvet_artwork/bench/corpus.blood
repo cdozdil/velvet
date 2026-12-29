@@ -120,9 +120,9 @@ priv fn fractal_noise(x: i32, y: i32, cell: i32, octaves: u32, seed: u32) -> i32
     sum / weights
 }
 
-/// `a` to `b` as `t` goes from 0 to 256.
-priv fn mix(a: [i32; 3], b: [i32; 3], t: i32) -> [i32; 3] {
-    let t = std.num.clamp(t, 0, 256)
+/// `a` to `b` as `amount` goes from 0 to 256.
+priv fn mix(a: [i32; 3], b: [i32; 3], amount: i32) -> [i32; 3] {
+    let t = std.num.clamp(amount, 0, 256)
     let out = [0i32; 3]
     for c in 0..3 { out[c] = (a[c] * (256 - t) + b[c] * t) >> 8 }
     out

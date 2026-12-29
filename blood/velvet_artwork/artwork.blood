@@ -1,3 +1,198 @@
+/// Artwork variants: their sizes, framing and cache keys.
 namespace velvet.artwork
 
 pub const ARTWORK_VERSION: u32 = 1u32
+
+@derive(Copy, Eq, Show)
+pub enum ArtworkVariant { Poster, Landscape, Backdrop, Clearlogo }
+
+pub fn ArtworkVariant.as_str(v: ArtworkVariant) -> str {
+    match v { .Poster => "poster", .Landscape => "landscape", .Backdrop => "backdrop", .Clearlogo => "clearlogo" }
+}
+
+pub fn ArtworkVariant.parse(raw: str) -> Option<ArtworkVariant> {
+    match raw {
+        "poster" => .Some(.Poster)
+        "landscape" => .Some(.Landscape)
+        "backdrop" => .Some(.Backdrop)
+        "clearlogo" => .Some(.Clearlogo)
+        _ => .None
+    }
+}
+
+pub fn ArtworkVariant.target_size(v: ArtworkVariant) -> (u32, u32) {
+    match v { .Poster => (300, 450), .Landscape => (640, 360), .Backdrop => (1280, 720), .Clearlogo => (720, 240) }
+}
+
+/// Clearlogos need alpha; every other variant is a full-bleed opaque frame.
+pub fn ArtworkVariant.is_opaque(v: ArtworkVariant) -> bool { !(v is .Clearlogo) }
+
+/// Backdrops are drawn 1:1, so only the other variants need a mip chain.
+pub fn ArtworkVariant.needs_mipmaps(v: ArtworkVariant) -> bool { !(v is .Backdrop) }
+
+/// Sources at or below this aspect ratio (width over height) compose a portrait backdrop.
+pub const BACKDROP_PORTRAIT_MAX_ASPECT: f32 = 1.15
+/// Sources above this aspect ratio compose an ultra-wide banner backdrop.
+pub const BACKDROP_ULTRAWIDE_MIN_ASPECT: f32 = 2.35
+/// Part of the cache key of reframed art, so that files framed by an older build regenerate.
+pub const BACKDROP_FRAMING_VERSION: str = "frame-v3"
+
+/// Portrait covers are scaled past full height, so the upper body fills the hero stage.
+priv const PORTRAIT_OVERSCALE: f32 = 1.12
+/// Landscape crops of portrait art keep this much of the spare height above them: heads, not
+/// chests.
+priv const LANDSCAPE_PORTRAIT_TOP_BIAS: f32 = 0.18
+
+/// Scales and frames `img` for its variant.
+pub fn pre_size(img: Image, variant: ArtworkVariant) -> Image {
+    let (width, height) = variant.target_size()
+    match variant {
+        .Poster => fill(img, width, height)
+        .Landscape => frame_landscape(img, width, height)
+        .Backdrop => frame_backdrop(img, width, height)
+        .Clearlogo => thumbnail(img, width, height)
+    }
+}
+
+/// Fills the frame from the centre, except that portrait art keeps its top (faces).
+priv fn frame_landscape(img: Image, width: u32, height: u32) -> Image {
+    if img.aspect() >= BACKDROP_PORTRAIT_MAX_ASPECT { return fill(img, width, height) }
+    let (w, h) = (img.width.to_f32(), img.height.to_f32())
+    let scale = std.f32.max(width.to_f32() / w, height.to_f32() / h)
+    let sw = std.num.max((w * scale).ceil().to_u32(), width)
+    let sh = std.num.max((h * scale).ceil().to_u32(), height)
+    let y = ((sh - height).to_f32() * LANDSCAPE_PORTRAIT_TOP_BIAS).round().to_u32()
+    window(img, (sw, sh), ((sw - width) / 2, y, width, height), .Lanczos3)
+}
+
+/// How art outside the usual aspect ratios sits on its ambient canvas: at the top, `left` pixels
+/// in, with one soft edge.
+@derive(Copy)
+priv struct BackdropLayout {
+    priv size: (u32, u32)
+    priv left: u32
+    /// Smoothstep widths in pixels; `0` is a hard edge.
+    priv soft_left: f32
+    priv soft_bottom: f32
+    /// The part of the canvas that shows: `(x, y, width, height)`.
+    priv ambient: (u32, u32, u32, u32)
+}
+
+priv fn backdrop_layout(aspect: f32, width: u32, height: u32) -> Option<BackdropLayout> {
+    if aspect > BACKDROP_ULTRAWIDE_MIN_ASPECT {
+        // The whole banner spans the width, so the faces stay inside the hero window.
+        let band = std.num.clamp((width.to_f32() / aspect).round().to_u32(), 1, height)
+        let soft = std.f32.clamp(band.to_f32() * 0.22, 8.0, 72.0)
+        let feathered = soft.ceil().to_u32()
+        let hidden = if band > feathered { band - feathered } else { 0 }
+        return .Some(BackdropLayout {
+            size: (width, band), left: 0, soft_left: 0.0, soft_bottom: soft,
+            ambient: (0, hidden, width, height - hidden),
+        })
+    }
+    if aspect >= BACKDROP_PORTRAIT_MAX_ASPECT { return .None }
+    // A cover, flush right and slightly taller than the frame.
+    let tall = std.num.max((height.to_f32() * PORTRAIT_OVERSCALE).round().to_u32(), 1)
+    let wide = std.num.clamp((tall.to_f32() * aspect).round().to_u32(), 1, width)
+    let soft = std.f32.clamp(wide.to_f32() * 0.16, 16.0, 96.0)
+    let left = width - wide
+    .Some(BackdropLayout {
+        size: (wide, tall), left, soft_left: soft, soft_bottom: 0.0,
+        ambient: (0, 0, left + std.num.min(wide, soft.ceil().to_u32()), height),
+    })
+}
+
+/// Landscape art fills the frame. Banners and covers are composed onto a blurred, darkened
+/// stretch of themselves instead of being cropped through the middle.
+priv fn frame_backdrop(img: Image, width: u32, height: u32) -> Image {
+    let .Some(layout) = backdrop_layout(img.aspect(), width, height) else { return fill(img, width, height) }
+    let (w, h) = layout.size
+    let art = into_rgb(window(img, layout.size, (0, 0, w, std.num.min(h, height)), .Lanczos3))
+    // Blurring a tenth-scale copy turns bright details into a glow, never a streak.
+    let small = into_rgb(resize(img, std.num.max(width / 10, 2), std.num.max(height / 10, 2), .Triangle))
+    let glow = window(blur(small), (width, height), layout.ambient, .Triangle)
+    tint(mut glow)
+    let canvas = blank_image(width, height, .Rgb)
+    paste(mut canvas, glow, layout.ambient.0, layout.ambient.1, 0.0, 0.0)
+    paste(mut canvas, art, layout.left, 0, layout.soft_left, layout.soft_bottom)
+    canvas
+}
+
+/// Opacity `distance` pixels into a soft edge.
+priv fn ramp(distance: f32, width: f32) -> f32 {
+    if width <= 0.0 { return 1.0 }
+    let t = std.f32.clamp(distance / width, 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Draws RGB `art` onto `canvas` at `(left, top)`, clipped, with its left and bottom edges
+/// feathered over that many pixels.
+priv fn paste(mut canvas: Image, art: Image, left: u32, top: u32, soft_left: f32, soft_bottom: f32) {
+    let (x0, y0) = (left.to_u64(), top.to_u64())
+    let (canvas_w, canvas_h) = (canvas.width.to_u64(), canvas.height.to_u64())
+    let art_w = art.width.to_u64()
+    if x0 >= canvas_w || y0 >= canvas_h { return }
+    let across = [ramp(x.to_f32() + 0.5, soft_left) for x in 0..std.num.min(art_w, canvas_w - x0)]
+    for y in 0..std.num.min(art.height.to_u64(), canvas_h - y0) {
+        let down = ramp(art.height.to_f32() - y.to_f32() - 0.5, soft_bottom)
+        for x in 0..across.len() {
+            let alpha = down * across[x]
+            let from = (y * art_w + x) * 3
+            let to = ((y0 + y) * canvas_w + x0 + x) * 3
+            for c in 0..3 {
+                let blended = art.pixels[from + c].to_f32() * alpha + canvas.pixels[to + c].to_f32() * (1.0 - alpha)
+                canvas.pixels[to + c] = blended.round().to_u8()
+            }
+        }
+    }
+}
+
+/// Lowercase SHA-256 cache key of one artwork URL.
+///
+/// Backdrops and landscapes from anywhere but TMDb's 16:9 image CDN carry
+/// [[BACKDROP_FRAMING_VERSION]], so reframing them misses older files. TMDb art, posters and
+/// clearlogos keep their keys.
+pub fn artwork_cache_key(variant: ArtworkVariant, url: str) -> str {
+    std.enc.hex_32(std.crypto.sha256(artwork_cache_key_text(variant, url)))
+}
+
+/// What [[artwork_cache_key]] hashes.
+pub fn artwork_cache_key_text(variant: ArtworkVariant, url: str) -> str {
+    let reframed = (variant is .Backdrop | .Landscape) && !is_tmdb_image_url(url)
+    if reframed { "$url#velvet-${variant.as_str()}-$BACKDROP_FRAMING_VERSION" } else { url.clone() }
+}
+
+priv fn is_tmdb_image_url(url: str) -> bool {
+    let parsed = std.url.parse(url) catch { std.Malformed { .. } => return false }
+    let end = parsed.host.len()
+    while end > 0 && parsed.host.byte(end - 1) == '.' { end -= 1 }
+    std.text.eq_ignore_ascii_case(parsed.host[..end], "image.tmdb.org")
+}
+
+/// Cache file of a key, under `data_dir`. Every cached file is named `.webp`, whatever it holds;
+/// see [[sniff_content_type]].
+pub fn artwork_cache_path(data_dir: str, variant: ArtworkVariant, key: str) -> str {
+    std.path.join(std.path.join(std.path.join(data_dir, "artwork"), variant.as_str()), "$key.webp")
+}
+
+/// The `.etc2` file next to a cache file.
+pub fn etc2_cache_path(cache_path: str) -> str {
+    std.path.with_extension(cache_path, "etc2") ?? "$cache_path.etc2"
+}
+
+/// The key in a `{sha256}.webp` file name, or `.None` for any other name, which keeps request
+/// paths inside the cache directory.
+pub fn hash_of_filename(name: str) -> Option<str> {
+    if name.len() != 69 || !name.ends_with(".webp") { return .None }
+    let bytes = std.bytes.of_str(name)
+    for i in 0..64 { if std.enc.hex_nibble(bytes[i]).is_none() { return .None } }
+    .Some(name[..64].clone())
+}
+
+/// MIME type of a cached file, from its first bytes.
+pub fn sniff_content_type(bytes: [u8]) -> str {
+    if bytes.starts_with(b"\xff\xd8") { "image/jpeg" }
+        else if bytes.len() >= 12 && bytes[0..4].eq(b"RIFF") && bytes[8..12].eq(b"WEBP") { "image/webp" }
+        else if bytes.starts_with(b"\x89PNG\r\n\x1a\n") { "image/png" }
+        else { "application/octet-stream" }
+}

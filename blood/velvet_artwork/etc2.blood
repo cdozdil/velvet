@@ -123,15 +123,6 @@ pub struct Etc2Header {
     pub payload_len: u32
 }
 
-/// Why an image could not be encoded.
-@derive(Copy, Eq, Show)
-pub enum Etc2Error {
-    /// A side is zero or above [[MAX_ARTWORK_DIMENSION]].
-    BadDimensions { width: u32, height: u32 }
-    /// The RGB buffer is not `width * height * 3` bytes.
-    LengthMismatch { expected: u64, actual: u64 }
-}
-
 /// Whether both sides are in `1..=MAX_ARTWORK_DIMENSION`.
 @inline
 priv fn dimensions_ok(width: u32, height: u32) -> bool {

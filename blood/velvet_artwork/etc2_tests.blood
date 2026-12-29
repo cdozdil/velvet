@@ -1,0 +1,197 @@
+namespace velvet.artwork
+
+/// Width, height, then the FNV-1a of the container and of its decoded first level: with the
+/// default tuning, then with the legacy one. Noisy pixels first, then smooth.
+priv const CONTAINER_GOLDEN: [[u64; 6]; 18] = [
+    [1, 1, 0x9479c2aadf075a7b, 0xd94d12186c0f2fb7, 0x9479c2aadf075a7b, 0xd94d12186c0f2fb7],
+    [3, 2, 0x39c61f73f69d641c, 0xece43eba95516a03, 0xbd95dbf266c3cb57, 0x993aa5abe1acd53b],
+    [4, 4, 0x202e8e269004ace5, 0x07ae176ca7e2c257, 0x0aa47bf9bdfa084b, 0x07ae176ca7e2c257],
+    [5, 3, 0x542076a4a89f4fa1, 0xe51089f62510509f, 0xaaef93dc75e78326, 0xe63779fdbe90a316],
+    [6, 6, 0xf17542bacd265366, 0x6a735348555813e0, 0x2874ee56c74f5a15, 0x0cc7f90147245cb1],
+    [7, 9, 0x2cd410a724be26c1, 0x821d1273b78ab5bd, 0x1df4778ed6e70167, 0x35fb9f4406a9ce99],
+    [33, 18, 0x0d22fca3906bae24, 0x5426fc00f374fdc7, 0x88f2fbf26fb743ce, 0x57bf45109987687a],
+    [97, 61, 0x3a367f003b9b6324, 0x46965447fa22695c, 0x6f196da68cb5f8af, 0xc0f36a1574c60fb6],
+    [230, 325, 0x36f4ac326d89e161, 0x87001d88d1978105, 0x7e12d0a88af935c1, 0x26b9b695c8397caf],
+    [1, 1, 0xae702be0d5dd493f, 0xd99e5f186c5409b6, 0xae702be0d5dd493f, 0xd99e5f186c5409b6],
+    [3, 2, 0x5097f03fb7056f2f, 0xd3a0250f8b3fe5d7, 0x5097f03fb7056f2f, 0xd3a0250f8b3fe5d7],
+    [4, 4, 0x18bf0a844b806a65, 0xfabb8d13fc55df75, 0xda1bd9d787dd7925, 0xfabb8d13fc55df75],
+    [5, 3, 0xda5424e3e2bddfbb, 0x6ee8f62a3cf1e2c6, 0xb86eab31f87d1998, 0x93d36eaf41b42cdc],
+    [6, 6, 0x73a84ba9c30f7b90, 0x06be046e892b362d, 0xa73c5c527434a640, 0xab841bc240b71ee8],
+    [7, 9, 0xc7b0a2867b7cacfc, 0x91f4ebdb57dd509f, 0x0fda7534a98a8998, 0x219469bf4fece1a8],
+    [33, 18, 0x00dc3fbcdcf82d2d, 0xda12a4ba7182daf8, 0x3b0985572b58665b, 0xfbd0dd89b7b04039],
+    [97, 61, 0x62a35e049259b9c9, 0xbd0547c06f989686, 0xea904c6fa5468412, 0x7239cb956a6beb02],
+    [230, 325, 0x93b3e9c79ab8824b, 0x11054c83b3b754df, 0x1c9d8ea022bac8de, 0x391705d8abad9c45],
+]
+
+priv fn encoded(rgb: [u8], width: u32, height: u32, tuning: Etc2Tuning, mut stats: Etc2Stats) -> Vec<u8> {
+    build_container_tuned(rgb, width, height, true, tuning, mut stats) ?? []
+}
+
+test "containers match the Rust encoder byte for byte, SIMD and scalar" {
+    for case in 0..18 {
+        let golden = CONTAINER_GOLDEN[case]
+        let (width, height) = (golden[0].to_u32(), golden[1].to_u32())
+        let rgb = test_pixels(if case < 9 { .Noisy } else { .Smooth }, width, height, .Rgb)
+        for t in 0..4 {
+            let tuning = if t < 2 { Etc2Tuning.DEFAULT } else { Etc2Tuning.LEGACY }
+            tuning.force_scalar = t % 2 == 1
+            let stats = Etc2Stats {}
+            let container = encoded(rgb, width, height, tuning, mut stats)
+            assert std.hash.fnv1a(container) == golden[2 + t / 2 * 2]
+            let decoded = decode_level(container_level(container, 0) ?? container[0..0], width, height) ?? []
+            assert std.hash.fnv1a(decoded) == golden[3 + t / 2 * 2]
+        }
+    }
+}
+
+/// A tile from one of six archetypes: flat, noise, gradient, two colours, near black, near white.
+priv fn archetype(kind: u64, mut t: std.Tape) -> [u8; 48] {
+    let out = [0u8; 48]
+    let base = [t.pick(256).to_i32(), t.pick(256).to_i32(), t.pick(256).to_i32()]
+    let other = [t.pick(256).to_i32(), t.pick(256).to_i32(), t.pick(256).to_i32()]
+    let spread = 1 + t.pick(48)
+    for i in 0..16 {
+        let (x, y) = ((i % 4).to_i32(), (i / 4).to_i32())
+        let grain = t.pick(spread).to_i32()
+        let pick_other = t.pick(2) == 1
+        for c in 0..3 {
+            let v = match kind {
+                0 => base[c] + grain
+                1 => t.pick(256).to_i32()
+                2 => base[c] + x * (other[c] - base[c]) / 4 + y * 9 + grain / 8
+                3 => (if pick_other { other[c] } else { base[c] }) + grain / 4
+                4 => grain / 2 + t.pick(6).to_i32()
+                _ => 255 - grain / 2 - t.pick(6).to_i32()
+            }
+            out[i * 3 + c] = clamp_u8(v)
+        }
+    }
+    out
+}
+
+test "SIMD tiles match the scalar reference across archetypes and tunings" (seed: u64, mut t: std.Tape) {
+    for round in 0..300u64 {
+        let rgb = archetype(round % 6, mut t)
+        let tuning = if t.pick(2) == 0 { Etc2Tuning.DEFAULT } else { Etc2Tuning.LEGACY }
+        // Reach every branch of the search, whatever the tile.
+        if t.pick(3) == 0 {
+            tuning.planar_exit = -1
+            tuning.narrow_tier = t.pick(2).to_i64() * 1_000_000
+            tuning.th_trigger = t.pick(2).to_i64() * 1_000_000
+        }
+        let (simd_stats, scalar_stats) = (Etc2Stats {}, Etc2Stats {})
+        let simd = encoded(rgb, 4, 4, tuning, mut simd_stats)
+        tuning.force_scalar = true
+        let scalar = encoded(rgb, 4, 4, tuning, mut scalar_stats)
+        assert simd.eq(scalar)
+        assert simd_stats == scalar_stats
+    }
+}
+
+test "SIMD plane fits match the scalar reference" (seed: u64, mut t: std.Tape) {
+    for round in 0..200u64 {
+        let tile = ScalarTile { rgb: archetype(round % 6, mut t), mask: FULL_MASK }
+        let padded = [0u8; 64]
+        for i in 0..48 { padded[i / 12 * 16 + i % 12] = tile.rgb[i] }
+        let simd = fit_tile(load_tile(padded, 0, 16))
+        let scalar = fit_plane_full(tile)
+        assert simd.err == scalar.err
+        assert pack_planar(corners(simd)) == pack_planar(scalar.planar)
+    }
+}
+
+test "SIMD mip rows match the scalar box filter for every width" {
+    for width in 1..=70u64 {
+        for height in 1..=3u64 {
+            let rgb = test_pixels(.Noisy, width.to_u32(), height.to_u32(), .Rgb)
+            assert halve(rgb, width, height, false).rgb.eq(halve(rgb, width, height, true).rgb)
+        }
+    }
+}
+
+test "parallel encoding gives the sequential bytes and work counts" {
+    let rgb = test_pixels(.Smooth, 230, 325, .Rgb)
+    let (one, many) = (Etc2Stats {}, Etc2Stats {})
+    let sequential = encoded(rgb, 230, 325, Etc2Tuning.DEFAULT, mut one)
+    provide { std.tasks.PoolTasks } {
+        let parallel = build_container_parallel(rgb, 230, 325, true, Etc2Tuning.DEFAULT, mut many) ?? []
+        assert parallel.eq(sequential)
+    }
+    assert one == many
+}
+
+@overflow(wrap)
+priv fn next_block(b: u64) -> u64 { (b * 0xD6E8_FEB8_6659_FD93).rotate_left(23) ^ 0x55 }
+
+test "the decoder matches the Rust one on 100000 arbitrary blocks" {
+    let hash = std.hash.Fnv64.new()
+    let bits: u64 = 0x0123_4567_89ab_cdef
+    for _ in 0..100_000 {
+        bits = next_block(bits)
+        hash.update(decode_bits(bits))
+    }
+    assert hash.finish() == 0x6bc5b67e7fe0734c
+}
+
+test "level counts and sizes" {
+    assert etc2_level_count(1, 1, true) == 1 && etc2_level_count(300, 450, true) == 9
+    assert etc2_level_count(4096, 1, true) == 13 && etc2_level_count(1280, 720, false) == 1
+    assert etc2_level_bytes(300, 450) == .Some(75 * 113 * 8)
+    assert etc2_level_bytes(0, 4) == .None && etc2_level_bytes(4, 4097) == .None
+    assert etc2_payload_len(4, 4, 3) == .Some(24)
+    assert etc2_payload_len(4, 4, 0) == .None && etc2_payload_len(4, 4, 4) == .None
+    assert etc2_payload_len(0, 0, 1) == .None
+}
+
+test "damaged containers are refused without a trap" {
+    let stats = Etc2Stats {}
+    let good = encoded(test_pixels(.Smooth, 9, 6, .Rgb), 9, 6, Etc2Tuning.DEFAULT, mut stats)
+    assert is_valid_container(good)
+    for len in 0..good.len() { assert !is_valid_container(good[0..len]) }
+    let long = good.clone()
+    long.push(0)
+    assert !is_valid_container(long)
+    // Every header byte matters: any change to one must be caught.
+    for at in 0..ETC2_HEADER_BYTES {
+        for value in 0..256u64 {
+            let bad = good.clone()
+            if bad[at].to_u64() == value { continue }
+            bad[at] = value.to_u8()
+            // Widths 9..=12 and heights 5..=8 have equal sizes at level 0 but not down the chain.
+            if is_valid_container(bad) { assert at == 8 || at == 10 }
+        }
+    }
+    assert container_level(good, 4).is_none() && container_level(good, 255).is_none()
+    assert container_level(good[0..20], 0).is_none()
+}
+
+test "levels refuse wrong lengths and sizes without a trap" {
+    let block = [0u8; 8]
+    assert decode_level(block, 4, 4).is_some()
+    assert decode_level(block, 5, 4).is_none() && decode_level(block[0..7], 4, 4).is_none()
+    assert decode_level(block, 0, 4).is_none() && decode_level(block, 4, 4_000_000_000).is_none()
+}
+
+priv fn refusal(len: u64, width: u32, height: u32) -> Option<ImageError> {
+    (try { build_container(Vec.filled(len, 0u8), width, height, true)? }).err()
+}
+
+test "encoding refuses bad sizes and lengths" {
+    assert refusal(48, 4, 4) == .None
+    assert refusal(47, 4, 4) == .Some(.LengthMismatch { expected: 48, actual: 47 })
+    assert refusal(0, 0, 4) == .Some(.BadDimensions { width: 0, height: 4 })
+    assert refusal(0, 4, 0) == .Some(.BadDimensions { width: 4, height: 0 })
+    assert refusal(3, 4097, 1) == .Some(.BadDimensions { width: 4097, height: 1 })
+}
+
+test "every level of a chain decodes" {
+    let stats = Etc2Stats {}
+    let container = encoded(test_pixels(.Smooth, 97, 61, .Rgb), 97, 61, Etc2Tuning.DEFAULT, mut stats)
+    let .Some(header) = parse_container_header(container) else { assert false; return }
+    assert header.levels == 7 && header.width == 97 && header.height == 61
+    for level in 0..header.levels {
+        let (w, h) = (mip_side(97, level.to_u32()), mip_side(61, level.to_u32()))
+        let bytes = container_level(container, level) ?? container[0..0]
+        assert decode_level(bytes, w, h).is_some()
+    }
+}

@@ -30,7 +30,7 @@ priv fn load_tile(rgb: [u8], at: u64, stride: u64) -> TileRows {
 @derive(Copy)
 priv struct PlaneFit { priv oh: simd<i32, 8>, priv v: simd<i32, 8>, priv err: i32 }
 
-priv fn PlaneFit.planar(p: PlaneFit) -> Planar {
+priv fn corners(p: PlaneFit) -> Planar {
     let (oh, v) = (p.oh.to_array(), p.v.to_array())
     Planar { o: [oh[0], oh[2], oh[4]], h: [oh[1], oh[3], oh[5]], v: [v[0], v[2], v[4]] }
 }
@@ -39,9 +39,9 @@ priv fn PlaneFit.planar(p: PlaneFit) -> Planar {
 @inline(always)
 @overflow(wrap)
 priv fn quantize_corners(n: simd<i32, 8>) -> simd<i32, 8> {
-    let n = std.simd.i32x8.min(std.simd.i32x8.max(n + splat32(40), splat32(0)), splat32(20_400))
-    // Exact `n / 80` for `0..=20_400`, then exact `(t * levels + 128) / 255`.
-    let colour = mul_small(n, splat32(26_215)) >> splat32(21)
+    let rounded = std.simd.i32x8.min(std.simd.i32x8.max(n + splat32(40), splat32(0)), splat32(20_400))
+    // Exact `rounded / 80` for `0..=20_400`, then exact `(t * levels + 128) / 255`.
+    let colour = mul_small(rounded, splat32(26_215)) >> splat32(21)
     let t = mul_small(colour, std.simd.i32x8.from_array([63, 63, 127, 127, 63, 63, 0, 0])) + splat32(128)
     (t + splat32(1) + (t >> splat32(8))) >> splat32(8)
 }
@@ -75,7 +75,6 @@ priv fn column_lanes(a: i16, b: i16, c: i16, d: i16) -> simd<i16, 16> {
 }
 
 /// A tile's rows in 16 bits, with the sums the plane fit and the sub-block means share.
-@derive(Copy)
 priv struct WideRows {
     priv rows: [simd<i16, 16>; 4]
     /// Rows 0 and 1.
@@ -86,7 +85,7 @@ priv struct WideRows {
 
 @inline(always)
 @overflow(wrap)
-priv fn TileRows.widen(t: TileRows) -> WideRows {
+priv fn widen_rows(t: TileRows) -> WideRows {
     let a = std.simd.i16x16.widen_u8(t.rows[0])
     let b = std.simd.i16x16.widen_u8(t.rows[1])
     let c = std.simd.i16x16.widen_u8(t.rows[2])
@@ -98,7 +97,7 @@ priv fn TileRows.widen(t: TileRows) -> WideRows {
 /// Least-squares plane through a full tile, all three channels at once.
 @inline(always)
 @overflow(wrap)
-priv fn WideRows.fit_plane(w: WideRows) -> PlaneFit {
+priv fn fit_plane(w: WideRows) -> PlaneFit {
     // Each corner is a dot product with the pixels. The x weights fall on the column sums and
     // the y weights on the row slope, so no channel needs a loop of its own.
     let slope = (w.rows[3] - w.rows[0]) * splat16(3) + w.rows[2] - w.rows[1]
@@ -126,8 +125,10 @@ priv fn WideRows.fit_plane(w: WideRows) -> PlaneFit {
     PlaneFit { oh, v, err: err.reduce_add() }
 }
 
+@inline(always)
+priv fn fit_tile(t: TileRows) -> PlaneFit { fit_plane(widen_rows(t)) }
+
 /// A full tile for the mode search: row-major channel planes and the shared sums.
-@derive(Copy)
 priv struct SimdTile { priv planes: [simd<u8, 16>; 3], priv top: simd<i16, 16>, priv columns: simd<i16, 16> }
 
 @inline(always)
@@ -361,7 +362,6 @@ priv fn as_i32(v: simd<i16, 16>) -> simd<i32, 8> {
 /// Colours ready for scoring. `err(p, q) = energy(p) - 2 * dot(w * q, p) + energy(q)`, so a
 /// colour is stored as `-2 * w * q` and its energy, and one score is two `madd`s. A lane may
 /// hold a different colour each, or all the same one.
-@derive(Copy)
 priv struct Colours { priv rg: simd<i16, 16>, priv b: simd<i16, 16>, priv energy: simd<i32, 8> }
 
 @inline(always)
@@ -587,10 +587,10 @@ priv fn paint_simd(planes: [simd<u8, 16>; 3], kmeans_iters: u8, limit: i32) -> O
 @inline(always)
 priv fn finish_tile(tile: TileRows, plane: PlaneFit, tuning: Etc2Tuning, mut stats: Etc2Stats) -> u64 {
     // The most common exit, taken before the search needs its channel planes.
-    if plane.err.to_i64() <= tuning.planar_exit * 16 { return pack_planar(plane.planar()) }
-    let wide = tile.widen()
+    if plane.err.to_i64() <= tuning.planar_exit * 16 { return pack_planar(corners(plane)) }
+    let wide = widen_rows(tile)
     let search = SimdTile { planes: tile.planes(), top: wide.top, columns: wide.columns }
-    search_modes(search, plane.err, tuning, mut stats) ?? pack_planar(plane.planar())
+    search_modes(search, plane.err, tuning, mut stats) ?? pack_planar(corners(plane))
 }
 
 /// Tiles fitted together. Whether a plane is good enough is hard to predict, so a batch settles
@@ -605,7 +605,7 @@ priv fn encode_tiles(rgb: [u8], at: u64, stride: u64, mut out: [u8], tuning: Etc
     let done: u64 = 0
     while done < count {
         let batch = std.num.min(count - done, BATCH)
-        for i in 0..batch { fits[i] = load_tile(rgb, at + (done + i) * 12, stride).widen().fit_plane() }
+        for i in 0..batch { fits[i] = fit_tile(load_tile(rgb, at + (done + i) * 12, stride)) }
         for i in 0..batch {
             let tile = load_tile(rgb, at + (done + i) * 12, stride)
             std.bytes.store_u64_be_slice(mut out, (done + i) * 8, finish_tile(tile, fits[i], tuning, mut stats))
