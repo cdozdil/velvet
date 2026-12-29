@@ -1,0 +1,173 @@
+/// Engines, components and guest calls.
+///
+/// A guest call is a loop that this side drives: [[Call.step]] runs the guest for a slice of time
+/// and says what it needs next. Nothing calls back, so policy (which hosts a plugin may reach, which
+/// credential goes where, when a call has taken too long) is ordinary code between two steps.
+///
+/// ```
+/// while true {
+///     match call.step(50)? {
+///         .Done(result) => return result
+///         .NeedHttp(request) => call.respond(answer(request))?
+///         .Yielded => if past_deadline() { fail .Timeout }
+///     }
+/// }
+/// ```
+namespace velvet.native.wasm
+
+@derive(Eq, Show)
+pub enum Error {
+    /// The bytes are not a component Wasmtime accepts.
+    Compile { message: str }
+    /// The artifact does not fit this engine.
+    Load { message: str }
+    /// The component imports something Velvet does not offer, or lacks the export called.
+    Link { message: str }
+    /// The guest trapped. The brain is unharmed and the component can be called again.
+    Trap { trap: Trap, message: str }
+    /// A memory, table, instance or data-transfer limit.
+    Limit { message: str }
+    /// A bug on this side of the boundary: a malformed frame, or a call used out of turn.
+    Misuse { message: str }
+    /// A bug on the other side.
+    Panic { message: str }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Trap { StackOverflow, MemoryOutOfBounds, Unreachable, DivisionByZero, IntegerOverflow, Other(i32) }
+
+priv const DONE: i32 = 0
+priv const NEED_HTTP: i32 = 1
+priv const YIELDED: i32 = 2
+
+/// Take the bytes out of a buffer handle and free it.
+priv fn take(buf: u64) -> Vec<u8> needs { Sys } {
+    if buf == 0 { return [] }
+    let out = std.Vec.zeroed_u8(Sys.buf_len(buf))
+    let _ = Sys.buf_copy(buf, mut out.view_of_mut())
+    Sys.buf_free(buf)
+    out
+}
+
+priv fn error_of(rc: i32, buf: u64, trap: i32) -> Error needs { Sys } {
+    let message = std.text.from_utf8_lossy(take(buf))
+    match rc {
+        -2 => .Panic { message }
+        -3 => .Compile { message }
+        -4 => .Load { message }
+        -5 => .Link { message }
+        -6 => .Trap { trap: trap_of(trap), message }
+        -7 => .Limit { message }
+        _ => .Misuse { message }
+    }
+}
+
+/// `wasmtime::Trap`'s discriminants.
+priv fn trap_of(code: i32) -> Trap {
+    match code {
+        0 => .StackOverflow
+        1 => .MemoryOutOfBounds
+        6 => .IntegerOverflow
+        7 => .DivisionByZero
+        9 => .Unreachable
+        other => .Other(other)
+    }
+}
+
+pub linear struct Engine { priv ptr: EnginePtr }
+
+/// `pool_slots` bounds how many guests can be alive at once (1 to 256).
+pub fn Engine.new(pool_slots: u32) -> Engine needs { Sys } fails { Error } {
+    if Sys.abi_version() != 1 { fail .Misuse { message: "libvelvet_wasmhost has another ABI version" } }
+    let raw: u64 = 0
+    let buf: u64 = 0
+    let rc = Sys.engine_new(pool_slots, mut raw, mut buf)
+    if rc < 0 { fail error_of(rc, buf, -1) }
+    Engine { ptr: EnginePtr { raw } }
+}
+
+/// Close every component of this engine first.
+pub fn Engine.close(move e: Engine) needs { Sys } {
+    let Engine { ptr } = move e
+    Sys.engine_free(ptr)
+}
+
+/// Everything that decides which machine code a component compiles to.
+priv fn identity_of(e: Engine) -> Vec<u8> needs { Sys } fails { Error } {
+    let buf: u64 = 0
+    let rc = Sys.engine_identity(e.ptr, mut buf)
+    if rc < 0 { fail error_of(rc, buf, -1) }
+    take(buf)
+}
+
+/// Native code this process may run: fresh from the compiler, or out of a cache file whose MAC was
+/// checked. Its field is private to this namespace, so nothing else can make one.
+pub struct Artifact { priv code: Vec<u8> }
+
+/// Compile a component with Cranelift. Takes most of a second for a real plugin; see `Cache`.
+pub fn Engine.compile(e: Engine, wasm: [u8]) -> Artifact needs { Sys } fails { Error } {
+    let buf: u64 = 0
+    let rc = Sys.compile(e.ptr, wasm, mut buf)
+    if rc < 0 { fail error_of(rc, buf, -1) }
+    Artifact { code: take(buf) }
+}
+
+pub linear struct Component { priv ptr: ComponentPtr }
+
+pub fn Engine.load(e: Engine, artifact: Artifact) -> Component needs { Sys } fails { Error } {
+    let raw: u64 = 0
+    let buf: u64 = 0
+    let rc = Sys.component_load(e.ptr, artifact.code, mut raw, mut buf)
+    if rc < 0 { fail error_of(rc, buf, -1) }
+    Component { ptr: ComponentPtr { raw } }
+}
+
+pub fn Component.close(move c: Component) needs { Sys } {
+    let Component { ptr } = move c
+    Sys.component_free(ptr)
+}
+
+/// One guest call, with its own memory. Closing it early abandons the guest.
+pub linear struct Call { priv ptr: CallPtr }
+
+pub enum Step {
+    /// The encoded result; see `Reader`.
+    Done(Vec<u8>)
+    /// Answer this request with [[Call.respond]].
+    NeedHttp(Vec<u8>)
+    /// The slice ran out while the guest was computing.
+    Yielded
+}
+
+/// Prepare `interface#function`, such as `velvet:provider/catalog-provider@0.1.0` and `meta`.
+/// `args` holds its parameters one after the other.
+pub fn Component.call(c: Component, interface: str, function: str, args: [u8]) -> Call needs { Sys } fails { Error } {
+    let raw: u64 = 0
+    let buf: u64 = 0
+    let rc = Sys.call_start(c.ptr, interface, function, args, mut raw, mut buf)
+    if rc < 0 { fail error_of(rc, buf, -1) }
+    Call { ptr: CallPtr { raw } }
+}
+
+/// Run the guest for up to `slice_ms`, in steps of 10 ms.
+pub fn Call.step(mut c: Call, slice_ms: u32) -> Step needs { Sys } fails { Error } {
+    let buf: u64 = 0
+    let rc = Sys.call_step(c.ptr, slice_ms, mut buf)
+    match rc {
+        DONE => .Done(take(buf))
+        NEED_HTTP => .NeedHttp(take(buf))
+        YIELDED => .Yielded
+        _ => fail error_of(rc, buf, Sys.call_trap_code(c.ptr))
+    }
+}
+
+pub fn Call.respond(mut c: Call, frame: [u8]) needs { Sys } fails { Error } {
+    let buf: u64 = 0
+    let rc = Sys.call_respond(c.ptr, frame, mut buf)
+    if rc < 0 { fail error_of(rc, buf, -1) }
+}
+
+pub fn Call.close(move c: Call) needs { Sys } {
+    let Call { ptr } = move c
+    Sys.call_free(ptr)
+}

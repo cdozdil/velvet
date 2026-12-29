@@ -1,0 +1,8 @@
+/// `velvet.native.stream`: byte ranges of files over HTTP/1.1, framed by `Content-Length` alone. TV
+/// players seek with `Range` and give up on a `206` that is chunked.
+Package {
+    name: "velvet.native.stream"
+    version: "0.6.0"
+    caps: [.Fs, .Net]
+    test_caps: [.Env, .Fs, .Net]
+}

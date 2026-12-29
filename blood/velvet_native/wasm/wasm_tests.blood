@@ -1,0 +1,146 @@
+namespace velvet.native.wasm
+
+/// `native/wasmhost/fixtures/misbehave.wat`:
+/// `wasm-tools parse misbehave.wat | wasm-tools strip -a | base64 -w0`
+priv const MISBEHAVE: str = "AGFzbQ0AAQABxAEAYXNtAQAAAAEPA2ABfwF/YAAAYAJ/fwF/AwgHAAECAAABAAUDAQABB0QIA21lbQIABGxvYWQAAAt1bnJlYWNoYWJsZQABBmRpdmlkZQACB3JlY3Vyc2UAAwRncm93AAQEc3BpbgAFBHRleHQABgpUBwcAIAAoAgALAwAACwcAIAAgAW4LDABBASAAQQFqEANqCwYAIABAAAsHAANADAALCyIAQcAMQAAaQRBB4QAgAPwLAEEAQRA2AgBBBCAANgIAQQALAgQBAAAABwkBQAECYXR5AHkGCgEAAAEABGxvYWQIBgEAAAAAAAcFAUAAAQAGEQEAAAEAC3VucmVhY2hhYmxlCAYBAAABAAEHCwFAAgFheQFieQB5BgwBAAABAAZkaXZpZGUIBgEAAAIAAgcIAUABAW55AHkGDQEAAAEAB3JlY3Vyc2UIBgEAAAMAAwcMAUABBXBhZ2VzeQB6BgoBAAABAARncm93CAYBAAAEAAQHBQFAAAEABgoBAAABAARzcGluCAYBAAAFAAUHCgFAAQNsZW55AHMGEgIAAAEABHRleHQAAgEAA21lbQgJAQAABgIDAAAGBUcBAQcABGxvYWQBAAALdW5yZWFjaGFibGUBAQAGZGl2aWRlAQIAB3JlY3Vyc2UBAwAEZ3JvdwEEAARzcGluAQUABHRleHQBBgseAQAYdmVsdmV0OmZpeHR1cmUvbWlzYmVoYXZlBQAA"
+priv const PROBE: str = "velvet:fixture/misbehave"
+
+priv fn u32s(values: [u32]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for v in values { out.push_u32_le(v) }
+    out
+}
+
+/// Run a call that must finish in one slice.
+priv fn finish(c: Component, function: str, args: [u32]) -> Vec<u8> needs { Sys } fails { Error } {
+    let call = c.call(PROBE, function, u32s(args))?
+    defer call.close()
+    match call.step(2000)? {
+        .Done(result) => result
+        .NeedHttp(_) | .Yielded => fail .Misuse { message: "did not finish" }
+    }
+}
+
+priv fn trap_in(c: Component, function: str, args: [u32]) -> Option<Trap> needs { Sys } {
+    match try finish(c, function, args) {
+        .Err(.Trap { trap, .. }) => .Some(trap)
+        _ => .None
+    }
+}
+
+test "a guest that traps returns a typed error and can be called again" {
+    provide { Sys } {
+        let engine = Engine.new(4)?
+        defer engine.close()
+        let c = engine.load(engine.compile(std.enc.base64_decode_vec(MISBEHAVE, .Standard)?)?)?
+        defer c.close()
+        // Each trap is followed by a good call, three times over.
+        for _ in 0u64..3 {
+            assert trap_in(c, "load", [0x7fff0000]) == Option.Some(Trap.MemoryOutOfBounds)
+            assert trap_in(c, "load", [0xfffffffc]) == Option.Some(Trap.MemoryOutOfBounds)
+            assert trap_in(c, "unreachable", []) == Option.Some(Trap.Unreachable)
+            assert trap_in(c, "divide", [1, 0]) == Option.Some(Trap.DivisionByZero)
+            assert trap_in(c, "recurse", [0]) == Option.Some(Trap.StackOverflow)
+            assert finish(c, "divide", [84, 2])? == u32s([42])
+        }
+    }
+}
+
+test "memory and transfer limits hold" {
+    provide { Sys } {
+        let engine = Engine.new(4)?
+        defer engine.close()
+        let c = engine.load(engine.compile(std.enc.base64_decode_vec(MISBEHAVE, .Standard)?)?)?
+        defer c.close()
+        // 2048 pages are 128 MiB, and the guest starts with one of them.
+        assert finish(c, "grow", [2047])? == u32s([1])
+        assert finish(c, "grow", [2048])? == u32s([0xffffffff])
+        assert finish(c, "text", [1000])?.len() == 1004
+        // More than the 4 MiB a call may hand to the host.
+        assert (try finish(c, "text", [5 * 1024 * 1024])) is .Err(.Limit { .. })
+    }
+}
+
+test "a guest that never returns is preempted and can be dropped" {
+    provide { Sys } {
+        let engine = Engine.new(1)?
+        defer engine.close()
+        let c = engine.load(engine.compile(std.enc.base64_decode_vec(MISBEHAVE, .Standard)?)?)?
+        defer c.close()
+        let started = std.perf.now_ns()
+        {
+            let call = c.call(PROBE, "spin", [])?
+            defer call.close()
+            assert call.step(30)? is .Yielded
+            assert call.step(30)? is .Yielded
+        }
+        let ms = (std.perf.now_ns() - started) / 1_000_000
+        assert ms >= 60 && ms < 500
+        // Its slot, the only one, is free again.
+        assert finish(c, "divide", [9, 3])? == u32s([3])
+    }
+}
+
+test "calls that cannot work say why, and a panic stops at the boundary" {
+    provide { Sys } {
+        let engine = Engine.new(2)?
+        defer engine.close()
+        assert (try engine.compile("not wasm")) is .Err(.Compile { .. })
+        let c = engine.load(engine.compile(std.enc.base64_decode_vec(MISBEHAVE, .Standard)?)?)?
+        defer c.close()
+        assert (try finish(c, "nope", [])) is .Err(.Link { .. })
+        assert (try finish(c, "divide", [1])) is .Err(.Misuse { .. })
+        assert (try finish(c, "divide", [1, 2, 3])) is .Err(.Misuse { .. })
+        let buf: u64 = 0
+        let rc = Sys.test_panic(mut buf)
+        assert error_of(rc, buf, -1) is .Panic { .. }
+        assert finish(c, "divide", [6, 3])? == u32s([2])
+    }
+}
+
+/// Loads through the cache and says where the component came from.
+priv fn cached(e: Engine, dir: str) -> bool
+    needs { Sys, velvet.native.crypto.Sys, std.sys.Fs }
+    fails { Error, velvet.native.crypto.Error, std.Malformed }
+{
+    let (c, source) = e.load_cached(dir, std.enc.base64_decode_vec(MISBEHAVE, .Standard)?)?
+    defer c.close()
+    assert finish(c, "divide", [8, 2])? == u32s([4])
+    source is .Cached
+}
+
+test "only an artifact this installation made is ever run" {
+    provide { Sys, velvet.native.crypto.Sys, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("velvet-cwasm-")?
+        defer dir.close()?
+        let engine = Engine.new(2)?
+        defer engine.close()
+        assert !cached(engine, dir.path())? && cached(engine, dir.path())?
+
+        let artifact = ""
+        for f in std.sys.Fs.list(dir.path())? {
+            assert std.sys.Fs.stat(dir.join(f.name)?)?.mode & 0o777 == 0o600
+            if f.name.ends_with(".cwasm") { artifact = dir.join(f.name)? }
+        }
+        let good = std.sys.Fs.read(artifact)?
+        // One flipped bit anywhere: the header, the code, the MAC. Each is refused and replaced.
+        for at in [0u64, 20, good.len() / 2, good.len() - 1] {
+            let bad = good.clone()
+            bad[at] = bad[at] ^ 1
+            write_private(artifact, bad)?
+            assert !cached(engine, dir.path())?
+            assert cached(engine, dir.path())?
+        }
+        write_private(artifact, good[0..40])?
+        assert !cached(engine, dir.path())?
+
+        // Another installation's key; a file others may write.
+        write_private(dir.join("hmac.key")?, [7u8; 32])?
+        assert !cached(engine, dir.path())? && cached(engine, dir.path())?
+        let shared = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$artifact.open"), .CreateNew, 0o644)?
+        defer std.sys.Fs.close_quiet(move shared)
+        std.sys.Fs.write_all(shared, std.sys.Fs.read(artifact)?)?
+        std.sys.Fs.rename("$artifact.open", artifact)?
+        assert !cached(engine, dir.path())?
+    }
+}

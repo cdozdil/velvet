@@ -1,0 +1,37 @@
+/// `velvet.native.wasm`: provider plugins on Wasmtime, through `libvelvet_wasmhost.a`.
+///
+/// Run `native/wasmhost/stage.sh` first: it builds the library into `vendor/lib`.
+Package {
+    name: "velvet.native.wasm"
+    version: "0.6.0"
+    caps: [.Fs]
+    test_caps: [.Clock, .Env, .Fs]
+    deps: [
+        Dep { name: "velvet.native.crypto", source: .Path { path: "../crypto" }, caps: [.Fs], allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "vwh_abi_version",
+            "vwh_buf_len",
+            "vwh_buf_copy",
+            "vwh_buf_free",
+            "vwh_engine_new",
+            "vwh_engine_free",
+            "vwh_engine_identity",
+            "vwh_compile",
+            "vwh_component_load",
+            "vwh_component_free",
+            "vwh_call_start",
+            "vwh_call_step",
+            "vwh_call_respond",
+            "vwh_call_trap_code",
+            "vwh_call_free",
+            "vwh_test_panic",
+        ]
+        linux: Link {
+            libs: ["velvet_wasmhost", "gcc_s", "m"]
+            lib_dirs: ["vendor/lib"]
+            ld_flags: ["-pthread"]
+        }
+    }
+}

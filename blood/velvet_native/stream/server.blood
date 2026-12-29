@@ -1,0 +1,242 @@
+/// One thread, one readiness queue, nonblocking sockets. File bytes go from the page cache to the
+/// socket with `sendfile`, so a slow or paused TV costs a descriptor and no buffer.
+namespace velvet.native.stream
+
+priv const MAX_CONNECTIONS: u64 = 256
+priv const LISTENER: std.sys.Token = std.sys.Token { raw: 0 }
+/// Per `sendfile`: small enough that one fast client cannot hold up the others.
+priv const TURN_BYTES: u64 = 1024 * 1024
+
+/// The file served at `url`.
+pub struct Resource { url: str, path: str, content_type: str }
+
+@derive(Copy, Eq, Show)
+pub struct Stats {
+    /// Answers sent to the last byte.
+    completed: u64 = 0
+    /// Clients that went away in the middle of one.
+    aborted: u64 = 0
+}
+
+pub linear struct Server {
+    priv listener: std.os.Fd
+    priv poll: std.sys.Poller
+    priv clients: Vec<Client>
+    priv next_token: u64
+    priv resource: Resource
+    priv stats: Stats
+}
+
+/// A connection. It either collects a request in `inbox` or sends `head` and then `left` bytes of
+/// `file` from `at`.
+priv linear struct Client {
+    socket: std.os.Fd
+    token: u64
+    inbox: std.bytes.Bytes
+    file: Option<std.os.Fd>
+    head: std.bytes.Bytes
+    head_sent: u64
+    at: u64
+    left: u64
+    keep_alive: bool
+}
+
+/// Bind with `SO_REUSEADDR`: a restarted brain gets its port back while the connections of the old
+/// one are still in `TIME_WAIT`.
+pub fn Server.listen(addr: std.sys.SocketAddr, move resource: Resource) -> Server
+    needs { std.sys.Net, std.sys.Poll }
+    fails { std.sys.IoError }
+{
+    let listener = std.sys.Net.listen(addr, reuse_addr: true)?
+    errdefer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let poll = std.sys.Poll.open()?
+    errdefer { let _ = try std.sys.Poll.close(mut poll) }
+    std.sys.Poll.register_fd(mut poll, listener.borrow(), LISTENER, .of(.Readable))?
+    Server { listener, poll, clients: Vec.new_linear<Client>(), next_token: 1, resource, stats: Stats {} }
+}
+
+pub fn Server.port(s: Server) -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.local_port(s.listener)?
+}
+
+pub fn Server.stats(s: Server) -> Stats { s.stats }
+
+pub fn Server.clients(s: Server) -> u64 { Vec.len_linear(s.clients) }
+
+/// Close the listener and every connection, finished or not.
+pub fn Server.close(move s: Server) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    let Server { listener, poll, clients, .. } = move s
+    std.sys.Net.close_quiet(move listener)
+    Vec.drain_with(move clients) { move c => close_client(move c) }
+    let _ = try std.sys.Poll.close(mut poll)
+}
+
+priv fn close_client(move c: Client) needs { std.sys.Net, std.sys.Fs } {
+    let Client { socket, file, .. } = move c
+    // Closing the socket also takes it out of the readiness queue.
+    std.sys.Net.close_quiet(move socket)
+    if move file is .Some(f) { std.sys.Fs.close_quiet(move f) }
+}
+
+/// Wait up to `timeout_ns` for sockets to become ready, and serve those.
+pub fn Server.turn(mut s: Server, timeout_ns: Option<u64>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    let events: Vec<std.sys.PollEvent> = []
+    let _ = std.sys.Poll.wait(mut s.poll, mut events, timeout_ns)?
+    for e in events {
+        if e.token == LISTENER {
+            accept_all(mut s)
+            continue
+        }
+        // An event for a client this turn already closed finds nothing.
+        let .Some(i) = index_of(s, e.token.raw) else { continue }
+        if !serve(mut s, i) {
+            let .Ok(gone) = try std.Vec.swap_remove(mut s.clients, i) else { continue }
+            close_client(move gone)
+        }
+    }
+}
+
+priv fn index_of(s: Server, token: u64) -> Option<u64> {
+    let clients = Vec.view_linear(s.clients)
+    for i in 0..clients.len() {
+        if clients[i].token == token { return .Some(i) }
+    }
+    .None
+}
+
+priv fn accept_all(mut s: Server) needs { std.sys.Net, std.sys.Poll } {
+    // Any failure ends this round: nobody is waiting, or the client left, or descriptors ran out.
+    // The queue reports the listener again while someone is waiting.
+    while (try std.sys.Net.accept_nonblocking(s.listener)) is .Ok(socket) {
+        let token = s.next_token
+        s.next_token += 1
+        let watched = try std.sys.Poll.register_fd(mut s.poll, socket.borrow(), std.sys.Token { raw: token }, .of(.Readable))
+        if watched is .Err(_) || Vec.len_linear(s.clients) >= MAX_CONNECTIONS {
+            std.sys.Net.close_quiet(move socket)
+            continue
+        }
+        Vec.push_linear(mut s.clients, Client {
+            socket, token, inbox: std.bytes.Bytes.new(), file: .None, head: std.bytes.Bytes.new(),
+            head_sent: 0, at: 0, left: 0, keep_alive: true,
+        })
+    }
+}
+
+/// Move client `i` along; `false` when its connection is over.
+priv fn serve(mut s: Server, i: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    let going = try {
+        if s.clients[i].head.is_empty() && !receive(mut s, i)? { return false }
+        send(mut s, i)?
+    } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => true
+        // Reset, broken pipe, timeout: the client is gone. So is the answer it was reading.
+        std.sys.IoError { .. } => {
+            if !s.clients[i].head.is_empty() { s.stats.aborted += 1 }
+            return false
+        }
+    }
+    if !going { return false }
+    // Ask for writability only while there is something to write, or the queue never sleeps.
+    let interest: std.sys.InterestFlag = if s.clients[i].head.is_empty() { .Readable } else { .Writable }
+    (try std.sys.Poll.modify_fd(mut s.poll, s.clients[i].socket.borrow(), std.sys.Token { raw: s.clients[i].token }, .of(interest))) is .Ok(_)
+}
+
+/// Read until a request is complete and prepare its answer. `false` at the end of the stream.
+priv fn receive(mut s: Server, i: u64) -> bool needs { std.sys.Net, std.sys.Fs } fails { std.sys.IoError } {
+    while head_len(s.clients[i].inbox) is .None {
+        if s.clients[i].inbox.len() > MAX_HEAD {
+            refuse(mut s.clients[i], "431 Request Header Fields Too Large")
+            return true
+        }
+        if read_more(mut s.clients[i])? == 0 { return false }
+    }
+    prepare(mut s.clients[i], s.resource)
+    true
+}
+
+priv fn read_more(mut c: Client) -> u64 needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.recv_upto(c.socket, mut c.inbox, 4096)?
+}
+
+priv fn refuse(mut c: Client, status: str) {
+    c.head.push_str(refusal(status))
+    c.keep_alive = false
+}
+
+priv fn prepare(mut c: Client, r: Resource) needs { std.sys.Fs } {
+    let end = head_len(c.inbox) ?? 0
+    let request = parse_request(c.inbox.view_of()[0..end])
+    c.inbox.consume(end)
+    let .Some(q) = request else {
+        refuse(mut c, "400 Bad Request")
+        return
+    }
+    if q.method != "GET" && q.method != "HEAD" {
+        refuse(mut c, "405 Method Not Allowed")
+        return
+    }
+    let opened: Option<(std.os.Fd, u64)> = if q.target == r.url { open_file(r.path) } else { .None }
+    let .Some((file, size)) = move opened else {
+        refuse(mut c, "404 Not Found")
+        return
+    }
+    let (head, from, len) = answer(parse_range(q.range, size), size, r.content_type, q.keep_alive)
+    c.head.push_str(head)
+    set_file(mut c, .Some(move file))
+    c.at = from
+    c.left = if q.method == "HEAD" { 0 } else { len }
+    c.keep_alive = q.keep_alive
+}
+
+priv fn open_file(path: str) -> Option<(std.os.Fd, u64)> needs { std.sys.Fs } {
+    let .Ok(fd) = try std.sys.Fs.open(path, .Read) else { return .None }
+    let .Ok(size) = try std.sys.Fs.size(fd) else {
+        std.sys.Fs.close_quiet(move fd)
+        return .None
+    }
+    .Some((move fd, size))
+}
+
+/// Send what the socket takes. `false` when the connection is over.
+priv fn send(mut s: Server, i: u64) -> bool needs { std.sys.Net, std.sys.Fs } fails { std.sys.IoError } {
+    while s.clients[i].head_sent < s.clients[i].head.len() {
+        s.clients[i].head_sent += std.sys.Net.send_from(s.clients[i].socket, s.clients[i].head, s.clients[i].head_sent)?
+    }
+    if s.clients[i].left > 0 {
+        let n = send_file(s.clients[i])?
+        // The file shrank: the promised length cannot be kept, and closing says so.
+        if n == 0 {
+            s.stats.aborted += 1
+            return false
+        }
+        s.clients[i].at += n
+        s.clients[i].left -= n
+        if s.clients[i].left > 0 { return true }
+    }
+    s.stats.completed += 1
+    finish(mut s.clients[i])
+    s.clients[i].keep_alive
+}
+
+priv fn send_file(c: Client) -> u64 needs { std.sys.Net, std.sys.Fs } fails { std.sys.IoError } {
+    match c.file {
+        .Some(f) => std.sys.Net.sendfile(c.socket, f, c.at, std.num.min(c.left, TURN_BYTES))?
+        .None => 0
+    }
+}
+
+/// Replace the open file, closing the one before it.
+priv fn set_file(mut c: Client, move file: Option<std.os.Fd>) needs { std.sys.Fs } {
+    if std.mem.replace(mut c.file, move file) is .Some(old) { std.sys.Fs.close_quiet(move old) }
+}
+
+/// Ready for the next request on the same connection.
+priv fn finish(mut c: Client) needs { std.sys.Fs } {
+    set_file(mut c, .None)
+    c.head.clear()
+    c.head_sent = 0
+}

@@ -14,7 +14,7 @@ members = ["parity"]
 
 [lib]
 name = "velvet_wasmhost"
-crate-type = ["staticlib", "rlib"]
+crate-type = ["staticlib"]
 
 [dependencies]
 sha2 = "0.10"

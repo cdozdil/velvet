@@ -1,0 +1,91 @@
+/// The part of HTTP/1.1 a range server needs, as plain functions over bytes.
+namespace velvet.native.stream
+
+/// Longest request head that is read before giving up.
+priv const MAX_HEAD: u64 = 16 * 1024
+
+/// Which bytes a `Range` header asks for. `last` is included, as in the header.
+@derive(Copy, Eq, Show)
+pub enum Wanted {
+    Whole
+    Part { first: u64, last: u64 }
+    /// No byte of the file is in the range.
+    Unsatisfiable
+}
+
+/// RFC 9110, section 14: a header that is malformed, in another unit, or for several ranges is
+/// ignored, and the answer is then the whole file.
+pub fn parse_range(header: str, size: u64) -> Wanted {
+    if !header.starts_with("bytes=") || header.contains(",") { return .Whole }
+    let spec = header["bytes=".len()..].trim()
+    let Ok(dash) = try spec.find("-") else { return .Whole }
+    let from = spec[..dash].trim()
+    let to = spec[dash + 1..].trim()
+    if from.is_empty() {
+        // The last `n` bytes.
+        let .Some(n) = digits(to) else { return .Whole }
+        if n == 0 || size == 0 { return .Unsatisfiable }
+        return .Part { first: size - std.num.min(n, size), last: size - 1 }
+    }
+    let .Some(first) = digits(from) else { return .Whole }
+    let last = if to.is_empty() { std.u64.MAX } else { digits(to) ?? return .Whole }
+    if last < first { return .Whole }
+    if first >= size { return .Unsatisfiable }
+    .Part { first, last: std.num.min(last, size - 1) }
+}
+
+/// Digits only: `parse_u64` might allow a sign. Too large a number is as good as the largest.
+priv fn digits(s: str) -> Option<u64> {
+    if s.is_empty() { return .None }
+    for i in 0..s.len() {
+        if s.byte(i) < '0' || s.byte(i) > '9' { return .None }
+    }
+    .Some(std.num.parse_u64(s) ?? std.u64.MAX)
+}
+
+@derive(Eq, Show)
+priv struct Request {
+    method: str
+    target: str
+    range: str
+    keep_alive: bool
+}
+
+/// The length of the request head at the front of `inbox`, blank line included.
+priv fn head_len(inbox: [u8]) -> Option<u64> {
+    let at = std.bytes.find(inbox, 0, inbox.len(), "\r\n\r\n")
+    if at == inbox.len() { .None } else { .Some(at + 4) }
+}
+
+priv fn parse_request(head: [u8]) -> Option<Request> {
+    let .Ok(text) = try std.text.from_utf8_slice(head) else { return .None }
+    let lines = text.split("\r\n")
+    let first = lines[0].split(" ")
+    if first.len() != 3 || !first[1].starts_with("/") { return .None }
+    let http10 = first[2] == "HTTP/1.0"
+    if !http10 && first[2] != "HTTP/1.1" { return .None }
+    let out = Request { method: first[0].clone(), target: first[1].clone(), range: "", keep_alive: !http10 }
+    for line in lines[1..] {
+        let .Ok(colon) = try line.find(":") else { continue }
+        let name = std.text.ascii_lower_str(line[..colon].clone())
+        let value = line[colon + 1..].trim()
+        if name == "range" { out.range = value.clone() }
+        if name == "connection" { out.keep_alive = std.text.ascii_lower_str(value) != "close" && !http10 }
+        // A body would be read as the next request.
+        if name == "transfer-encoding" || (name == "content-length" && value != "0") { return .None }
+    }
+    .Some(out)
+}
+
+/// The head of an answer about `size` bytes, and the bytes of the file that follow it.
+priv fn answer(wanted: Wanted, size: u64, content_type: str, keep_alive: bool) -> (str, u64, u64) {
+    let connection = if keep_alive { "keep-alive" } else { "close" }
+    let (status, range, from, len) = match wanted {
+        .Whole => ("200 OK", "", 0u64, size)
+        .Part { first, last } => ("206 Partial Content", "Content-Range: bytes $first-$last/$size\r\n", first, last - first + 1)
+        .Unsatisfiable => ("416 Range Not Satisfiable", "Content-Range: bytes */$size\r\n", 0u64, 0u64)
+    }
+    ("HTTP/1.1 $status\r\nContent-Type: $content_type\r\nAccept-Ranges: bytes\r\n${range}Content-Length: $len\r\nConnection: $connection\r\n\r\n", from, len)
+}
+
+priv fn refusal(status: str) -> str { "HTTP/1.1 $status\r\nContent-Length: 0\r\nConnection: close\r\n\r\n" }

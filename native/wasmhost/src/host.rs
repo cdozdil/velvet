@@ -85,12 +85,14 @@ impl Failure {
     /// Classify an error out of instantiation or a guest call.
     fn guest(error: &wasmtime::Error) -> Self {
         let message = format!("{error:#}");
-        if let Some(trap) = error.downcast_ref::<Trap>() {
-            return Self { fault: Fault::Trap, trap: *trap as i32, message };
-        }
-        let limited = error.is::<wasmtime::PoolConcurrencyLimitError>()
-            || message.contains("fuel")
-            || message.contains("resource limit exceeded");
+        let limited = match error.downcast_ref::<Trap>() {
+            Some(Trap::HostcallFuelExhausted | Trap::AllocationTooLarge) => true,
+            Some(trap) => return Self { fault: Fault::Trap, trap: *trap as i32, message },
+            None => {
+                error.is::<wasmtime::PoolConcurrencyLimitError>()
+                    || message.contains("resource limit exceeded")
+            }
+        };
         Self::new(if limited { Fault::Limit } else { Fault::Link }, message)
     }
 }

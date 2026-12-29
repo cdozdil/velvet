@@ -1,0 +1,37 @@
+/// Bindings to `native/wasmhost` (see `src/lib.rs` there for the ABI's rules), private to this
+/// namespace. Others say `needs { Sys }`.
+namespace velvet.native.wasm
+
+@derive(Copy)
+@repr(transparent)
+priv struct EnginePtr { priv raw: u64 }
+
+@derive(Copy)
+@repr(transparent)
+priv struct ComponentPtr { priv raw: u64 }
+
+@derive(Copy)
+@repr(transparent)
+priv struct CallPtr { priv raw: u64 }
+
+/// Handles come back through `mut` out-parameters, which carry plain integers: 0 is none.
+pub shareable extern service Sys {
+    priv fn abi_version() -> u32 = "vwh_abi_version"
+    priv fn buf_len(buf: u64) -> u64 = "vwh_buf_len"
+    priv fn buf_copy(buf: u64, mut out: [u8]) -> u64 = "vwh_buf_copy"
+    priv fn buf_free(buf: u64) = "vwh_buf_free"
+
+    priv fn engine_new(pool_slots: u32, mut engine: u64, mut buf: u64) -> i32 = "vwh_engine_new"
+    priv fn engine_free(engine: EnginePtr) = "vwh_engine_free"
+    priv fn engine_identity(engine: EnginePtr, mut buf: u64) -> i32 = "vwh_engine_identity"
+    priv fn compile(engine: EnginePtr, wasm: [u8], mut buf: u64) -> i32 = "vwh_compile"
+    priv fn component_load(engine: EnginePtr, artifact: [u8], mut component: u64, mut buf: u64) -> i32 = "vwh_component_load"
+    priv fn component_free(component: ComponentPtr) = "vwh_component_free"
+
+    priv fn call_start(component: ComponentPtr, interface: [u8], function: [u8], args: [u8], mut call: u64, mut buf: u64) -> i32 = "vwh_call_start"
+    priv fn call_step(call: CallPtr, slice_ms: u32, mut buf: u64) -> i32 = "vwh_call_step"
+    priv fn call_respond(call: CallPtr, frame: [u8], mut buf: u64) -> i32 = "vwh_call_respond"
+    priv fn call_trap_code(call: CallPtr) -> i32 = "vwh_call_trap_code"
+    priv fn call_free(call: CallPtr) = "vwh_call_free"
+    priv fn test_panic(mut buf: u64) -> i32 = "vwh_test_panic"
+}
