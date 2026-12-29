@@ -1,0 +1,5 @@
+Package {
+    name: "velvet.policy"
+    version: "0.6.0"
+    caps: []
+}

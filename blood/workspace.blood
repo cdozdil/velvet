@@ -1,0 +1,11 @@
+Workspace {
+    toolchain: "0.0.26"
+    members: [
+        "velvet_proto",
+        "velvet_ranker",
+        "velvet_policy",
+        "velvet_artwork",
+        "velvet_parse",
+        "velvet_readahead",
+    ]
+}

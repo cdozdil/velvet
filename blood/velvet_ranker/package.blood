@@ -1,0 +1,8 @@
+Package {
+    name: "velvet.ranker"
+    version: "0.6.0"
+    caps: []
+    deps: [
+        Dep { name: "velvet.proto", source: .Path { path: "../velvet_proto" }, caps: [] }
+    ]
+}

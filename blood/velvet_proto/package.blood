@@ -1,0 +1,5 @@
+Package {
+    name: "velvet.proto"
+    version: "0.6.0"
+    caps: []
+}
