@@ -1,0 +1,204 @@
+/// Kill test 3: Wasmtime inside a Blood process, on real plugins.
+///
+/// `kt3 plugins cold|warm CACHE_DIR MISBEHAVE.wasm TMDB.wasm SPIN.wasm` makes guests fault on the main
+/// thread and on two pool threads at once, then runs real plugins; `cold` expects an empty cache. `kt3 trap wasm|plain index|stack` then breaks a Blood rule
+/// (after using Wasmtime, or without it) and must die exactly as it would without Wasmtime.
+namespace velvet.native.killtests.kt3
+
+pub fn main()
+    fails { std.sys.IoError, std.Malformed, velvet.native.wasm.Error, velvet.native.crypto.Error }
+{
+    provide { std.sys.Host, velvet.native.wasm.Sys, velvet.native.crypto.Sys, std.tasks.PoolTasks } {
+        let a = std.os.args()
+        if a[0] == "trap" {
+            if a[1] == "wasm" {
+                let engine = velvet.native.wasm.Engine.new(4)?
+                defer engine.close()
+                let c = engine.load(engine.compile(std.sys.Fs.read(a[3])?)?)?
+                defer c.close()
+                guest_faults(c, 1)?
+            }
+            std.sys.Stdio.write_out("about to trap\n")?
+            break_blood(a[2])?
+            return
+        }
+        let engine = velvet.native.wasm.Engine.new(16)?
+        defer engine.close()
+        let misbehave = std.sys.Fs.read(a[3])?
+        let c = engine.load(engine.compile(misbehave)?)?
+        defer c.close()
+        guest_faults(c, 200)?
+        std.sys.Stdio.write_out("main thread: 200 rounds of guest SIGSEGV, unreachable, divide, stack overflow, each typed\n")?
+        let handles: std.sync.Channel<velvet.native.wasm.Component> = std.sync.Channel.new(2)
+        defer { std.sync.Channel.close_drain(move handles) { move c => c.close() } }
+        for _ in 0u64..2 {
+            // A closed channel hands the component back, and a linear one cannot be ignored.
+            match handles.send(c.share()?) {
+                .Ok(_) => ()
+                .Err(.Full { item }) => item.close()
+                .Err(.Closed { item }) => item.close()
+            }
+        }
+        scope {
+            let first = fork { faults_then_close(handles)? }
+            let second = fork { faults_then_close(handles)? }
+            let a = std.tasks.Task.join(move first)
+            let b = std.tasks.Task.join(move second)
+            a?
+            b?
+        }
+        std.sys.Stdio.write_out("two pool threads at once, one engine: the same\n")?
+        plugin(engine, a[2], std.sys.Fs.read(a[4])?, if a[1] == "cold" { .Compiled } else { .Cached })?
+        spin(engine, a[2], std.sys.Fs.read(a[5])?)?
+    }
+}
+
+priv fn faults_then_close(handles: std.sync.Channel<velvet.native.wasm.Component>)
+    needs { velvet.native.wasm.Sys }
+    fails { velvet.native.wasm.Error }
+{
+    let .Ok(c) = try handles.recv() else { assert false; return }
+    defer c.close()
+    guest_faults(c, 200)?
+}
+
+/// Every way a guest can fault, and a good call after each round.
+priv fn guest_faults(c: velvet.native.wasm.Component, rounds: u64)
+    needs { velvet.native.wasm.Sys }
+    fails { velvet.native.wasm.Error }
+{
+    for i in 0..rounds {
+        assert trap(c, "load", [0x7fff0000 + (i % 1000).to_u32()])? == Option.Some(velvet.native.wasm.Trap.MemoryOutOfBounds)
+        assert trap(c, "unreachable", [])? == Option.Some(velvet.native.wasm.Trap.Unreachable)
+        assert trap(c, "divide", [1, 0])? == Option.Some(velvet.native.wasm.Trap.DivisionByZero)
+        assert trap(c, "recurse", [0])? == Option.Some(velvet.native.wasm.Trap.StackOverflow)
+        assert trap(c, "divide", [6, 3])? is .None
+    }
+}
+
+priv fn trap(c: velvet.native.wasm.Component, function: str, args: [u32]) -> Option<velvet.native.wasm.Trap>
+    needs { velvet.native.wasm.Sys }
+    fails { velvet.native.wasm.Error }
+{
+    let frame: Vec<u8> = []
+    for v in args { frame.push_u32_le(v) }
+    let call = c.call("velvet:fixture/misbehave", function, frame)?
+    defer call.close()
+    match try call.step(5000) {
+        .Ok(.Done(_)) => .None
+        .Ok(_) => fail .Misuse { message: "the guest did not finish" }
+        .Err(.Trap { trap, .. }) => .Some(trap)
+        .Err(e) => fail e
+    }
+}
+
+priv const CATALOG: str = "velvet:provider/catalog-provider@0.1.0"
+
+/// The TMDb plugin, as MoonBit built it: compiled, cached, loaded back, asked who it is, and asked
+/// for a feed whose HTTP this side answers.
+priv fn plugin(engine: velvet.native.wasm.Engine, cache: str, wasm: [u8], first: velvet.native.wasm.Source)
+    needs { velvet.native.wasm.Sys, velvet.native.crypto.Sys, std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, velvet.native.wasm.Error, velvet.native.crypto.Error }
+{
+    for want in [first, velvet.native.wasm.Source.Cached] {
+        let before = std.perf.now_ns()
+        let (c, source) = engine.load_cached(cache, wasm)?
+        defer c.close()
+        let ms = (std.perf.now_ns() - before).to_f64() / 1e6
+        std.sys.Stdio.write_out("tmdb.component.wasm: $source in $ms ms, peak memory ${peak_kib()} KiB\n")?
+        assert source == want
+
+        let meta = c.call(CATALOG, "meta", "")?
+        defer meta.close()
+        let .Done(who) = meta.step(1000)? else { assert false; return }
+        let r = std.bytes.Reader.new(who)
+        assert text(mut r) == "tmdb"
+        std.sys.Stdio.write_out("  meta(): name ${text(mut r)}, version ${text(mut r)}\n")?
+
+        // fetch-feed("popular_movies", 1)
+        let args: Vec<u8> = []
+        put_text(mut args, "popular_movies")
+        args.push_u32_le(1)
+        let feed = c.call(CATALOG, "fetch-feed", args)?
+        defer feed.close()
+        let requests: u64 = 0
+        let result = loop {
+            match feed.step(1000)? {
+                .Done(result) => break result
+                .Yielded => fail .Misuse { message: "the plugin is stuck" }
+                .NeedHttp(request) => {
+                    requests += 1
+                    let q = std.bytes.Reader.new(request)
+                    assert q.u8() == Option.Some(1u8)
+                    std.sys.Stdio.write_out("  fetch: ${text(mut q)} ${text(mut q)}\n")?
+                    feed.respond(http_ok(MOVIES))?
+                }
+            }
+        }
+        let r = std.bytes.Reader.new(result)
+        assert r.u8() == Option.Some(0u8) && r.u32_le() == Option.Some(1u32) && requests >= 1
+        assert std.bytes.find(result, 0, result.len(), "The Matrix") < result.len()
+        std.sys.Stdio.write_out("  fetch-feed(): ${result.len()} bytes, 1 item: The Matrix\n")?
+    }
+}
+
+priv const MOVIES: str = r#"{"page":1,"total_pages":1,"total_results":1,"results":[{"id":603,"title":"The Matrix","original_title":"The Matrix","overview":"A hacker.","release_date":"1999-03-31","vote_average":8.2,"vote_count":20000,"genre_ids":[28],"poster_path":"/p.jpg","backdrop_path":"/b.jpg","original_language":"en","adult":false,"popularity":80.5}]}"#
+
+/// `ok(response { status: 200, headers: [], body })`
+priv fn http_ok(body: str) -> Vec<u8> {
+    let out: Vec<u8> = [0]
+    out.push_u16_le(200)
+    out.push_u32_le(0)
+    put_text(mut out, body)
+    out
+}
+
+priv fn put_text(mut out: Vec<u8>, s: str) {
+    out.push_u32_le(s.len().to_u32())
+    out.push_bytes(s)
+}
+
+priv fn text(mut r: std.bytes.Reader) -> str {
+    let n = r.u32_le() ?? 0
+    std.text.from_utf8_lossy(r.take(n.to_u64()) ?? "")
+}
+
+/// A plugin that never returns is preempted every slice and dropped.
+priv fn spin(engine: velvet.native.wasm.Engine, cache: str, wasm: [u8])
+    needs { velvet.native.wasm.Sys, velvet.native.crypto.Sys, std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, velvet.native.wasm.Error, velvet.native.crypto.Error }
+{
+    let (c, _) = engine.load_cached(cache, wasm)?
+    defer c.close()
+    // scrape({ ids: { none, none, none }, kind: movie, title: "", year: none, episode: none })
+    let args: Vec<u8> = [0, 0, 0]
+    args.push_u32_le(0)
+    put_text(mut args, "")
+    args.push_bytes(b"\0\0")
+    let call = c.call("velvet:provider/scraper-provider@0.1.0", "scrape", args)?
+    defer call.close()
+    let t = std.perf.now_ns()
+    for _ in 0u64..10 { assert call.step(20)? is .Yielded }
+    std.sys.Stdio.write_out("spin.component.wasm: 10 slices of 20 ms took ${(std.perf.now_ns() - t).to_f64() / 1e6} ms, then dropped\n")?
+}
+
+/// The most memory this process has had resident.
+priv fn peak_kib() -> u64 needs { std.sys.Fs } {
+    let status = std.sys.Fs.read_text("/proc/self/status") ?? ""
+    for line in status.lines() {
+        if line.starts_with("VmHWM:") { return std.num.parse_u64(line[6..].clone().replace("kB", "").trim()) ?? 0 }
+    }
+    0
+}
+
+/// Prints a number that is never reached: an index out of bounds, or the end of the stack.
+priv fn break_blood(how: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let three = [1u64, 2, 3]
+    let n = if how == "stack" { deeper(1) } else { three[how.len()] }
+    std.sys.Stdio.write_out("$n\n")?
+}
+
+priv fn deeper(n: u64) -> u64 {
+    let pad: [u64; 64] = [n; 64]
+    if n == 0 { 0 } else { deeper(n + 1) + pad[n % 64] }
+}

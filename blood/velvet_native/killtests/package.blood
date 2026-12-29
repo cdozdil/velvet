@@ -1,0 +1,13 @@
+/// `velvet.native.killtests`: the Blood half of the Wave 0 kill tests, one program each. Run them
+/// with `native/wasmhost/kill-tests.sh`, which pairs them with the shipping Rust code.
+Package {
+    name: "velvet.native.killtests"
+    version: "0.6.0"
+    deps: [
+        Dep { name: "velvet.native.crypto", source: .Path { path: "../crypto" }, caps: [.Fs], allow_ffi: true }
+        Dep { name: "velvet.native.sqlite", source: .Path { path: "../sqlite" }, caps: [], allow_ffi: true }
+        Dep { name: "velvet.native.stream", source: .Path { path: "../stream" }, caps: [.Fs, .Net] }
+        Dep { name: "velvet.native.wasm", source: .Path { path: "../wasm" }, caps: [.Fs], allow_ffi: true }
+        Dep { name: "velvet.store", source: .Path { path: "../../velvet_store" }, caps: [.Fs], allow_ffi: true }
+    ]
+}

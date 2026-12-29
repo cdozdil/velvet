@@ -26,6 +26,7 @@ pub shareable extern service Sys {
     priv fn engine_identity(engine: EnginePtr, mut buf: u64) -> i32 = "vwh_engine_identity"
     priv fn compile(engine: EnginePtr, wasm: [u8], mut buf: u64) -> i32 = "vwh_compile"
     priv fn component_load(engine: EnginePtr, artifact: [u8], mut component: u64, mut buf: u64) -> i32 = "vwh_component_load"
+    priv fn component_clone(component: ComponentPtr) -> Option<ComponentPtr> = "vwh_component_clone"
     priv fn component_free(component: ComponentPtr) = "vwh_component_free"
 
     priv fn call_start(component: ComponentPtr, interface: [u8], function: [u8], args: [u8], mut call: u64, mut buf: u64) -> i32 = "vwh_call_start"

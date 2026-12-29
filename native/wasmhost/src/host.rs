@@ -151,7 +151,11 @@ impl Drop for Active<'_> {
     }
 }
 
-pub struct Host {
+/// The engine and its epoch thread. Components and calls hold it too, so the
+/// embedder may close things in any order without a guest losing its clock.
+pub struct Host(Arc<Inner>);
+
+struct Inner {
     engine: Engine,
     linker: Linker<State>,
     flags: String,
@@ -204,7 +208,7 @@ impl Host {
             .name("velvet-epoch".into())
             .spawn(move || worker.run(&clock))
             .map_err(|e| Failure::new(Fault::Limit, format!("epoch thread: {e}")))?;
-        Ok(Self { engine, linker, flags, ticker, thread: Some(thread) })
+        Ok(Self(Arc::new(Inner { engine, linker, flags, ticker, thread: Some(thread) })))
     }
 
     /// Everything that decides what a component compiles to, as length-prefixed
@@ -220,17 +224,18 @@ impl Host {
             }
         }
         let mut sink = Sink(Sha256::new());
-        std::hash::Hash::hash(&self.engine.precompile_compatibility_hash(), &mut sink);
+        std::hash::Hash::hash(&self.0.engine.precompile_compatibility_hash(), &mut sink);
         let mut out = Vec::new();
         put_bytes(&mut out, env!("VWH_WASMTIME").as_bytes());
         put_bytes(&mut out, env!("VWH_TARGET").as_bytes());
-        put_bytes(&mut out, self.flags.as_bytes());
+        put_bytes(&mut out, self.0.flags.as_bytes());
         put_bytes(&mut out, &sink.0.finalize());
         out
     }
 
     pub fn compile(&self, wasm: &[u8]) -> Result<Vec<u8>, Failure> {
-        self.engine
+        self.0
+            .engine
             .precompile_component(wasm)
             .map_err(|e| Failure::new(Fault::Compile, format!("{e:#}")))
     }
@@ -241,17 +246,18 @@ impl Host {
     /// that with a MAC before calling.
     pub unsafe fn load(&self, artifact: &[u8]) -> Result<Loaded, Failure> {
         // SAFETY: forwarded to the caller.
-        let component = unsafe { Component::deserialize(&self.engine, artifact) }
+        let component = unsafe { Component::deserialize(&self.0.engine, artifact) }
             .map_err(|e| Failure::new(Fault::Load, format!("{e:#}")))?;
         let pre = self
+            .0
             .linker
             .instantiate_pre(&component)
             .map_err(|e| Failure::new(Fault::Link, format!("{e:#}")))?;
-        Ok(Loaded { pre, ticker: self.ticker.clone() })
+        Ok(Loaded { pre, host: self.0.clone() })
     }
 }
 
-impl Drop for Host {
+impl Drop for Inner {
     fn drop(&mut self) {
         lock(&self.ticker.state).stopped = true;
         self.ticker.wake.notify_all();
@@ -368,11 +374,12 @@ impl v2::http::Host for State {
 // Calls
 // ---------------------------------------------------------------------------
 
-/// A component linked against the host imports. It keeps the engine alive but
-/// not its epoch thread: the embedder frees components before the host.
+/// A component linked against the host imports. A clone shares the code: every
+/// thread that calls a plugin has its own handle.
+#[derive(Clone)]
 pub struct Loaded {
     pre: wasmtime::component::InstancePre<State>,
-    ticker: Arc<Ticker>,
+    host: Arc<Inner>,
 }
 
 pub enum Step {
@@ -391,7 +398,7 @@ pub struct Call {
     guest: Option<GuestFuture>,
     mailbox: Arc<Mutex<Mailbox>>,
     waiting: bool,
-    ticker: Arc<Ticker>,
+    host: Arc<Inner>,
     pub trap: i32,
 }
 
@@ -450,7 +457,7 @@ impl Loaded {
             guest: Some(Box::pin(guest)),
             mailbox,
             waiting: false,
-            ticker: self.ticker.clone(),
+            host: self.host.clone(),
             trap: -1,
         }
     }
@@ -467,7 +474,7 @@ impl Call {
             .guest
             .take()
             .ok_or_else(|| Failure::new(Fault::State, "the call already finished"))?;
-        let _active = self.ticker.enter();
+        let _active = self.host.ticker.enter();
         let started = Instant::now();
         let mut cx = Context::from_waker(Waker::noop());
         loop {

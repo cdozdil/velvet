@@ -20,6 +20,7 @@ Package {
             "vwh_engine_identity",
             "vwh_compile",
             "vwh_component_load",
+            "vwh_component_clone",
             "vwh_component_free",
             "vwh_call_start",
             "vwh_call_step",

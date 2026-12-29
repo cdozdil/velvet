@@ -129,7 +129,7 @@ pub unsafe extern "C" fn vwh_engine_new(
     })
 }
 
-/// Free every component and call of this engine first.
+/// Components and calls keep what they need of it.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vwh_engine_free(engine: u64) {
     // SAFETY: the ABI contract.
@@ -177,6 +177,13 @@ pub unsafe extern "C" fn vwh_component_load(
 pub unsafe extern "C" fn vwh_component_free(component: u64) {
     // SAFETY: the ABI contract.
     unsafe { freed::<Loaded>(component) }
+}
+
+/// Another handle on the same code, for another thread. 0 for a null handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vwh_component_clone(component: u64) -> u64 {
+    // SAFETY: the ABI contract. A clone only counts references.
+    unsafe { borrowed::<Loaded>(component) }.map_or(0, |c| boxed(c.clone()))
 }
 
 /// Prepare `interface#function(args)`. The guest first runs in `vwh_call_step`.

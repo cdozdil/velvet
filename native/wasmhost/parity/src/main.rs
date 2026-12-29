@@ -2,7 +2,8 @@
 //! is compiled from the brain's own source file and `VelvetDb` is the real
 //! Turso store.
 //!
-//! Every subcommand prints one line of JSON and fails with a non-zero status.
+//! Every subcommand but `schema` and `turso-bench` prints one line of JSON; all
+//! fail with a non-zero status.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -137,7 +138,7 @@ async fn turso_verify(path: &Path) -> Result<serde_json::Value> {
 
 /// The same workload as Blood's bench, with the same SQL and PRAGMAs, straight
 /// on the `turso` crate so neither side pays for application caches.
-async fn turso_bench(path: &Path, rows: i64) -> Result<serde_json::Value> {
+async fn turso_bench(path: &Path, rows: i64) -> Result<()> {
     drop(VelvetDb::open(path).await?);
     let db = turso::Builder::new_local(&path.to_string_lossy()).build().await?;
     let conn = db.connect()?;
@@ -145,32 +146,58 @@ async fn turso_bench(path: &Path, rows: i64) -> Result<serde_json::Value> {
         let mut r = conn.query(format!("PRAGMA {pragma}"), ()).await?;
         while r.next().await?.is_some() {}
     }
+    let ms = |from: Instant| from.elapsed().as_secs_f64() * 1e3;
+    println!("rust/turso 0.8.4");
+
     let started = Instant::now();
     conn.execute("BEGIN IMMEDIATE", ()).await?;
     let mut insert = conn.prepare_cached(include_str!("upsert_progress.sql")).await?;
+    let row = |i: i64, position: f64, second: i64| {
+        (
+            format!("movie:{i}"), "movie", format!("Title {i}"), -1i64, -1i64, position,
+            5400.0, 12.5, 0i64, format!("2026-12-01T00:{:02}:{:02}+00:00", second / 60, second % 60), 0i64, "household",
+        )
+    };
     for i in 0..rows {
-        insert
-            .execute((
-                format!("movie:{i}"), "movie", format!("Title {i}"), -1i64, -1i64, i as f64,
-                5400.0, 12.5, 0i64, "2026-12-01T00:00:00+00:00", 0i64, "household",
-            ))
-            .await?;
+        insert.execute(row(i, i as f64, 0)).await?;
     }
-    drop(insert);
     conn.execute("COMMIT", ()).await?;
-    let write = started.elapsed();
+    println!("  {rows}-row transaction    {:.3} ms", ms(started));
+
     let started = Instant::now();
     let mut select = conn
-        .prepare_cached("SELECT position_secs FROM watch_progress WHERE viewer_id=?1 AND media_id=?2 AND season=?3 AND episode=?4")
+        .prepare_cached("SELECT media_id, kind, title, season, episode, position_secs, duration_secs, percent, watched, last_played \
+                         FROM watch_progress WHERE viewer_id=?1 AND media_id=?2 AND season=?3 AND episode=?4")
         .await?;
     let mut sum = 0.0;
+    let mut each = Vec::new();
     for i in 0..rows {
-        let mut r = select.query(("household", format!("movie:{}", (i * 7919) % rows), -1i64, -1i64)).await?;
-        sum += r.next().await?.context("row")?.get::<f64>(0)?;
+        let id = format!("movie:{}", (i * 7919) % rows);
+        let t = Instant::now();
+        let mut r = select.query(("household", id, -1i64, -1i64)).await?;
+        let row = r.next().await?.context("row")?;
+        let title: String = row.get(2)?;
+        sum += row.get::<f64>(5)?;
+        ensure!(title.starts_with("Title"), "{title}");
+        each.push(t.elapsed().as_nanos() as f64 / 1e3);
     }
-    let read = started.elapsed();
     ensure!(sum == (rows * (rows - 1) / 2) as f64, "wrong rows read");
-    Ok(json!({ "rows": rows, "write_ms": write.as_secs_f64() * 1e3, "read_ms": read.as_secs_f64() * 1e3 }))
+    println!("  {rows} indexed reads      {:.3} ms; {}", ms(started), quantiles(each));
+
+    let mut each = Vec::new();
+    for i in 0..500 {
+        let t = Instant::now();
+        ensure!(insert.execute(row(rows, i as f64, i)).await? == 1, "no change");
+        each.push(t.elapsed().as_nanos() as f64 / 1e3);
+    }
+    println!("  1-row commits          {}", quantiles(each));
+    Ok(())
+}
+
+fn quantiles(mut us: Vec<f64>) -> String {
+    us.sort_by(f64::total_cmp);
+    let at = |p: usize| us[(us.len() - 1) * p / 100];
+    format!("p50 {:.1} us, p99 {:.1} us, max {:.1} us ({} ops)", at(50), at(99), at(100), us.len())
 }
 
 /// `blood/velvet_store/schema.blood`: the DDL of a database the Rust store has
@@ -239,7 +266,7 @@ fn main() -> Result<()> {
             rt.block_on(async { VelvetDb::open(db).await.map(drop) })?;
             json!({ "opened": true })
         }
-        ["turso-bench", db, rows] => rt.block_on(turso_bench(Path::new(db), rows.parse()?))?,
+        ["turso-bench", db, rows] => return rt.block_on(turso_bench(Path::new(db), rows.parse()?)),
         _ => bail!("usage: parity schema|identity|identity-sign|identity-verify|turso-create|turso-verify|turso-open|turso-bench ..."),
     };
     let _: BTreeMap<String, serde_json::Value> = serde_json::from_value(out.clone())?;

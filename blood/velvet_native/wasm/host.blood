@@ -86,7 +86,7 @@ pub fn Engine.new(pool_slots: u32) -> Engine needs { Sys } fails { Error } {
     Engine { ptr: EnginePtr { raw } }
 }
 
-/// Close every component of this engine first.
+/// Components and calls that are still open keep working.
 pub fn Engine.close(move e: Engine) needs { Sys } {
     let Engine { ptr } = move e
     Sys.engine_free(ptr)
@@ -120,6 +120,14 @@ pub fn Engine.load(e: Engine, artifact: Artifact) -> Component needs { Sys } fai
     let rc = Sys.component_load(e.ptr, artifact.code, mut raw, mut buf)
     if rc < 0 { fail error_of(rc, buf, -1) }
     Component { ptr: ComponentPtr { raw } }
+}
+
+/// Another handle on the same code. Workers cannot borrow a component, since it is linear, and a
+/// `fork` cannot move one in: send handles through a `std.sync.Channel`, which then also bounds how
+/// many calls run at once.
+pub fn Component.share(c: Component) -> Component needs { Sys } fails { Error } {
+    let .Some(ptr) = Sys.component_clone(c.ptr) else { fail .Misuse { message: "closed component" } }
+    Component { ptr }
 }
 
 pub fn Component.close(move c: Component) needs { Sys } {

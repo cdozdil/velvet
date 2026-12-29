@@ -1,0 +1,29 @@
+/// Kill test 1: one `brain-identity.pk8`, two implementations.
+///
+/// `kt1 prove DIR NONCE_HEX 0|1` loads (or creates) the identity and prints its fingerprint and a
+/// proof. `kt1 verify PUBLIC_HEX NONCE_HEX 0|1 SIGNATURE_HEX` checks one Rust made.
+namespace velvet.native.killtests.kt1
+
+pub fn main() -> u8
+    fails { std.sys.IoError, std.Malformed, velvet.native.crypto.Error, velvet.native.crypto.IdentityError }
+{
+    provide { std.sys.Host, velvet.native.crypto.Sys } {
+        let a = std.os.args()
+        let nonce: [u8; 32] = [0; 32]
+        assert std.enc.hex_decode(a[2], mut nonce)? == 32
+        let auth = a[3] == "1"
+        if a[0] == "verify" {
+            let ok = velvet.native.crypto.verify(
+                std.enc.hex_decode_vec(a[1])?,
+                velvet.native.crypto.challenge(nonce, auth),
+                std.enc.hex_decode_vec(a[4])?,
+            )
+            return if ok { 0 } else { 1 }
+        }
+        let id = velvet.native.crypto.BrainIdentity.load_or_create(a[1])?
+        defer id.close()
+        let proof = id.prove(nonce, auth)?
+        std.sys.Stdio.write_out("${id.fingerprint()?} ${proof.public_key} ${proof.signature}\n")?
+        0
+    }
+}

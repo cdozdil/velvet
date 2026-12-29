@@ -1,0 +1,17 @@
+/// Kill test 4: `kt4 PORT FILE` serves FILE at `/film` on 127.0.0.1 until it is killed, and prints
+/// the port once it listens.
+namespace velvet.native.killtests.kt4
+
+pub fn main() fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    provide { std.sys.Host } {
+        let a = std.os.args()
+        let port = std.num.parse_u64(a[0])?.to_u16()
+        let s = velvet.native.stream.Server.listen(
+            std.sys.SocketAddr.localhost(port),
+            velvet.native.stream.Resource { url: "/film", path: a[1].clone(), content_type: "video/x-matroska" },
+        )?
+        defer s.close()
+        std.sys.Stdio.write_out("${s.port()?}\n")?
+        while true { s.turn(.None)? }
+    }
+}

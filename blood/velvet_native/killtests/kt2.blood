@@ -1,0 +1,143 @@
+/// Kill test 2: one database file, two engines; and what `libsqlite3` costs.
+///
+/// - `kt2 interop DB` reads what Rust wrote through Turso and writes rows for Rust to read back.
+/// - `kt2 create DB` makes a new database.
+/// - `kt2 bench DB ROWS` prints timings.
+namespace velvet.native.killtests.kt2
+
+pub fn main()
+    fails {
+        std.sys.IoError, std.Malformed, velvet.native.crypto.Error, velvet.native.sqlite.SqlError,
+        velvet.store.OpenError, velvet.store.ViewerError
+    }
+{
+    provide { std.sys.Host, velvet.store.Native, std.tasks.PoolTasks } {
+        let a = std.os.args()
+        let s = velvet.store.Store.open(a[1])?
+        defer s.close()
+        match a[0] {
+            "interop" => interop(mut s)?
+            "bench" => bench(mut s, a[1], std.num.parse_u64(a[2]) ?? 10_000)?
+            _ => ()
+        }
+    }
+}
+
+priv const HOUSEHOLD: str = velvet.store.HOUSEHOLD
+
+/// The rows are `turso_create`'s and `turso_verify`'s in `native/wasmhost/parity`.
+priv fn interop(mut s: velvet.store.Store)
+    needs { velvet.store.Native, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, velvet.native.crypto.Error, velvet.native.sqlite.SqlError, velvet.store.ViewerError }
+{
+    let .Some(movie) = s.progress(HOUSEHOLD, "movie:603", .None, .None)? else { std.sys.Stdio.eprintln("no movie:603"); assert false; return }
+    assert movie.position_secs == 1234.5 && movie.title == "Title movie:603 — 日本"
+    let .Some(episode) = s.progress(HOUSEHOLD, "series:1399", .Some(1), .Some(3))? else { assert false; return }
+    assert episode.position_secs == 600.25 && episode.kind == "series"
+    assert s.kv_get("rust.key")? is .Some("from 🍞 rust")
+    let .Some(tv) = s.device("tv-rust")? else { assert false; return }
+    assert tv.contains("\"model\":\"AFTDCT31\"")
+    let entries = s.radar_entries(HOUSEHOLD, "tv-rust", "p1")?
+    assert entries.len() == 1 && entries[0].result_json is .Some(_) && entries[0].arrived && !entries[0].acknowledged
+
+    assert s.save_progress(HOUSEHOLD, velvet.store.WatchProgress { position_secs: 2000.0, last_played: later(movie.last_played, 60), ..movie.clone() }, false)?
+    // Older than Rust's row, so it must lose.
+    assert !s.save_progress(HOUSEHOLD, velvet.store.WatchProgress { position_secs: 1.0, last_played: later(movie.last_played, -60), ..movie.clone() }, false)?
+    assert s.save_progress(HOUSEHOLD, velvet.store.WatchProgress { media_id: "movie:155", title: "Blood — 血", position_secs: 42.5, ..movie }, false)?
+    s.register_device("tv-blood", std.text.replace(tv, "tv-rust", "tv-blood"))?
+    s.kv_set("blood.key", "from blood")?
+    s.save_title(HOUSEHOLD, velvet.store.SavedTitle { media_id: "movie:155", kind: "movie", title: "Blood", work_id: .None })?
+    assert s.watch_title(HOUSEHOLD, "movie:155", r#"{"media_id":"movie:155","kind":"movie","title":"Blood radar","mode":"copy"}"#)?
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    assert s.radar_dismiss(HOUSEHOLD, "movie:603", entries[0].revision, "tv-rust", "p1", now + 1)?
+}
+
+priv fn later(t: std.time.Timestamp, secs: i64) -> std.time.Timestamp { std.time.Timestamp { ns: t.ns + secs * 1_000_000_000 } }
+
+priv fn row(i: u64, position: f64) -> velvet.store.WatchProgress {
+    velvet.store.WatchProgress {
+        media_id: "movie:$i", kind: "movie", title: "Title $i", season: .None, episode: .None,
+        position_secs: position, duration_secs: .Some(5400.0), percent: 12.5, watched: false,
+        last_played: std.time.Timestamp { ns: 1_796_083_200_000_000_000 + position.to_i64() * 1_000_000_000 },
+    }
+}
+
+priv fn ms(from: u64) -> f64 { (std.perf.now_ns() - from).to_f64() / 1e6 }
+
+priv fn quantiles(move ns: Vec<u64>) -> str {
+    ns.sort()
+    "p50 ${micros(ns, 50)} us, p99 ${micros(ns, 99)} us, max ${micros(ns, 100)} us (${ns.len()} ops)"
+}
+
+priv fn micros(sorted: [u64], percent: u64) -> f64 { sorted[(sorted.len() - 1) * percent / 100].to_f64() / 1000.0 }
+
+/// One committed row at a time, as a playing TV reports.
+priv fn commits(mut s: velvet.store.Store, first: u64, n: u64) -> Vec<u64>
+    needs { velvet.store.Native }
+    fails { velvet.native.crypto.Error, velvet.native.sqlite.SqlError, velvet.store.ViewerError }
+{
+    let out: Vec<u64> = []
+    for i in 0..n {
+        let p = row(first, i.to_f64())
+        let t = std.perf.now_ns()
+        let _ = s.save_progress(HOUSEHOLD, p, false)?
+        out.push(std.perf.now_ns() - t)
+    }
+    out
+}
+
+priv fn reads(mut s: velvet.store.Store, rows: u64, n: u64) -> Vec<u64>
+    needs { velvet.store.Native }
+    fails { velvet.native.sqlite.SqlError }
+{
+    let out: Vec<u64> = []
+    for i in 0..n {
+        let id = "movie:${(i * 7919) % rows}"
+        let t = std.perf.now_ns()
+        assert s.progress(HOUSEHOLD, id, .None, .None)?.is_some()
+        out.push(std.perf.now_ns() - t)
+    }
+    out
+}
+
+priv fn reads_on_own_connection(path: str, rows: u64, n: u64) -> Vec<u64>
+    needs { velvet.store.Native, std.sys.Fs }
+    fails { std.sys.IoError, velvet.native.crypto.Error, velvet.native.sqlite.SqlError, velvet.store.OpenError }
+{
+    let s = velvet.store.Store.open(path)?
+    defer s.close()
+    reads(mut s, rows, n)?
+}
+
+priv fn bench(mut s: velvet.store.Store, path: str, rows: u64)
+    needs { velvet.store.Native, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, velvet.native.crypto.Error, velvet.native.sqlite.SqlError, velvet.store.OpenError, velvet.store.ViewerError }
+{
+    let batch: Vec<velvet.store.WatchProgress> = []
+    for i in 0..rows { batch.push(row(i, i.to_f64())) }
+    let t = std.perf.now_ns()
+    assert s.save_progress_batch(HOUSEHOLD, batch)? == rows
+    std.sys.Stdio.write_out("blood/libsqlite3 ${velvet.native.sqlite.version()}\n")?
+    std.sys.Stdio.write_out("  $rows-row transaction    ${ms(t)} ms\n")?
+    let t = std.perf.now_ns()
+    let alone = reads(mut s, rows, rows)?
+    std.sys.Stdio.write_out("  $rows indexed reads      ${ms(t)} ms; ${quantiles(move alone)}\n")?
+    std.sys.Stdio.write_out("  1-row commits          ${quantiles(commits(mut s, rows, 500)?)}\n")?
+
+    // A second connection reads on its own thread while this one commits.
+    let both = scope {
+        let r = fork {
+            let r: Option<Vec<u64>> = try reads_on_own_connection(path, rows, rows * 4)
+            r
+        }
+        let w: Option<Vec<u64>> = try commits(mut s, rows + 1, 500)
+        (std.tasks.Task.join_ok(move r), w)
+    }
+    match move both {
+        (.Some(r), .Some(w)) => {
+            std.sys.Stdio.write_out("  while both run: reads  ${quantiles(move r)}\n")?
+            std.sys.Stdio.write_out("                commits  ${quantiles(move w)}\n")?
+        }
+        _ => assert false
+    }
+}
