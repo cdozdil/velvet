@@ -1,0 +1,176 @@
+namespace velvet.brain
+
+priv const VIEWER: str = velvet.store.HOUSEHOLD
+
+priv fn kind_name(kind: velvet.proto.MediaKind) -> str {
+    match kind { .Movie => "movie", .Series => "series", .Anime => "anime" }
+}
+
+@derive(std.Json)
+priv struct Batch { items: Vec<velvet.proto.WatchProgress> }
+
+priv fn reports(q: Request) -> Vec<velvet.proto.WatchProgress> fails { std.json.Bad } {
+    if q.path == "/api/v1/progress" { return [std.json.decode<velvet.proto.WatchProgress>(q.body)?] }
+    if std.json.Cursor.new(q.body).kind()? == .Array { return std.json.decode<Vec<velvet.proto.WatchProgress>>(q.body)? }
+    std.json.decode<Batch>(q.body)?.items
+}
+
+priv fn progress(q: Request, mut db: velvet.store.Store) -> Response
+    needs { velvet.store.Native } fails { velvet.native.sqlite.SqlError, velvet.native.crypto.Error, velvet.store.ViewerError }
+{
+    let .Ok(items) = try reports(q) else { return bad() }
+    if items.len() > 5000 { return bad() }
+    if q.path == "/api/v1/progress" {
+        let .Ok(viewer) = try std.json.Cursor.new(q.body).opt_str("viewer_id") else { return bad() }
+        if viewer is .Some(id) && id != q.viewer { return bad() }
+    }
+    let batch: Vec<velvet.store.WatchProgress> = []
+    for p in items {
+        let id = p.media_id.trim()
+        if id.is_empty() || p.position_secs < 0.0 || (p.duration_secs ?? 0.0) < 0.0 { return bad() }
+        // The store floors timestamps to whole seconds before formatting the fractional part.
+        if p.last_played.instant.ns < -9223372036000000000 { return bad() }
+        let percent = std.num.clamp(p.percent, 0.0, 100.0)
+        batch.push(velvet.store.WatchProgress {
+            media_id: id, kind: kind_name(p.kind), title: p.title.clone(), season: p.season, episode: p.episode,
+            position_secs: p.position_secs, duration_secs: p.duration_secs, percent, watched: p.watched || percent >= 95.0,
+            last_played: p.last_played.instant,
+        })
+    }
+    let changed = db.save_progress_batch(q.viewer, batch)?
+    ok("{\"ok\":true,\"received\":${items.len()},\"upserted\":$changed}")
+}
+
+priv fn card(mut db: velvet.store.Store, id: str, title: str, kind: velvet.proto.MediaKind) -> velvet.proto.MediaItem
+    needs { velvet.store.Native } fails { velvet.native.sqlite.SqlError, std.json.Bad }
+{
+    if db.catalog_item(id)? is .Some(payload) { return std.json.decode<velvet.proto.MediaItem>(payload)? }
+    velvet.proto.MediaItem {
+        id: id.clone(), title: title.clone(), kind, ids: velvet.proto.ExternalIds {}, overview: "", genres: [],
+        palette: velvet.proto.AdaptivePalette.default(),
+    }
+}
+
+priv fn home(r: Runtime, viewer: str, mut db: velvet.store.Store) -> Response
+    needs { Services } fails { velvet.native.sqlite.SqlError, std.json.Bad }
+{
+    let items: Vec<velvet.proto.MediaItem> = []
+    for p in db.recent_progress(viewer, 100)? {
+        if p.watched || p.percent >= 95.0 { continue }
+        let .Some(kind) = velvet.proto.MediaKind.parse(p.kind) else { continue }
+        let item = card(mut db, p.media_id, p.title, kind)?
+        item.progress = .Some(velvet.proto.WatchProgress {
+            media_id: p.media_id.clone(), kind, title: p.title.clone(), season: p.season, episode: p.episode,
+            position_secs: p.position_secs, duration_secs: p.duration_secs, percent: p.percent, watched: p.watched,
+            last_played: velvet.proto.UtcTimestamp { instant: p.last_played },
+        })
+        items.push(move item)
+    }
+    let rails: Vec<velvet.proto.HomeRail> = []
+    if !items.is_empty() {
+        rails.push(velvet.proto.HomeRail {
+            id: "continue_watching", section: "home", title: "Continue Watching", card_style: .Landscape, items,
+        })
+    }
+    for payload in db.rails()? { rails.push(std.json.decode<velvet.proto.HomeRail>(payload)?) }
+    ok(std.json.encode(velvet.proto.HomeSnapshot {
+        brain_name: r.config.name.clone(), generated_at: velvet.proto.UtcTimestamp { instant: std.sys.Clock.wall() }, rails,
+    }))
+}
+
+priv fn save(body: str, viewer: str, mut db: velvet.store.Store) -> Response
+    needs { Services } fails { velvet.native.sqlite.SqlError, velvet.native.crypto.Error, velvet.store.ViewerError }
+{
+    let .Ok(t) = try std.json.decode<velvet.proto.SetSavedRequest>(body) else { return bad() }
+    let id = t.media_id.trim()
+    if id.is_empty() { return bad() }
+    if t.saved {
+        db.save_title(viewer, velvet.store.SavedTitle {
+            media_id: id.clone(), kind: kind_name(t.kind), title: t.title.clone(), work_id: t.work_id,
+        })?
+    } else {
+        let _ = db.unsave_title(viewer, id, t.work_id)?
+    }
+    ok(std.json.encode(velvet.proto.SetSavedResponse {
+        ok: true, canonical_key: velvet.store.canonical_key(id), media_id: id, saved: t.saved,
+    }))
+}
+
+priv fn saved(viewer: str, mut db: velvet.store.Store) -> Response
+    needs { velvet.store.Native } fails { velvet.native.sqlite.SqlError, std.json.Bad }
+{
+    let items: Vec<velvet.proto.MediaItem> = []
+    for id in db.saved_titles(viewer)? {
+        let kind = velvet.proto.MediaKind.parse(id[..id.find(":") ?? id.len()]) ?? velvet.proto.MediaKind.Movie
+        let item = card(mut db, id, id, kind)?
+        item.saved = true
+        items.push(move item)
+    }
+    ok(std.json.encode(velvet.proto.FeedPageResponse {
+        feed: "saved_all", title: "Saved", section: "all", page: 1, has_more: false, items,
+    }))
+}
+
+/// Rust stores the public profile alongside private playback preferences.
+priv fn public_profile(raw: str) -> velvet.proto.Profile fails { std.json.Bad } {
+    let c = std.json.Cursor.new(raw)
+    if c.get_field("profile")? is .Some(p) { return p.decode<velvet.proto.Profile>()? }
+    std.json.decode<velvet.proto.Profile>(raw)?
+}
+
+/// Until room grants and parental filtering are available, do not fall back to a
+/// different viewer or expose unfiltered data to a restricted profile.
+priv fn viewer_allowed(id: str, mut db: velvet.store.Store) -> bool
+    needs { velvet.store.Native } fails { velvet.native.sqlite.SqlError, std.json.Bad }
+{
+    if db.pin(id)?.is_some() { return false }
+    let .Some(raw) = db.profile(id)? else { return id == VIEWER }
+    let p = public_profile(raw)?
+    p.id == id && !p.is_kids && !p.pin_required && p.max_maturity.is_none() &&
+        p.unrated_policy == .Allow && p.source_policy.is_unrestricted()
+}
+
+priv fn profiles(viewer: str, mut db: velvet.store.Store) -> Response
+    needs { velvet.store.Native } fails { velvet.native.sqlite.SqlError, std.json.Bad }
+{
+    let rows: Vec<velvet.proto.Profile> = []
+    let everyone = velvet.proto.Profile {
+        id: VIEWER, name: "Everyone", avatar: "initials", color: "oxblood", source_matching: .Balanced, audio_mode: "sub",
+    }
+    for payload in db.profiles()? {
+        let p = public_profile(payload)?
+        if p.id == VIEWER { everyone = move p } else { rows.push(move p) }
+    }
+    let profiles: Vec<velvet.proto.Profile> = [everyone]
+    for p in move rows { profiles.push(move p) }
+    for p in mut profiles {
+        if db.pin(p.id)? is .Some(pin) {
+            p.pin_required = true
+            p.pin_length = .Some(pin.pin_len)
+        }
+    }
+    ok(std.json.encode(velvet.proto.Profiles { profiles, active_id: viewer.clone(), default_id: VIEWER }))
+}
+
+priv fn parameter(q: Request, key: str) -> str {
+    let prefix = "$key="
+    for pair in q.query.split("&") {
+        if pair.starts_with(prefix) { return pair[prefix.len()..].clone() }
+    }
+    ""
+}
+
+priv fn radar(q: Request, mut db: velvet.store.Store) -> Response
+    needs { velvet.store.Native } fails { velvet.native.sqlite.SqlError, std.json.Bad }
+{
+    let items: Vec<velvet.proto.RadarEntry> = []
+    for row in db.radar_entries(q.viewer, parameter(q, "device_id"), parameter(q, "policy"))? {
+        let assessment = if row.result_json is .Some(payload) { std.json.decode<velvet.proto.RadarAssessment>(payload)? }
+            else { velvet.proto.RadarAssessment { state: .Waiting, summary: "", confidence: .Unknown, found: 0, total: 0, checked_at: 0 } }
+        items.push(velvet.proto.RadarEntry {
+            request: std.json.decode<velvet.proto.RadarRequest>(row.request_json)?, revision: row.revision.clone(),
+            newly_ready: assessment.state == .Ready && !row.acknowledged, assessment, arrived: row.arrived,
+        })
+    }
+    ok(std.json.encode(velvet.proto.Radar { items }))
+}

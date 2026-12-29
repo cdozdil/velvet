@@ -1,0 +1,255 @@
+/// One request per connection. Bound headers, bodies, descriptors and idle time independently.
+/// The listener, API replies and large file transfers share a level-triggered readiness queue.
+namespace velvet.brain
+
+priv const HEAD_LIMIT: u64 = 16384
+priv const BODY_LIMIT: u64 = 1024 * 1024
+priv const CLIENT_LIMIT: u64 = 64
+priv const LISTENER: std.sys.Token = std.sys.Token { raw: 0 }
+
+priv struct Request {
+    method: str = ""
+    path: str = ""
+    query: str = ""
+    viewer: str = velvet.store.HOUSEHOLD
+    forwarded: bool = false
+    origin: Option<str> = .None
+    bearer: str = ""
+    range: str = ""
+    length: u64 = 0
+    body: str = ""
+}
+
+priv struct Response {
+    status: str = "200 OK"
+    mime: str = "application/json"
+    extra: str = "Cache-Control: no-store\r\n"
+    body: str = ""
+    file: str = ""
+    ranges: bool = false
+}
+
+priv fn reject(status: str) -> Response {
+    Response { status: status.clone(), body: "{\"error\":${std.json.encode(status)}}" }
+}
+
+priv fn bad() -> Response { reject("400 Bad Request") }
+priv fn missing() -> Response { reject("404 Not Found") }
+priv fn wrong_method() -> Response { reject("405 Method Not Allowed") }
+priv fn denied() -> Response { reject("401 Unauthorized") }
+priv fn internal() -> Response { reject("500 Internal Server Error") }
+priv fn ok(move body: str) -> Response { Response { body } }
+
+priv fn parse_head(raw: [u8]) -> Option<Request> {
+    let .Ok(head) = try std.text.from_utf8_slice(raw) else { return .None }
+    let lines = head.split("\r\n")
+    if lines.is_empty() { return .None }
+    let first = lines[0].split(" ")
+    if first.len() != 3 || first[0].is_empty() || !first[1].starts_with("/") ||
+        (first[2] != "HTTP/1.1" && first[2] != "HTTP/1.0") { return .None }
+    for b in raw {
+        if (b < 32 && b != 9 && b != 13 && b != 10) || b == 127 { return .None }
+    }
+    for line in lines {
+        if line.contains("\n") || line.contains("\r") { return .None }
+    }
+    let target = first[1]
+    let cut = target.find("?") ?? target.len()
+    let q = Request { method: first[0].clone(), path: target[..cut].clone() }
+    if cut < target.len() { q.query = target[cut + 1..].clone() }
+    let seen: Set<str> = Set.new()
+    for line in lines[1..] {
+        let .Ok(at) = try line.find(":") else { return .None }
+        let name = std.text.ascii_lower_str(line[..at].clone())
+        if name.is_empty() || name.contains(" ") || name.contains("\t") { return .None }
+        let value = line[at + 1..].trim()
+        if name == "transfer-encoding" || name == "expect" { return .None }
+        if name == "host" || name == "x-velvet-profile" || name == "content-length" || name == "authorization" || name == "origin" || name == "range" {
+            if !seen.insert(name.clone()) { return .None }
+        }
+        if name == "x-velvet-profile" {
+            if value.is_empty() || value.len() > 128 { return .None }
+            q.viewer = value.clone()
+        }
+        if name == "forwarded" || name.starts_with("x-forwarded-") { q.forwarded = true }
+        if name == "host" && value.is_empty() { return .None }
+        if name == "content-length" {
+            if value.is_empty() { return .None }
+            for i in 0..value.len() { if value.byte(i) < '0' || value.byte(i) > '9' { return .None } }
+            q.length = std.num.parse_u64(value) ?? std.u64.MAX
+        }
+        if name == "authorization" && value.starts_with("Bearer ") { q.bearer = token(value[7..]) }
+        if name == "origin" { q.origin = .Some(value.clone()) }
+        if name == "range" { q.range = value.clone() }
+    }
+    if first[2] == "HTTP/1.1" && !seen.contains("host") { return .None }
+    .Some(q)
+}
+
+priv linear struct Client {
+    socket: std.os.Fd
+    id: u64
+    deadline: u64
+    input: std.bytes.Bytes
+    output: std.bytes.Bytes
+    sent: u64 = 0
+    header: u64 = 0
+    request: Request = Request {}
+    file: Option<std.os.Fd>
+    offset: u64 = 0
+    left: u64 = 0
+}
+
+priv fn close(move c: Client) needs { std.sys.Net, std.sys.Fs } {
+    let Client { socket, file, .. } = move c
+    std.sys.Net.close_quiet(move socket)
+    if move file is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+}
+
+priv fn prepare(mut c: Client, move reply: Response) needs { std.sys.Fs } {
+    let length = reply.body.len()
+    if !reply.file.is_empty() {
+        let .Some((fd, size)) = open_regular(reply.file) else {
+            prepare(mut c, missing())
+            return
+        }
+        if std.mem.replace(mut c.file, .Some(move fd)) is .Some(old) { std.sys.Fs.close_quiet(move old) }
+        length = size
+        if reply.ranges {
+            reply.extra.push("Accept-Ranges: bytes\r\n")
+            match velvet.native.stream.parse_range(c.request.range, size) {
+                .Whole => ()
+                .Part { first, last } => {
+                    reply.status = "206 Partial Content"
+                    reply.extra.push("Content-Range: bytes $first-$last/$size\r\n")
+                    c.offset = first
+                    length = last - first + 1
+                }
+                .Unsatisfiable => {
+                    reply.status = "416 Range Not Satisfiable"
+                    reply.extra.push("Content-Range: bytes */$size\r\n")
+                    length = 0
+                }
+            }
+        }
+        if c.request.method != "HEAD" { c.left = length }
+    }
+    c.output.push_str("HTTP/1.1 ${reply.status}\r\nContent-Type: ${reply.mime}\r\nContent-Length: $length\r\n${reply.extra}X-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n")
+    if c.request.method != "HEAD" { c.output.push_str(reply.body) }
+    c.input = std.bytes.Bytes.new()
+    c.request = Request {}
+}
+
+priv fn open_regular(path: str) -> Option<(std.os.Fd, u64)> needs { std.sys.Fs } {
+    let .Ok(st) = try std.sys.Fs.stat(path) else { return .None }
+    if st.kind != .File { return .None }
+    let .Ok(fd) = try std.sys.Fs.open(path, .Read) else { return .None }
+    if (try std.sys.Fs.stat_fd(fd)) is .Ok(actual) && actual.file_id() == st.file_id() {
+        return .Some((move fd, actual.len))
+    }
+    std.sys.Fs.close_quiet(move fd)
+    .None
+}
+
+priv fn read_request(mut c: Client, r: Runtime, identity: velvet.native.crypto.BrainIdentity, mut db: velvet.store.Store)
+    needs { Services, std.sys.Net } fails { std.sys.IoError }
+{
+    let n = std.sys.Net.recv_upto(c.socket, mut c.input, 16384)?
+    if c.header == 0 {
+        let end = std.bytes.find(c.input, 0, c.input.len(), "\r\n\r\n")
+        if end > HEAD_LIMIT { prepare(mut c, reject("413 Payload Too Large")); return }
+        if end == c.input.len() {
+            if n == 0 { prepare(mut c, bad()) }
+            return
+        }
+        let .Some(q) = parse_head(c.input.view_of()[..end]) else { prepare(mut c, bad()); return }
+        if q.length > BODY_LIMIT { prepare(mut c, reject("413 Payload Too Large")); return }
+        c.request = move q
+        c.header = end + 4
+    }
+    let end = c.header + c.request.length
+    if c.input.len() < end {
+        if n == 0 { prepare(mut c, bad()) }
+        return
+    }
+    let .Ok(body) = try std.text.from_utf8_slice(c.input.view_of()[c.header..end]) else { prepare(mut c, bad()); return }
+    c.request.body = move body
+    let reply = route(c.request, r, identity, mut db) ?? internal()
+    prepare(mut c, move reply)
+}
+
+priv fn send(mut c: Client) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    if c.sent < c.output.len() {
+        c.sent += std.sys.Net.send_from(c.socket, c.output, c.sent)?
+        if c.sent < c.output.len() { return true }
+    }
+    if c.left == 0 { return false }
+    let .Some(file) = c.file else { return false }
+    let n = std.sys.Net.sendfile(c.socket, file, c.offset, std.num.min(c.left, 16 * velvet.readahead.BLOCK_BYTES))?
+    if n == 0 { return false }
+    c.offset += n
+    c.left -= n
+    c.deadline = std.sys.Clock.now() + 30000000000
+    c.left > 0
+}
+
+priv fn step(mut c: Client, mut poll: std.sys.Poller, r: Runtime, identity: velvet.native.crypto.BrainIdentity, mut db: velvet.store.Store)
+    -> bool needs { Network }
+{
+    try {
+        if c.output.is_empty() {
+            read_request(mut c, r, identity, mut db)?
+            if c.output.is_empty() { return true }
+            std.sys.Poll.modify_fd(mut poll, c.socket.borrow(), std.sys.Token { raw: c.id }, .of(.Writable))?
+        }
+        send(mut c)?
+    } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => true
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn serve(addr: std.sys.SocketAddr, stop: std.sys.SignalWatcher, r: Runtime, identity: velvet.native.crypto.BrainIdentity, mut db: velvet.store.Store)
+    needs { Network, std.sys.Signals } fails { std.sys.IoError }
+{
+    let listener = std.sys.Net.listen(addr, reuse_addr: true)?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let poll = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poll) }
+    std.sys.Poll.register_fd(mut poll, listener.borrow(), LISTENER, .of(.Readable))?
+    let clients = Vec.new_linear<Client>()
+    defer { Vec.drain_with(move clients) { move c => close(move c) } }
+    let id: u64 = 0
+    while std.sys.Signals.try_recv(stop)?.is_none() {
+        let events: Vec<std.sys.PollEvent> = []
+        let _ = std.sys.Poll.wait(mut poll, mut events, .Some(100000000))?
+        for event in events {
+            if event.token == LISTENER {
+                let .Ok(socket) = try std.sys.Net.accept_nonblocking(listener) else { continue }
+                id += 1
+                if Vec.len_linear(clients) >= CLIENT_LIMIT ||
+                    (try std.sys.Poll.register_fd(mut poll, socket.borrow(), std.sys.Token { raw: id }, .of(.Readable))) is .Err(_) {
+                    std.sys.Net.close_quiet(move socket)
+                    continue
+                }
+                Vec.push_linear(mut clients, Client {
+                    socket, id, input: std.bytes.Bytes.new(), output: std.bytes.Bytes.new(), file: .None,
+                    deadline: std.sys.Clock.now() + 10000000000,
+                })
+                continue
+            }
+            for i in 0..Vec.len_linear(clients) {
+                if clients[i].id != event.token.raw { continue }
+                if !step(mut clients[i], mut poll, r, identity, mut db) { clients[i].deadline = 0 }
+                break
+            }
+        }
+        let now = std.sys.Clock.now()
+        let i = Vec.len_linear(clients)
+        while i > 0 {
+            i -= 1
+            if clients[i].deadline <= now && (try Vec.swap_remove(mut clients, i)) is .Ok(gone) { close(move gone) }
+        }
+    }
+}

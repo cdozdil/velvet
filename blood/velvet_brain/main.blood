@@ -1,0 +1,194 @@
+namespace velvet.brain
+
+@derive(std.Json)
+priv struct Config {
+    name: str = "Velvet"
+    bind_addr: str = "127.0.0.1:7420"
+    data_dir: str = "data"
+    plugins_dir: str = "plugins/dist"
+    enable_web_remote: bool = false
+    web_remote_dir: str = "web-remote"
+    update_check: bool = false
+    require_auth: bool = false
+    lan_dir: str = ""
+}
+
+@derive(std.Json)
+priv struct Secrets { path: str = "" }
+
+@derive(std.Json)
+priv struct Settings { brain: Config, secrets: Secrets = Secrets {} }
+
+priv struct Runtime {
+    config: Config
+    started: u64
+    plugins: Vec<str> = []
+    cached: u64 = 0
+    fingerprint: str
+    mcp_token: str
+    lan_token: str
+    admin_token: str
+}
+
+priv bundle Services = { velvet.store.Native, std.sys.Clock, std.sys.Fs }
+priv bundle Network = { Services, std.sys.Net, std.sys.Poll }
+
+@derive(std.Json)
+priv struct Health {
+    status: str = "ok"
+    engine: str = "blood"
+    version: str = velvet.mcp.SERVER_VERSION
+    ranker: str = "pure-blood"
+    name: str
+    uptime_secs: u64
+    plugins_loaded: u64
+    plugin_ids: Vec<str>
+    plugins_cached: u64
+    parser_version: u32 = velvet.parse.PARSE_VERSION
+    schema_epoch: i64 = velvet.store.SCHEMA_EPOCH
+    fingerprint: str
+}
+
+priv fn health(r: Runtime) -> str needs { std.sys.Clock } {
+    std.json.encode(Health {
+        name: r.config.name.clone(), uptime_secs: (std.sys.Clock.now() - r.started) / 1000000000,
+        plugins_loaded: r.plugins.len(), plugin_ids: r.plugins.clone(), plugins_cached: r.cached,
+        fingerprint: r.fingerprint.clone(),
+    })
+}
+
+priv fn token(value: str) -> str {
+    velvet.mcp.validate_token_syntax(value).ok() ?? ""
+}
+
+priv fn mcp_secret(dir: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("VELVET_MCP_TOKEN") is .Some(t) { return token(t) }
+    let path = std.path.join(dir, "mcp.token")
+    let .Ok(st) = try std.sys.Fs.stat(path) else { return "" }
+    if st.kind != .File || st.mode & 0o077 != 0 { return "" }
+    let .Ok(raw) = try std.sys.Fs.read_regular_bounded_nofollow(path, velvet.mcp.MAX_MCP_TOKEN_FILE_BYTES) else { return "" }
+    token(raw.to_str() ?? "")
+}
+
+priv fn usage() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: velvet-brain [--config PATH] [serve | doctor --json | --version]")
+    2
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, velvet.native.crypto.Sys, velvet.native.sqlite.Sys, velvet.native.wasm.Sys } {
+        let args = std.os.args()
+        let path = "velvet.toml"
+        let command = ""
+        let json = false
+        let i: u64 = 0
+        while i < args.len() {
+            if args[i] == "--version" {
+                return if (try std.sys.Stdio.write_out("velvet-brain ${velvet.mcp.SERVER_VERSION} (blood)\n")) is .Ok(_) { 0 } else { 1 }
+            }
+            if args[i] == "--config" && i + 1 < args.len() {
+                i += 1
+                path = args[i].clone()
+            } else if args[i] == "--json" {
+                json = true
+            } else if command.is_empty() && (args[i] == "serve" || args[i] == "doctor") {
+                command = args[i].clone()
+            } else { return usage() }
+            i += 1
+        }
+        if json && command != "doctor" { return usage() }
+        // Never include a config value, path or native error payload in diagnostics.
+        let settings: Option<Settings> = try {
+            let document = toml.parse(std.sys.Fs.read_text(path)?)?
+            std.json.decode<Settings>(toml.encode_json(document, false))?
+        }
+        let .Some(cfg) = settings else {
+            std.sys.Stdio.eprintln("cannot read or parse velvet.toml")
+            return 2
+        }
+        let .Ok(addr) = try std.sys.SocketAddr.parse(cfg.brain.bind_addr) else { return usage() }
+        if cfg.brain.data_dir.is_empty() { return usage() }
+        start(cfg.brain, addr, command == "doctor") catch {
+            velvet.store.OpenError.Newer { epoch } => {
+                std.sys.Stdio.eprintln("refusing newer database schema epoch $epoch")
+                return 1
+            }
+            _ => {
+                std.sys.Stdio.eprintln("brain startup or service failed")
+                return 1
+            }
+        }
+        0
+    }
+}
+
+priv fn start(config: Config, addr: std.sys.SocketAddr, doctor: bool)
+    needs { Network, std.sys.Env, std.sys.Stdio, std.sys.Signals, velvet.native.wasm.Sys }
+    fails { std.sys.IoError, velvet.native.sqlite.SqlError, velvet.store.OpenError, velvet.native.crypto.Error,
+            velvet.native.crypto.IdentityError, velvet.native.wasm.Error }
+{
+    let started = std.sys.Clock.now()
+    let stop = std.sys.Signals.open([.Term, .Int])?
+    defer { let _ = try stop.close() }
+    let db = velvet.store.Store.open(std.path.join(config.data_dir, "velvet.db"))?
+    defer db.close()
+    let identity = velvet.native.crypto.BrainIdentity.load_or_create(config.data_dir)?
+    defer identity.close()
+    let r = Runtime {
+        config: config.clone(), started, fingerprint: identity.fingerprint()?,
+        mcp_token: mcp_secret(config.data_dir),
+        admin_token: token(std.sys.Env.var("VELVET_ADMIN_TOKEN") ?? ""),
+        lan_token: token(std.sys.Env.var("VELVET_LAN_TOKEN") ?? ""),
+    }
+    let engine = velvet.native.wasm.Engine.new(16)?
+    defer engine.close()
+    let components = Vec.new_linear<velvet.native.wasm.Component>()
+    defer { Vec.drain_with(move components) { move c => c.close() } }
+    if std.sys.Fs.exists(config.plugins_dir)? {
+        let files: Vec<str> = []
+        let suffix = ".component.wasm"
+        for entry in std.sys.Fs.list(config.plugins_dir)? {
+            if entry.kind == .File && entry.name.ends_with(suffix) { files.push(entry.name.clone()) }
+        }
+        files.sort()
+        for file in files {
+            let wasm = std.sys.Fs.read_regular_bounded_nofollow(std.path.join(config.plugins_dir, file), 64 * 1024 * 1024)?
+            let (component, source) = engine.load_cached(std.path.join(config.data_dir, "plugin-cache"), wasm)?
+            let id = plugin_id(component) ?? file[..file.len() - suffix.len()].clone()
+            Vec.push_linear(mut components, move component)
+            if source == .Cached { r.cached += 1 }
+            r.plugins.push(move id)
+            if std.sys.Signals.try_recv(stop)?.is_some() { return }
+        }
+    }
+    if doctor {
+        std.sys.Stdio.write_out("${health(r)}\n")?
+        return
+    }
+    if db.kv_get("pair_code")?.is_none() {
+        let bytes: [u8; 4] = [0; 4]
+        velvet.native.crypto.random_into(mut bytes)?
+        let reader = velvet.parse.ByteCursor.new(bytes)
+        let value = reader.read_be(bytes, 4) ?? 0
+        let padded = "${1000000 + value % 1000000}"
+        db.kv_set_absent([("pair_code", padded[1..].clone())])?
+    }
+    serve(addr, stop, r, identity, mut db)?
+}
+
+/// First field of both versions of plugin-meta is a length-prefixed UTF-8 id.
+/// A metadata call gets one fuel slice and no outbound HTTP.
+priv fn plugin_id(component: velvet.native.wasm.Component) -> Option<str> needs { velvet.native.wasm.Sys } {
+    for interface in ["catalog-provider@0.1.0", "scraper-provider@0.2.0", "debrid-provider@0.2.0",
+                      "evidence-provider@0.2.0", "scraper-provider@0.1.0", "debrid-provider@0.1.0"] {
+        let .Ok(call) = try component.call("velvet:provider/$interface", "meta", "") else { continue }
+        defer call.close()
+        let .Ok(.Done(frame)) = try call.step(1000) else { continue }
+        let reader = std.bytes.Reader.new(frame)
+        let n = reader.u32_le() ?? 0
+        if n == 0 || n > 128 { continue }
+        let .Some(id) = reader.take(n.to_u64()) else { continue }
+        return try std.text.from_utf8_slice(id)
+    }
+    .None
+}

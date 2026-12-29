@@ -1,0 +1,119 @@
+namespace velvet.brain
+
+priv fn authorized(q: Request, r: Runtime, mut db: velvet.store.Store, pairing: bool) -> bool
+    needs { velvet.store.Native } fails { velvet.native.sqlite.SqlError, velvet.native.crypto.Error }
+{
+    if q.bearer.is_empty() { return false }
+    if velvet.native.crypto.equal(q.bearer, r.admin_token) { return true }
+    let .Some(role) = db.role_of(velvet.native.crypto.sha256_hex(q.bearer)?)? else { return false }
+    !pairing || role is .Remote
+}
+
+@derive(std.Json)
+priv struct Challenge { nonce: str }
+
+priv fn route(q: Request, r: Runtime, identity: velvet.native.crypto.BrainIdentity, mut db: velvet.store.Store) -> Response
+    needs { Services }
+    fails { velvet.native.sqlite.SqlError, velvet.native.crypto.Error, velvet.store.ViewerError, std.json.Bad }
+{
+    let post = q.method == "POST"
+    let get = q.method == "GET"
+    if q.path == "/health" { return if get { ok(health(r)) } else { wrong_method() } }
+    if q.path == velvet.mcp.MCP_ENDPOINT_PATH {
+        if !post { return wrong_method() }
+        if !velvet.mcp.is_allowed_mcp_origin(q.origin) || q.bearer.is_empty() ||
+            !velvet.native.crypto.equal(q.bearer, r.mcp_token) { return denied() }
+        return rpc(q.body, r, mut db) catch { std.json.Bad { .. } => bad(), _ => ? }
+    }
+    let url = "http://${r.config.bind_addr}"
+    if q.origin is .Some(origin) && !velvet.policy.is_allowed_browser_origin(origin, url, .None) { return denied() }
+    if q.path == "/remote" || q.path.starts_with("/remote/") || q.path.starts_with("/api/v1/streams/lan/") {
+        return files(q, r)
+    }
+    if q.path == "/api/v1/identity/challenge" {
+        if !post { return wrong_method() }
+        let .Ok(input) = try std.json.decode<Challenge>(q.body) else { return bad() }
+        let nonce: [u8; 32] = [0; 32]
+        if input.nonce.len() != 64 || (std.enc.hex_decode(input.nonce, mut nonce) ?? 0) != 32 { return bad() }
+        return ok(std.json.encode(identity.prove(nonce, r.config.require_auth)?))
+    }
+    if q.path == "/api/v1/pairing" {
+        if !get { return wrong_method() }
+        let code = if !q.forwarded && authorized(q, r, mut db, true)? { db.kv_get("pair_code")? ?? "" } else { "" }
+        return ok(std.json.encode(velvet.proto.PairingInfo {
+            brain_name: r.config.name.clone(), lan_url: url.clone(), pair_code: code, remote_url: "$url/remote",
+        }))
+    }
+    if r.config.require_auth && !authorized(q, r, mut db, false)? { return denied() }
+    if q.path.starts_with("/api/v1/artwork/") { return files(q, r) }
+    if q.path == "/api/v1/profiles" { return if get { profiles(q.viewer, mut db)? } else { wrong_method() } }
+    if !viewer_allowed(q.viewer, mut db)? { return denied() }
+    if q.path == "/api/v1/home" { return if get { home(r, q.viewer, mut db)? } else { wrong_method() } }
+    if q.path == "/api/v1/devices/register" {
+        if !post { return wrong_method() }
+        let .Ok(profile) = try std.json.decode<velvet.proto.DeviceProfile>(q.body) else { return bad() }
+        if profile.device_id.trim().is_empty() || profile.device_id.len() > 256 { return bad() }
+        db.register_device(profile.device_id, std.json.encode(profile))?
+        return ok(r#"{"ok":true}"#)
+    }
+    if q.path == "/api/v1/progress" || q.path == "/api/v1/progress/batch" {
+        return if post { progress(q, mut db)? } else { wrong_method() }
+    }
+    if q.path == "/api/v1/saved" {
+        if get { return saved(q.viewer, mut db)? }
+        return if post { save(q.body, q.viewer, mut db)? } else { wrong_method() }
+    }
+    if q.path == "/api/v1/radar" { return if get { radar(q, mut db)? } else { wrong_method() } }
+    if q.path == "/api/v1/streams/resolve" { return if post { resolve(q.body, mut db)? } else { wrong_method() } }
+    missing()
+}
+
+/// Accept literal file names only. Neither encoded separators nor dot segments are decoded.
+/// The canonical target must equal the literal path under the configured root.
+priv fn asset(root: str, tail: str, ranges: bool, immutable: bool) -> Response needs { std.sys.Fs } {
+    if root.is_empty() || tail.is_empty() || tail.len() > 1024 { return missing() }
+    for part in tail.split("/") {
+        if part.is_empty() || part.starts_with(".") || part.contains("\\") || part.contains("%") { return missing() }
+    }
+    let .Ok(base) = try std.sys.Fs.resolve(root) else { return missing() }
+    let path = std.path.join(base, tail)
+    if (std.sys.Fs.resolve(path) ?? "") != path { return missing() }
+    let mime = if tail.ends_with(".webp") { "image/webp" }
+        else if tail.ends_with(".jpg") || tail.ends_with(".jpeg") { "image/jpeg" }
+        else if tail.ends_with(".png") { "image/png" }
+        else if tail.ends_with(".vet2") || tail.ends_with(".etc2") { velvet.artwork.ETC2_CONTENT_TYPE }
+        else if immutable { return missing() }
+        else if tail.ends_with(".mp4") { "video/mp4" }
+        else if tail.ends_with(".mkv") { "video/x-matroska" }
+        else if ranges { "application/octet-stream" }
+        else if tail.ends_with(".html") { "text/html; charset=utf-8" }
+        else if tail.ends_with(".js") { "text/javascript" }
+        else if tail.ends_with(".css") { "text/css" }
+        else if tail.ends_with(".woff2") { "font/woff2" }
+        else if tail.ends_with(".svg") { "image/svg+xml" }
+        else if tail.ends_with(".webmanifest") { "application/manifest+json" }
+        else { return missing() }
+    let extra = if immutable { "Cache-Control: public, max-age=31536000, immutable\r\n" } else { "Cache-Control: no-cache\r\n" }
+    Response { mime, file: path, ranges, extra }
+}
+
+priv fn files(q: Request, r: Runtime) -> Response needs { Services } {
+    if q.method != "GET" && q.method != "HEAD" { return wrong_method() }
+    let cfg = r.config
+    if q.path == "/remote" || q.path.starts_with("/remote/") {
+        if !cfg.enable_web_remote { return missing() }
+        let tail = if q.path.len() <= 8 { "index.html" } else { q.path[8..].clone() }
+        return asset(cfg.web_remote_dir, tail, false, false)
+    }
+    if q.path.starts_with("/api/v1/artwork/") {
+        let tail = q.path["/api/v1/artwork/".len()..].clone()
+        let parts = tail.split("/")
+        if parts.len() != 2 || velvet.artwork.ArtworkVariant.parse(parts[0]).is_none() { return missing() }
+        return asset(std.path.join(cfg.data_dir, "artwork"), tail, false, true)
+    }
+    // A dedicated capability for files explicitly staged in lan_dir. Never take a path from
+    // candidate metadata, and never use a pairing, admin or MCP token in a URL.
+    let parts = q.path.split("/")
+    if parts.len() != 7 || r.lan_token.is_empty() || !velvet.native.crypto.equal(parts[5], r.lan_token) { return missing() }
+    asset(cfg.lan_dir, parts[6], true, false)
+}

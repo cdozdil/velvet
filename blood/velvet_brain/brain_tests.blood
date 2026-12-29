@@ -1,0 +1,26 @@
+namespace velvet.brain
+
+test "HTTP framing is unambiguous even on repeated credentials and lengths" {
+    let first = "POST /mcp?x=y HTTP/1.1\r\nHost: localhost\r\n"
+    for field in ["Host: localhost", "Origin: x\r\norigin: y", "Content-Length: 1\r\ncontent-length: 1",
+                  "Authorization: x\r\nAUTHORIZATION: x", "Transfer-Encoding: chunked", "Content-Length: +10",
+                  "Content-Length : 1", "Invalid", "X: hi\nthere"] {
+        assert parse_head("$first$field").is_none()
+    }
+    let .Some(q) = parse_head("${first}Content-Length: 42") else { assert false; return }
+    assert q.path == "/mcp" && q.query == "x=y" && q.length == 42
+}
+
+test "truncated and non-UTF8 headers never index an absent field" {
+    let line: [u8] = "GET /é HTTP/1.1\r\nHost: localhost"
+    for i in 0..line.len() { let _ = parse_head(line[..i]) }
+    assert parse_head([255, 0, 13]).is_none()
+}
+
+test "profile conversion preserves hardware vetoes" {
+    let device = velvet.proto.DeviceProfile.generic("test")
+    device.supports_hevc = false
+    device.max_height = 1080
+    let p = profile(device)
+    assert !p.caps.supports_hevc && p.caps.max_height == 1080 && p.caps.audio_output == .StereoPcm
+}

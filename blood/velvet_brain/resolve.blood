@@ -1,0 +1,142 @@
+namespace velvet.brain
+
+/// Provider inputs deliberately have no score, veto, local-trust or measurement fields.
+@derive(std.Json)
+priv struct Input {
+    id: str = ""
+    raw_title: str
+    provider: str = ""
+    filename: Option<str> = .None
+    info_hash: Option<str> = .None
+    file_idx: Option<u32> = .None
+    size_bytes: u64 = 0
+    seeders: u32 = 0
+    cached: bool = false
+}
+
+@derive(std.Json)
+priv struct Resolve {
+    device_id: Option<str> = .None
+    kind: velvet.proto.MediaKind = .Movie
+    candidates: Vec<Input>
+}
+
+priv fn profile(p: velvet.proto.DeviceProfile) -> velvet.ranker.DeviceProfile {
+    velvet.ranker.DeviceProfile {
+        is_tv: p.device_class == .Tv, containers: p.containers.clone(),
+        caps: velvet.ranker.DeviceCaps {
+            supports_hevc: p.supports_hevc, supports_av1: p.supports_av1, supports_hdr10: p.supports_hdr10,
+            supports_dolby_vision: p.supports_dolby_vision, supports_dv_fel: p.supports_dv_fel, has_hi10p_hw: p.has_hi10p_hw,
+            supports_ordered_chapters: p.supports_ordered_chapters, max_height: p.max_height, max_bitrate_mbps: p.max_bitrate_mbps,
+            audio_output: match p.audio_output { .OpticalSpdif => .OpticalSpdif, .HdmiEarc => .HdmiEarc, .StereoPcm => .StereoPcm },
+        },
+    }
+}
+
+priv fn byte_value(v: Option<i64>) -> Option<u8> {
+    if v is .Some(n) && n >= 0 && n <= 255 { return .Some(n.to_u8()) }
+    .None
+}
+
+priv fn count(n: i64) -> u32 {
+    if n < 0 || n > 4294967295 { 0 } else { n.to_u32() }
+}
+
+priv fn truth(f: velvet.store.ReleaseFacts) -> velvet.ranker.ContainerTruth {
+    let w = f.width ?? 0
+    let h = f.height ?? 0
+    let tier: u16 = if w >= 3400 || h >= 2000 { 2160 } else if w >= 1700 || h >= 1000 { 1080 }
+        else if w >= 1100 || h >= 650 { 720 } else if h >= 560 { 576 } else if h > 0 || w > 0 { 480 } else { 0 }
+    velvet.ranker.ContainerTruth {
+        container: match f.container { "mkv" => .Mkv, "mp4" => .Mp4, "ts" => .Ts, "avi" => .Avi, _ => .Unknown },
+        vcodec: match f.vcodec ?? "" {
+            "avc" | "h264" => .Some(.Avc), "hevc" | "h265" => .Some(.Hevc), "av1" => .Some(.Av1),
+            "vp9" => .Some(.Vp9), "mpeg2" => .Some(.Mpeg2), "vc1" => .Some(.Vc1), _ => .None,
+        },
+        hdr: match f.hdr ?? "" {
+            "sdr" => .Some(.Sdr), "hlg" => .Some(.Hlg), "hdr10" => .Some(.Hdr10), "hdr10plus" => .Some(.Hdr10Plus),
+            "dv" => .Some(.Dv), "dv_hdr10" => .Some(.DvHdr10), _ => .None,
+        },
+        height: tier, bit_depth: byte_value(f.bit_depth) ?? 0, dv_profile: byte_value(f.dv_profile),
+        dv_bl_compat: byte_value(f.dv_bl_compat), dv_has_el: f.dv_has_el, has_ordered_chapters: f.has_ordered_chapters,
+        cues: match f.has_cues { 1 => .Present, 0 => .Absent, _ => .Unknown },
+        verified_size_bytes: std.num.max(f.size_bytes ?? 0, 0).to_u64(),
+        verified_duration_secs: count((f.duration_ms ?? 0) / 1000),
+    }
+}
+
+priv fn signals(mut db: velvet.store.Store, input: Input, model: str) -> velvet.ranker.CandidateSignals
+    needs { velvet.store.Native } fails { velvet.native.sqlite.SqlError }
+{
+    let signal = velvet.ranker.CandidateSignals {}
+    let .Some(hash) = input.info_hash else { return signal }
+    let idx: i64 = if input.file_idx is .Some(i) { i.to_i64() } else { -1 }
+    if db.facts(hash, idx)? is .Some(f) {
+        let t = truth(f)
+        signal.truth = .Some(t)
+        let ms = f.duration_ms ?? 0
+        if ms >= 60000 && t.verified_size_bytes <= std.u64.MAX / 8 {
+            let kbps = t.verified_size_bytes * 8 / ms.to_u64()
+            if kbps > 0 && kbps <= 4294967295 { signal.measured_kbps = .Some(kbps.to_u32()) }
+        }
+    }
+    if db.outcome(hash, idx, model)? is .Some(o) {
+        signal.outcome = velvet.ranker.OutcomeSignal {
+            plays_ok: count(o.plays_ok), decoder_fails: count(o.decoder_fails), heavy_drops: (o.avg_drops_pmin ?? 0.0) > 30.0,
+        }
+    }
+    signal
+}
+
+priv fn wire(c: velvet.ranker.StreamCandidate, input: Input) -> velvet.proto.StreamCandidate {
+    let p = c.parsed
+    velvet.proto.StreamCandidate {
+        id: c.id.clone(), provider: c.provider.clone(), raw_title: c.raw_title.clone(), filename: input.filename.clone(),
+        info_hash: input.info_hash.clone(), file_idx: input.file_idx, size_bytes: c.size_bytes, seeders: c.seeders,
+        cached: c.cached, score: c.score, veto: c.veto, why: c.why, provenance: c.provenance.clone(),
+        veto_line: c.veto_line.clone(), print: c.print.clone(),
+        optical_badge: match c.optical_badge {
+            .OpticalNative => .OpticalNative, .OpticalDownmix => .OpticalDownmix, .OpticalHeavy => .OpticalHeavy, .Unknown => .Unknown,
+        },
+        parsed: velvet.proto.ParsedRelease {
+            resolution: p.resolution, codec: p.codec.clone(), bit_depth: p.bit_depth, hdr: p.hdr.clone(),
+            audio: p.audio.clone(), channels: p.channels.clone(), is_remux: p.is_remux, is_webdl: p.is_webdl, is_cam: p.is_cam,
+            dv_profile: match p.dv_profile {
+                .None => .None
+                .Some(d) => .Some(match d {
+                    .Profile5 => .Profile5, .Profile7 => .Profile7, .Profile8 => .Profile8, .Fel => .Fel, .Mel => .Mel,
+                    .Hybrid => .Hybrid, .LikelyProfile7 => .LikelyProfile7,
+                })
+            },
+        },
+    }
+}
+
+priv fn resolve(body: str, mut db: velvet.store.Store) -> Response
+    needs { Services } fails { velvet.native.sqlite.SqlError, std.json.Bad }
+{
+    let start = std.sys.Clock.now()
+    let .Ok(request) = try std.json.decode<Resolve>(body) else { return bad() }
+    if request.candidates.len() > 512 { return bad() }
+    let device = velvet.proto.DeviceProfile.generic("")
+    if request.device_id is .Some(id) {
+        let .Some(payload) = db.device(id)? else { return missing() }
+        device = std.json.decode<velvet.proto.DeviceProfile>(payload)?
+    }
+    let rows: Vec<velvet.ranker.StreamCandidate> = []
+    let evidence: Vec<velvet.ranker.CandidateSignals> = []
+    for c in request.candidates {
+        if c.raw_title.trim().is_empty() || c.raw_title.len() > 4096 || (c.filename ?? "").len() > 4096 { return bad() }
+        if c.info_hash is .Some(hash) && hash.trim().is_empty() { return bad() }
+        rows.push(velvet.ranker.StreamCandidate {
+            id: c.id.clone(), provider: c.provider.clone(), raw_title: c.raw_title.clone(), filename: c.filename.clone() ?? "",
+            size_bytes: c.size_bytes, seeders: c.seeders, cached: c.cached,
+        })
+        evidence.push(signals(mut db, c, device.model)?)
+    }
+    let room = velvet.ranker.RoomPrefs { domain: match request.kind { .Movie => .Movie, .Series => .Tv, .Anime => .Anime } }
+    velvet.ranker.rank_candidates_v2_for_profile(mut rows.view_of_mut(), profile(device), room, evidence)
+    let candidates: Vec<velvet.proto.StreamCandidate> = []
+    for row in rows { candidates.push(wire(row, request.candidates[row.input_index])) }
+    ok(std.json.encode(velvet.proto.StreamResolveResponse { candidates, elapsed_ms: (std.sys.Clock.now() - start) / 1000000 }))
+}

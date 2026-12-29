@@ -1,0 +1,20 @@
+Package {
+    name: "velvet.brain"
+    version: "0.6.0"
+    entry: "velvet.brain.main"
+    deps: [
+        Dep { name: "toml", source: .Blood, caps: [] }
+        Dep { name: "velvet.proto", source: .Path { path: "../velvet_proto" }, caps: [] }
+        Dep { name: "velvet.ranker", source: .Path { path: "../velvet_ranker" }, caps: [] }
+        Dep { name: "velvet.policy", source: .Path { path: "../velvet_policy" }, caps: [] }
+        Dep { name: "velvet.artwork", source: .Path { path: "../velvet_artwork" }, caps: [] }
+        Dep { name: "velvet.parse", source: .Path { path: "../velvet_parse" }, caps: [] }
+        Dep { name: "velvet.readahead", source: .Path { path: "../velvet_readahead" }, caps: [] }
+        Dep { name: "velvet.mcp", source: .Path { path: "../velvet_mcp" }, caps: [] }
+        Dep { name: "velvet.native.crypto", source: .Path { path: "../velvet_native/crypto" }, caps: [.Fs], allow_ffi: true }
+        Dep { name: "velvet.native.sqlite", source: .Path { path: "../velvet_native/sqlite" }, caps: [], allow_ffi: true }
+        Dep { name: "velvet.native.wasm", source: .Path { path: "../velvet_native/wasm" }, caps: [.Fs], allow_ffi: true }
+        Dep { name: "velvet.native.stream", source: .Path { path: "../velvet_native/stream" }, caps: [.Fs, .Net] }
+        Dep { name: "velvet.store", source: .Path { path: "../velvet_store" }, caps: [.Fs], allow_ffi: true }
+    ]
+}

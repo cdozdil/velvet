@@ -1,0 +1,53 @@
+namespace velvet.brain
+
+priv fn tools() -> str {
+    let rows: Vec<str> = []
+    for t in velvet.mcp.tool_catalog() {
+        if t.name != "velvet_doctor" && t.name != "velvet_list_devices" { continue }
+        rows.push("{\"name\":${std.json.encode(t.name)},\"description\":${std.json.encode(t.description)},\"inputSchema\":{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false},\"annotations\":{\"readOnlyHint\":true}}")
+    }
+    "{\"tools\":[${std.text.join(rows, ",")}]}"
+}
+
+priv fn rpc(body: str, r: Runtime, mut db: velvet.store.Store) -> Response
+    needs { Services } fails { std.json.Bad, velvet.native.sqlite.SqlError }
+{
+    let input = std.json.Cursor.new(body)
+    let .Some(doc) = input.next_doc()? else { return bad() }
+    if !input.at_end() || doc.kind()? != .Object || doc.field("jsonrpc")?.as_str()? != "2.0" { return bad() }
+    let method = doc.field("method")?.as_str()?
+    let .Some(field) = doc.get_field("id")? else {
+        if method.starts_with("notifications/") { return Response { status: "202 Accepted" } }
+        return bad()
+    }
+    let id = match field.kind()? {
+        .Number => std.json.encode(field.as_i64()?)
+        .Str => std.json.encode(field.as_str()?)
+        _ => return bad()
+    }
+    if method == "initialize" {
+        let requested: Option<str> = if doc.get_field("params")? is .Some(p) { p.opt_str("protocolVersion")? } else { .None }
+        return ok(velvet.mcp.render_initialize_result(id, velvet.mcp.negotiate_version(requested)))
+    }
+    let result = if method == "tools/list" { tools() }
+        else if method == "tools/call" {
+            let params = doc.field("params")?
+            if params.get_field("arguments")? is .Some(args) {
+                let fields = args
+                if fields.kind()? != .Object || fields.next_field()?.is_some() {
+                    return ok(velvet.mcp.render_rpc_error(id, -32602, "Unexpected arguments"))
+                }
+            }
+            let payload = match params.field("name")?.as_str()? {
+                "velvet_doctor" => health(r)
+                "velvet_list_devices" => {
+                    let devices: Vec<velvet.proto.DeviceProfile> = []
+                    for raw in db.devices()? { devices.push(std.json.decode<velvet.proto.DeviceProfile>(raw)?) }
+                    "{\"devices\":${std.json.encode(devices)}}"
+                }
+                _ => return ok(velvet.mcp.render_rpc_error(id, -32602, "Unknown tool"))
+            }
+            "{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(payload)}}],\"structuredContent\":$payload,\"isError\":false}"
+        } else { return ok(velvet.mcp.render_rpc_error(id, -32601, "Method not found")) }
+    ok("{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}")
+}
