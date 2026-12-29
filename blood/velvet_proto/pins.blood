@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: MIT
+namespace velvet.proto
+
+@derive(Copy, std.Json)
+pub struct PinRevision {
+    pub pin_id: i64,
+    pub revision: i64,
+}

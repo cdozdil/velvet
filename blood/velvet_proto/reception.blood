@@ -1,0 +1,302 @@
+// SPDX-License-Identifier: MIT
+namespace velvet.proto
+
+@derive(Copy, std.Json)
+pub struct ReceptionPrefs {
+    pub reviews_enabled: bool,
+    pub rev: u64 = 0,
+}
+
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ReceptionPrefsPatch {
+    pub reviews_enabled: bool,
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum ScoreTier {
+    Critics,
+    Audience,
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum ScoreScale {
+    Percent,
+    OutOf10,
+    OutOf100,
+    OutOf5,
+    OutOf4,
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum ScoreSource {
+    RtCritics,
+    Metacritic,
+    Ebert,
+    Imdb,
+    RtAudience,
+    Letterboxd,
+    Trakt,
+    Mal,
+}
+
+@derive(Copy)
+pub struct ReceptionScore {
+    pub source: ScoreSource,
+    pub tier: ScoreTier,
+    pub value: f32,
+    pub scale: ScoreScale,
+    pub votes: Option<u64> = .None,
+    pub thin: bool = false,
+}
+
+@derive(Copy, std.Json)
+priv struct ReceptionScoreInput {
+    source: ScoreSource,
+    tier: ScoreTier,
+    value: f32,
+    scale: ScoreScale,
+    @std.Json(omit_empty) votes: Option<u64> = .None,
+    thin: bool = false,
+}
+
+impl std.Json for ReceptionScore {
+    fn to_json(x: ReceptionScore, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{")
+        let start = at
+        put_field(mut out, mut at, start, "source", x.source)
+        put_field(mut out, mut at, start, "tier", x.tier)
+        put_field(mut out, mut at, start, "value", x.value)
+        put_field(mut out, mut at, start, "scale", x.scale)
+        if x.votes.is_some() { put_field(mut out, mut at, start, "votes", x.votes) }
+        if x.thin { put_field(mut out, mut at, start, "thin", x.thin) }
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> ReceptionScore fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> ReceptionScore fails { std.json.Bad } {
+        let v: ReceptionScoreInput = std.Json.from_json_at(bytes, mut at, depth)?
+        ReceptionScore {
+            source: v.source,
+            tier: v.tier,
+            value: v.value,
+            scale: v.scale,
+            votes: v.votes,
+            thin: v.thin,
+        }
+    }
+    fn absent() -> ReceptionScore fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "ReceptionScore", found: .Missing }
+    }
+}
+
+pub struct ReceptionScoresBlock {
+    pub items: Vec<ReceptionScore>,
+    pub observed_at: str,
+    pub stale: bool = false,
+}
+
+@derive(std.Json)
+priv struct ReceptionScoresBlockInput {
+    items: Vec<ReceptionScore>,
+    observed_at: str,
+    stale: bool = false,
+}
+
+impl std.Json for ReceptionScoresBlock {
+    fn to_json(x: ReceptionScoresBlock, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{")
+        let start = at
+        put_field(mut out, mut at, start, "items", x.items)
+        put_field(mut out, mut at, start, "observed_at", x.observed_at)
+        if x.stale { put_field(mut out, mut at, start, "stale", x.stale) }
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> ReceptionScoresBlock fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> ReceptionScoresBlock fails { std.json.Bad } {
+        let v: ReceptionScoresBlockInput = std.Json.from_json_at(bytes, mut at, depth)?
+        ReceptionScoresBlock {
+            items: v.items,
+            observed_at: v.observed_at,
+            stale: v.stale,
+        }
+    }
+    fn absent() -> ReceptionScoresBlock fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "ReceptionScoresBlock", found: .Missing }
+    }
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum ReviewTier {
+    QuickTake,
+    FullReview,
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum ReviewSource {
+    Trakt,
+    Tmdb,
+    Anilist,
+}
+
+@derive(std.Json)
+@std.Json(tag: "kind", rename_all: "snake_case")
+pub enum ReviewSegment {
+    Text {
+        text: str,
+    },
+    Spoiler {
+        text: str,
+    },
+}
+
+pub struct ReceptionReview {
+    pub id: str,
+    pub tier: ReviewTier,
+    pub source: ReviewSource,
+    pub author: str,
+    pub body: str,
+    pub segments: Vec<ReviewSegment> = [],
+    pub rating: Option<f32> = .None,
+    pub rating_scale: Option<ScoreScale> = .None,
+    pub likes: Option<u64> = .None,
+    pub spoiler: bool = false,
+    pub spoiler_checked: bool = true,
+    pub word_count: u32,
+    pub created_at: Option<str> = .None,
+    pub related_full_id: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct ReceptionReviewInput {
+    id: str,
+    tier: ReviewTier,
+    source: ReviewSource,
+    author: str,
+    body: str,
+    @std.Json(omit_empty) segments: Vec<ReviewSegment> = [],
+    @std.Json(omit_empty) rating: Option<f32> = .None,
+    @std.Json(omit_empty) rating_scale: Option<ScoreScale> = .None,
+    @std.Json(omit_empty) likes: Option<u64> = .None,
+    spoiler: bool = false,
+    spoiler_checked: bool = true,
+    word_count: u32,
+    @std.Json(omit_empty) created_at: Option<str> = .None,
+    @std.Json(omit_empty) related_full_id: Option<str> = .None,
+}
+
+impl std.Json for ReceptionReview {
+    fn to_json(x: ReceptionReview, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{")
+        let start = at
+        put_field(mut out, mut at, start, "id", x.id)
+        put_field(mut out, mut at, start, "tier", x.tier)
+        put_field(mut out, mut at, start, "source", x.source)
+        put_field(mut out, mut at, start, "author", x.author)
+        put_field(mut out, mut at, start, "body", x.body)
+        if !x.segments.is_empty() { put_field(mut out, mut at, start, "segments", x.segments) }
+        if x.rating.is_some() { put_field(mut out, mut at, start, "rating", x.rating) }
+        if x.rating_scale.is_some() { put_field(mut out, mut at, start, "rating_scale", x.rating_scale) }
+        if x.likes.is_some() { put_field(mut out, mut at, start, "likes", x.likes) }
+        if x.spoiler { put_field(mut out, mut at, start, "spoiler", x.spoiler) }
+        if !x.spoiler_checked { put_field(mut out, mut at, start, "spoiler_checked", x.spoiler_checked) }
+        put_field(mut out, mut at, start, "word_count", x.word_count)
+        if x.created_at.is_some() { put_field(mut out, mut at, start, "created_at", x.created_at) }
+        if x.related_full_id.is_some() { put_field(mut out, mut at, start, "related_full_id", x.related_full_id) }
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> ReceptionReview fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> ReceptionReview fails { std.json.Bad } {
+        let v: ReceptionReviewInput = std.Json.from_json_at(bytes, mut at, depth)?
+        ReceptionReview {
+            id: v.id,
+            tier: v.tier,
+            source: v.source,
+            author: v.author,
+            body: v.body,
+            segments: v.segments,
+            rating: v.rating,
+            rating_scale: v.rating_scale,
+            likes: v.likes,
+            spoiler: v.spoiler,
+            spoiler_checked: v.spoiler_checked,
+            word_count: v.word_count,
+            created_at: v.created_at,
+            related_full_id: v.related_full_id,
+        }
+    }
+    fn absent() -> ReceptionReview fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "ReceptionReview", found: .Missing }
+    }
+}
+
+pub struct ReceptionReviewsBlock {
+    pub quick_takes: Vec<ReceptionReview>,
+    pub full_reviews: Vec<ReceptionReview>,
+    pub sources: Vec<ReviewSource>,
+    pub observed_at: str,
+    pub stale: bool = false,
+    pub partial_error: bool = false,
+}
+
+@derive(std.Json)
+priv struct ReceptionReviewsBlockInput {
+    quick_takes: Vec<ReceptionReview>,
+    full_reviews: Vec<ReceptionReview>,
+    sources: Vec<ReviewSource>,
+    observed_at: str,
+    stale: bool = false,
+    partial_error: bool = false,
+}
+
+impl std.Json for ReceptionReviewsBlock {
+    fn to_json(x: ReceptionReviewsBlock, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{")
+        let start = at
+        put_field(mut out, mut at, start, "quick_takes", x.quick_takes)
+        put_field(mut out, mut at, start, "full_reviews", x.full_reviews)
+        put_field(mut out, mut at, start, "sources", x.sources)
+        put_field(mut out, mut at, start, "observed_at", x.observed_at)
+        if x.stale { put_field(mut out, mut at, start, "stale", x.stale) }
+        if x.partial_error { put_field(mut out, mut at, start, "partial_error", x.partial_error) }
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> ReceptionReviewsBlock fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> ReceptionReviewsBlock fails { std.json.Bad } {
+        let v: ReceptionReviewsBlockInput = std.Json.from_json_at(bytes, mut at, depth)?
+        ReceptionReviewsBlock {
+            quick_takes: v.quick_takes,
+            full_reviews: v.full_reviews,
+            sources: v.sources,
+            observed_at: v.observed_at,
+            stale: v.stale,
+            partial_error: v.partial_error,
+        }
+    }
+    fn absent() -> ReceptionReviewsBlock fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "ReceptionReviewsBlock", found: .Missing }
+    }
+}
+
+@derive(std.Json)
+pub struct MediaReceptionResponse {
+    pub media_id: str,
+    pub scores_configured: bool,
+    pub reviews_enabled: bool,
+    @std.Json(omit_empty) pub scores: Option<ReceptionScoresBlock> = .None,
+    @std.Json(omit_empty) pub reviews: Option<ReceptionReviewsBlock> = .None,
+    @std.Json(omit_empty) pub scores_error: Option<str> = .None,
+    @std.Json(omit_empty) pub reviews_error: Option<str> = .None,
+}

@@ -1,0 +1,31 @@
+// SPDX-License-Identifier: MIT
+namespace velvet.proto
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum ConnectionRole {
+    DirectedBy,
+    CreatedBy,
+    ScoredBy,
+    ProducedBy,
+    InCollection,
+    ShotBy,
+    SimilarTo,
+}
+
+@derive(std.Json)
+pub struct WorkConnection {
+    pub role: ConnectionRole,
+    pub kind: EdgeNodeKind,
+    pub id: str,
+    pub name: str,
+    pub titles: u32 = 0,
+    pub caption: str = "",
+}
+
+@derive(Copy, std.Json)
+pub struct SeriesRun {
+    pub episodes: u16,
+    pub total_mins: u32,
+    @std.Json(omit_empty) pub finished_year: Option<u16> = .None,
+}

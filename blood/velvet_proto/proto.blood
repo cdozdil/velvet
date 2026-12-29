@@ -1,3 +1,179 @@
+// SPDX-License-Identifier: MIT
 namespace velvet.proto
 
-pub const PROTOCOL_VERSION: u32 = 1u32
+pub const PROTOCOL_VERSION: u32 = 1
+
+priv fn put_field<T: std.Json>(mut out: [u8], mut at: u64, start: u64, key: str, value: T) {
+    if at != start { std.json.put(mut out, mut at, ",") }
+    std.Json.to_json(key, mut out, mut at)
+    std.json.put(mut out, mut at, ":")
+    std.Json.to_json(value, mut out, mut at)
+}
+
+@derive(Copy, Eq)
+pub struct Rgb {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+}
+
+priv fn component(mut input: std.json.Pull) -> u8 fails { std.json.Bad } {
+    if input.next_elem_kind()?.is_none() {
+        fail std.json.Bad { at: input.offset(), expected: "RGB component", found: .Missing }
+    }
+    input.decode<u8>()?
+}
+
+impl std.Json for Rgb {
+    fn to_json(x: Rgb, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "[")
+        std.Json.to_json(x.r, mut out, mut at)
+        std.json.put(mut out, mut at, ",")
+        std.Json.to_json(x.g, mut out, mut at)
+        std.json.put(mut out, mut at, ",")
+        std.Json.to_json(x.b, mut out, mut at)
+        std.json.put(mut out, mut at, "]")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Rgb fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Rgb fails { std.json.Bad } {
+        if at > bytes.len() || depth >= std.json.MAX_DEPTH {
+            fail std.json.Bad { at, expected: "RGB triplet", found: .Other }
+        }
+        // Decode exactly three bytes without materializing an arbitrary array.
+        let input = std.json.Pull.new(bytes[at..])
+        input.enter_array()?
+        let r = component(mut input)?
+        let g = component(mut input)?
+        let b = component(mut input)?
+        if input.next_elem_kind()?.is_some() {
+            fail std.json.Bad { at, expected: "RGB triplet", found: .Other }
+        }
+        at += input.offset()
+        Rgb { r, g, b }
+    }
+    fn absent() -> Rgb fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "RGB triplet", found: .Missing }
+    }
+}
+
+test "rgb" {
+    let x = std.json.decode<Rgb>("[1,2,3]")?
+    assert std.json.encode(x) == "[1,2,3]"
+}
+
+@derive(Copy, std.Json)
+@std.Json(transparent)
+pub struct PlaybackBufferTelemetry { pub buffer: PlaybackBuffer }
+
+pub fn SourcePolicy.is_unrestricted(p: SourcePolicy) -> bool {
+    p.allow_external_sources && p.allow_catalog_search &&
+        p.allowed_local_libraries.is_none() && p.allowed_adapter_libraries.is_none()
+}
+
+pub fn DeviceProfile.fire_tv_aftdct31(id: str) -> DeviceProfile {
+    DeviceProfile {
+        device_id: id.clone(), name: "Living Room Fire TV", model: "AFTDCT31",
+        max_width: 3840, max_height: 2160, supports_hevc: true, supports_av1: true,
+        supports_dolby_vision: true, supports_hdr10: true,
+        audio_output: .OpticalSpdif, max_bitrate_mbps: 65,
+    }
+}
+
+pub fn DeviceProfile.chromecast_sabrina(id: str) -> DeviceProfile {
+    let p = DeviceProfile.fire_tv_aftdct31(id)
+    p.name = "Chromecast (sabrina)"
+    p.model = "sabrina"
+    p.supports_av1 = false
+    p
+}
+
+pub fn DeviceProfile.generic(id: str) -> DeviceProfile {
+    DeviceProfile {
+        device_id: id.clone(), name: "Generic screen", model: "",
+        max_width: 3840, max_height: 2160, supports_hevc: true, supports_av1: false,
+        supports_dolby_vision: false, supports_hdr10: true, hdr_display: true,
+        audio_output: .StereoPcm, max_bitrate_mbps: 60,
+    }
+}
+
+/// Chrono DateTime<Utc> uses 0, 3, 6 or 9 fractional digits. The Blood
+/// timestamp representation is bounded to signed nanoseconds since 1970.
+@derive(Copy, Eq)
+pub struct UtcTimestamp { pub instant: std.time.Timestamp }
+
+impl std.Json for UtcTimestamp {
+    fn to_json(x: UtcTimestamp, mut out: [u8], mut at: u64) {
+        let s = std.time.format_rfc3339(x.instant)
+        if s.len() > 20 && s.ends_with("Z") {
+            let fraction = s.len() - 21
+            let padded = s[0..s.len()-1].clone()
+            if fraction % 3 == 1 { padded.push("00") }
+            if fraction % 3 == 2 { padded.push("0") }
+            padded.push("Z")
+            std.Json.to_json(padded, mut out, mut at)
+        } else {
+            std.Json.to_json(s, mut out, mut at)
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> UtcTimestamp fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> UtcTimestamp fails { std.json.Bad } {
+        let s: str = std.Json.from_json_at(bytes, mut at, depth)?
+        let .Some(instant) = (try std.time.parse_rfc3339(s)).ok() else {
+            fail std.json.Bad { at, expected: "RFC3339 timestamp", found: .Other }
+        }
+        UtcTimestamp { instant }
+    }
+    fn absent() -> UtcTimestamp fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "RFC3339 timestamp", found: .Missing }
+    }
+}
+
+pub fn MediaKind.parse(raw: str) -> Option<MediaKind> {
+    match raw {
+        "movie" | "movies" => .Some(.Movie),
+        "series" | "tv" | "tvshow" | "show" => .Some(.Series),
+        "anime" => .Some(.Anime),
+        _ => .None,
+    }
+}
+
+pub fn MediaKind.tmdb_path(kind: MediaKind) -> str {
+    if kind == .Movie { "movie" } else { "tv" }
+}
+
+pub fn AdapterKind.parse(raw: str) -> Option<AdapterKind> {
+    match std.text.ascii_lower_str(raw.trim()) {
+        "jellyfin" | "emby" => .Some(.Jellyfin),
+        "plex" => .Some(.Plex),
+        "webdav" | "dav" => .Some(.Webdav),
+        _ => .None,
+    }
+}
+
+pub fn AdaptivePalette.default() -> AdaptivePalette {
+    AdaptivePalette {
+        focus_rgb: Rgb {r:233,g:218,b:187},
+        ambient_rgb: Rgb {r:24,g:19,b:16},
+        on_focus_rgb: Rgb {r:18,g:16,b:14},
+    }
+}
+
+pub fn DeviceProfile.for_screen(screen: ScreenCaps, max_bitrate_mbps: u16) -> DeviceProfile {
+    let tall = screen.form != .Some(.Phone) && (screen.max_height ?? 0) >= 1440
+    let hdr = screen.hdr_display && ((screen.hevc_10 ?? screen.hevc) || (screen.av1_10 ?? screen.av1))
+    DeviceProfile {
+        device_id: "screen", name: "Browser screen", model: "",
+        max_width: if tall { 3840 } else { 1920 },
+        max_height: if tall { 2160 } else { 1080 },
+        supports_hevc: screen.hevc || (screen.hevc_10 ?? false),
+        supports_av1: screen.av1 || (screen.av1_10 ?? false),
+        supports_dolby_vision: false, supports_hdr10: hdr,
+        audio_output: .StereoPcm, max_bitrate_mbps, device_class: .Browser,
+        audio_decode: screen.audio_decode.clone(), hdr_display: screen.hdr_display,
+        containers: screen.containers.clone(),
+    }
+}

@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: MIT
+namespace velvet.proto
+
+@derive(Copy, std.Json)
+pub struct AnimeAiringInfo {
+    @std.Json(omit_empty) pub next_episode: Option<u32> = .None,
+    @std.Json(omit_empty) pub next_airing_at: Option<u64> = .None,
+    @std.Json(omit_empty) pub episode_count: Option<u32> = .None,
+    @std.Json(omit_empty) pub status: Option<WorkStatus> = .None,
+    @std.Json(omit_empty) pub season: Option<AnimeSeason> = .None,
+    @std.Json(omit_empty) pub season_year: Option<u16> = .None,
+}

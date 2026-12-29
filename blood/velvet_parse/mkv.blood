@@ -1,0 +1,300 @@
+namespace velvet.parse
+
+priv const SEGMENT: u64 = 0x18538067
+priv const CLUSTER: u64 = 0x1f43b675
+priv const CUES: u64 = 0x1c53bb6b
+
+@derive(Copy)
+priv struct Element {
+    id: u64,
+    body: ByteCursor,
+}
+
+// The marker belongs to an ID but not a size. Only a Segment or Cluster
+// may run to the containing boundary with the all-ones size sentinel.
+priv fn vint(mut c: ByteCursor, data: [u8], id: bool) -> (u64, bool) fails { ParseError } {
+    let first = c.read_be(data,1)?
+    if first == 0 { fail .Invalid }
+    let marker: u64 = 128
+    let n: u64 = 1
+    while first & marker == 0 {
+        marker >>= 1
+        n += 1
+    }
+    if id && n > 4 { fail .Invalid }
+    let prefix = if id { first } else { first - marker }
+    let value = (prefix << (8 * (n - 1))) | c.read_be(data,n - 1)?
+    (value, value == (1u64 << (7 * n)) - 1)
+}
+
+priv fn element(mut c: ByteCursor, data: [u8], mut budget: u64) -> Element fails { ParseError } {
+    spend(mut budget)?
+    let (id, _) = vint(mut c,data,true)?
+    let (size, unknown) = vint(mut c,data,false)?
+    if unknown && id != SEGMENT && id != CLUSTER { fail .Invalid }
+    let len = if unknown { c.remaining() } else { size }
+    Element { id, body: c.take(len)? }
+}
+
+priv fn mkv_info(mut f: ContainerFacts, mut c: ByteCursor, data: [u8], mut budget: u64) fails { ParseError } {
+    let duration: f64 = -1.0
+    while c.remaining() > 0 {
+        let e = element(mut c,data,mut budget)?
+        match e.id {
+            0x2ad7b1 => {
+                let scale = uint(e.body,data)?
+                if scale == 0 { fail .Invalid }
+                f.timestamp_scale_ns = scale
+            },
+            0x4489 => {
+                let bits = uint(e.body,data)?
+                duration = match e.body.remaining() {
+                    8 => std.f64.from_bits(bits),
+                    4 => std.f32.from_bits(bits.to_u32()).to_f64(),
+                    _ => { fail .Invalid },
+                }
+            },
+            0x3cb923 | 0x3eb923 => { f.segment_linked = true },
+            _ => {},
+        }
+    }
+    let ms = duration * f.timestamp_scale_ns.to_f64() / 1000000.0
+    if std.f64.is_finite(ms) && ms >= 0.0 && ms < 10000000000000.0 {
+        f.duration_ms = .Some(std.f64.round(ms).to_u64())
+    }
+}
+
+priv fn mkv_seek(mut f: ContainerFacts, mut c: ByteCursor, segment: ByteCursor, data: [u8], mut budget: u64) fails { ParseError } {
+    while c.remaining() > 0 {
+        let entry = element(mut c,data,mut budget)?
+        if entry.id != 0x4dbb { continue }
+        let row = entry.body
+        let id: u64 = 0
+        let pos: Option<u64> = .None
+        while row.remaining() > 0 {
+            let e = element(mut row,data,mut budget)?
+            if e.id == 0x53ab { id = uint(e.body,data)? }
+            if e.id == 0x53ac { pos = .Some(uint(e.body,data)?) }
+        }
+        if pos is .Some(n) {
+            if n >= segment.remaining() || id == 0 { fail .Invalid }
+            if f.seek_head.len() >= 1024 { fail .Limit }
+            // Record pointers as evidence. Never traverse a user-supplied graph.
+            f.seek_head.push(Seek { id, offset: segment.position() + n })
+            if id == CUES { f.has_cues = true }
+        }
+    }
+}
+
+priv fn mkv_mapping(mut t: Track, mut c: ByteCursor, data: [u8], mut budget: u64) fails { ParseError } {
+    let kind: u64 = 0
+    let extra: Option<ByteCursor> = .None
+    while c.remaining() > 0 {
+        let e = element(mut c,data,mut budget)?
+        if e.id == 0x41e7 { kind = uint(e.body,data)? }
+        if e.id == 0x41ed { extra = .Some(e.body) }
+    }
+    if kind == 0x64766343 || kind == 0x64767643 || kind == 0x64767743 {
+        if extra is .Some(record) { dovi(mut t,record,data)? }
+    }
+}
+
+priv fn mkv_track(root: ByteCursor, data: [u8], mut budget: u64) -> Track fails { ParseError } {
+    let t = Track {}
+    let config_bytes: Option<ByteCursor> = .None
+    let ietf: Option<str> = .None
+    let stack: Vec<Element> = [Element {id:0xae, body:root}]
+    while !stack.is_empty() {
+        let .Some(frame) = (try stack.pop()).ok() else { fail .Invalid }
+        let c = frame.body
+        if c.remaining() == 0 { continue }
+        let e = element(mut c,data,mut budget)?
+        stack.push(Element {id:frame.id, body:c})
+        let b = e.body
+        if frame.id == 0xae {
+            match e.id {
+                0xd7 => { t.track_idx = uint(b,data)? },
+                0x83 => {
+                    t.kind = match uint(b,data)? {
+                        1 => .Video, 2 => .Audio, 17 => .Subtitle, _ => .Other,
+                    }
+                },
+                0x86 => { t.codec_id = text_of(b,data)? },
+                0x63a2 => { config_bytes = .Some(b) },
+                0x88 => { t.is_default = uint(b,data)? != 0 },
+                0xb9 => { t.enabled = uint(b,data)? != 0 },
+                0x55aa => { t.is_forced = uint(b,data)? != 0 },
+                0x55ab => { t.is_sdh = uint(b,data)? != 0 },
+                0x55af => { t.is_commentary = uint(b,data)? != 0 },
+                0x22b59c => { t.lang = language(text_of(b,data)?) },
+                0x22b59d => { ietf = language(text_of(b,data)?) },
+                0x536e => { t.title = .Some(text_of(b,data)?) },
+                0x41e4 => { mkv_mapping(mut t,mut b,data,mut budget)? },
+                0xe0 | 0xe1 => { stack.push(e) },
+                _ => {},
+            }
+        } else if frame.id == 0xe0 {
+            match e.id {
+                0xb0 => { t.width = uint(b,data)? },
+                0xba => { t.height = uint(b,data)? },
+                0x53b8 => { t.stereo_3d = uint(b,data)? != 0 },
+                0x55b0 => { stack.push(e) },
+                _ => {},
+            }
+        } else if frame.id == 0x55b0 {
+            if e.id == 0x55ba { transfer(mut t,uint(b,data)?) }
+            if e.id == 0x55b2 {
+                let depth = uint(b,data)?
+                if depth > 0 && depth <= 255 { t.bit_depth = .Some(depth.to_u8()) }
+            }
+        } else if frame.id == 0xe1 && e.id == 0x9f {
+            let n = uint(b,data)?
+            if n > 0 && n <= 255 { t.channels = .Some(n.to_u8()) }
+        }
+    }
+    if ietf.is_some() { t.lang = ietf }
+    t.codec = codec(t.codec_id)
+    if config_bytes is .Some(record) { config(mut t,record,data)? }
+    if t.kind == .Audio && t.channels.is_none() { t.channels = .Some(1) }
+    if t.codec == "dts" && (t.channels ?? 0) > 6 { t.codec = "dts_hd" }
+    if t.codec_id == "D_WEBVTT/CAPTIONS" { t.is_sdh = true }
+    if t.title is .Some(title) {
+        let lower = std.text.ascii_lower_str(title)
+        if lower.contains("commentary") { t.is_commentary = true }
+        if lower.contains("forced") || lower.contains("signs") || lower.contains("songs") { t.is_forced = true }
+        if lower.contains("sdh") || lower.contains("hearing impaired") || lower == "cc" { t.is_sdh = true }
+    }
+    if t.track_idx == 0 || t.track_idx > 0xffffffff || t.width > 0xffffffff || t.height > 0xffffffff { fail .Invalid }
+    t
+}
+
+priv fn mkv_chapters(mut f: ContainerFacts, root: ByteCursor, data: [u8], mut budget: u64) fails { ParseError } {
+    let stack: Vec<ByteCursor> = [root]
+    while !stack.is_empty() {
+        let .Some(frame) = (try stack.pop()).ok() else { fail .Invalid }
+        let c = frame
+        if c.remaining() == 0 { continue }
+        let e = element(mut c,data,mut budget)?
+        stack.push(c)
+        if e.id == 0x45b9 || e.id == 0xb6 {
+            if stack.len() >= MAX_DEPTH { fail .Limit }
+            stack.push(e.body)
+        }
+        if e.id == 0x45dd && uint(e.body,data)? != 0 { f.has_ordered_chapters = true }
+        if e.id == 0x6e67 { f.segment_linked = true }
+    }
+}
+
+priv fn mkv_cues(mut f: ContainerFacts, mut root: ByteCursor, segment: ByteCursor, data: [u8], mut budget: u64) fails { ParseError } {
+    let video: u64 = 0
+    let best: u64 = 0
+    for t in f.tracks {
+        if t.kind != .Video || !t.enabled { continue }
+        let rank: u64 = if t.codec == "other" { 1 } else { 3 }
+        if t.is_default { rank += 1 }
+        if rank > best {
+            best = rank
+            video = t.track_idx
+        }
+    }
+    while root.remaining() > 0 {
+        let point = element(mut root,data,mut budget)?
+        if point.id != 0xbb { continue }
+        let c = point.body
+        let ticks: Option<u64> = .None
+        let offset: Option<u64> = .None
+        let found = false
+        while c.remaining() > 0 {
+            let e = element(mut c,data,mut budget)?
+            if e.id == 0xb3 { ticks = .Some(uint(e.body,data)?) }
+            if e.id != 0xb7 { continue }
+            let pos = e.body
+            let track: u64 = 0
+            let cluster: Option<u64> = .None
+            while pos.remaining() > 0 {
+                let field = element(mut pos,data,mut budget)?
+                if field.id == 0xf7 { track = uint(field.body,data)? }
+                if field.id == 0xf1 { cluster = .Some(uint(field.body,data)?) }
+            }
+            if track == video && video != 0 {
+                found = true
+                if cluster is .Some(n) {
+                    if n >= segment.remaining() { fail .Invalid }
+                    offset = .Some(segment.position() + n)
+                }
+            }
+        }
+        if found {
+            let .Some(time) = ticks else { continue }
+            let ms = mul(time,f.timestamp_scale_ns)? / 1000000
+            if ms > 172800000 { continue }
+            if f.keyframes.len() >= MAX_KEYFRAMES { fail .Limit }
+            f.keyframes.push(Keyframe {track_idx:video, timestamp_ms:ms, cluster_offset:offset})
+        }
+    }
+}
+
+pub fn parse_mkv(data: [u8]) -> ContainerFacts fails { ParseError } {
+    let top = ByteCursor.new(data)
+    let budget = MAX_ELEMENTS
+    let header = element(mut top,data,mut budget)?
+    if header.id != 0x1a45dfa3 || header.body.remaining() > 4096 { fail .Invalid }
+    let h = header.body
+    while h.remaining() > 0 {
+        let entry = element(mut h,data,mut budget)?
+        if entry.id == 0x4282 {
+            let doc = text_of(entry.body,data)?
+            if doc != "matroska" && doc != "webm" { fail .Invalid }
+        }
+    }
+    let segment = element(mut top,data,mut budget)?
+    while segment.id == 0xec || segment.id == 0xbf { segment = element(mut top,data,mut budget)? }
+    if segment.id != SEGMENT { fail .Invalid }
+    let f = ContainerFacts {container:.Mkv}
+    let c = segment.body
+    let cues: Option<ByteCursor> = .None
+    let children: u64 = 4096
+    while c.remaining() > 0 {
+        spend(mut children)?
+        let e = element(mut c,data,mut budget)?
+        let b = e.body
+        match e.id {
+            0x114d9b74 => { mkv_seek(mut f,mut b,segment.body,data,mut budget)? },
+            0x1549a966 => { mkv_info(mut f,mut b,data,mut budget)? },
+            0x1654ae6b => {
+                while b.remaining() > 0 {
+                    let entry = element(mut b,data,mut budget)?
+                    if entry.id == 0xae {
+                        if f.tracks.len() >= MAX_TRACKS { fail .Limit }
+                        f.tracks.push(mkv_track(entry.body,data,mut budget)?)
+                    }
+                }
+            },
+            0x1043a770 => { mkv_chapters(mut f,b,data,mut budget)? },
+            0x1c53bb6b => {
+                f.has_cues = true
+                cues = .Some(b)
+            },
+            _ => {},
+        }
+    }
+    if cues is .Some(body) {
+        let cursor = body
+        mkv_cues(mut f,mut cursor,segment.body,data,mut budget)?
+        f.keyframes.sort_by { a,b =>
+            if a.timestamp_ms == b.timestamp_ms {
+                std.Ord.cmp(a.cluster_offset ?? std.u64.MAX,b.cluster_offset ?? std.u64.MAX)
+            } else { std.Ord.cmp(a.timestamp_ms,b.timestamp_ms) }
+        }
+        let unique: Vec<Keyframe> = []
+        let last: Option<u64> = .None
+        for frame in f.keyframes {
+            if last != .Some(frame.timestamp_ms) {
+                unique.push(frame)
+                last = .Some(frame.timestamp_ms)
+            }
+        }
+        f.keyframes = unique
+    }
+    f
+}

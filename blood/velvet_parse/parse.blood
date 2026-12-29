@@ -1,3 +1,232 @@
 namespace velvet.parse
 
-pub const PARSE_VERSION: u32 = 1u32
+pub const PARSE_VERSION: u32 = 1
+pub const MAX_DEPTH: u64 = 16
+pub const MAX_ELEMENTS: u64 = 1500000
+pub const MAX_TRACKS: u64 = 256
+pub const MAX_KEYFRAMES: u64 = 200000
+
+@derive(Copy, Eq, Show)
+pub enum ParseError { Truncated, Invalid, Limit }
+
+/// Absolute offsets keep the stack independent of borrowed storage. Each
+/// operation rechecks the actual input, even if handed a different buffer.
+@derive(Copy)
+pub struct ByteCursor {
+    priv pos: u64,
+    priv end: u64,
+}
+
+pub fn ByteCursor.new(bytes: [u8]) -> ByteCursor {
+    ByteCursor { pos: 0, end: bytes.len() }
+}
+
+pub fn ByteCursor.position(c: ByteCursor) -> u64 { c.pos }
+pub fn ByteCursor.remaining(c: ByteCursor) -> u64 { c.end - c.pos }
+
+pub fn ByteCursor.take(mut c: ByteCursor, n: u64) -> ByteCursor fails { ParseError } {
+    if n > c.remaining() { fail .Truncated }
+    let start = c.pos
+    c.pos += n
+    ByteCursor { pos: start, end: c.pos }
+}
+
+pub fn ByteCursor.bytes(c: ByteCursor, data: [u8]) -> [u8] from { data } fails { ParseError } {
+    if c.end > data.len() { fail .Truncated }
+    data[c.pos..c.end]
+}
+
+pub fn ByteCursor.read_be(mut c: ByteCursor, data: [u8], n: u64) -> u64 fails { ParseError } {
+    if n > 8 { fail .Invalid }
+    if c.end > data.len() { fail .Truncated }
+    let span = c.take(n)?
+    let value: u64 = 0
+    for b in span.bytes(data)? { value = (value << 8) | b.to_u64() }
+    value
+}
+
+priv fn at(c: ByteCursor, data: [u8], offset: u64, n: u64) -> u64 fails { ParseError } {
+    let copy = c
+    let _ = copy.take(offset)?
+    copy.read_be(data,n)?
+}
+
+priv fn uint(c: ByteCursor, data: [u8]) -> u64 fails { ParseError } {
+    at(c,data,0,c.remaining())?
+}
+
+priv fn text_of(c: ByteCursor, data: [u8]) -> str fails { ParseError } {
+    if c.remaining() > 1024 { fail .Limit }
+    let s = std.text.from_utf8_slice(c.bytes(data)?) ?? ""
+    s.replace("\x00","").trim()
+}
+
+priv fn add(a: u64, b: u64) -> u64 fails { ParseError } {
+    if b > std.u64.MAX - a { fail .Invalid }
+    a + b
+}
+
+priv fn mul(a: u64, b: u64) -> u64 fails { ParseError } {
+    if a > 0 && b > std.u64.MAX / a { fail .Invalid }
+    a * b
+}
+
+priv fn spend(mut budget: u64) fails { ParseError } {
+    if budget == 0 { fail .Limit }
+    budget -= 1
+}
+
+@derive(Copy, Eq)
+pub enum Container { Mkv, Mp4 }
+
+@derive(Copy, Eq)
+pub enum TrackKind { Video, Audio, Subtitle, Other }
+
+@derive(Copy, Eq)
+pub enum HdrFormat { Sdr, Hlg, Hdr10, Dv, DvHdr10 }
+
+pub struct Track {
+    pub track_idx: u64 = 0,
+    pub kind: TrackKind = .Other,
+    pub codec: str = "other",
+    pub codec_id: str = "",
+    pub width: u64 = 0,
+    pub height: u64 = 0,
+    pub bit_depth: Option<u8> = .None,
+    pub hdr: HdrFormat = .Sdr,
+    pub hdr_evidence: bool = false,
+    pub dv_profile: Option<u8> = .None,
+    pub dv_bl_compat: Option<u8> = .None,
+    pub dv_has_el: bool = false,
+    pub channels: Option<u8> = .None,
+    pub lang: Option<str> = .None,
+    pub title: Option<str> = .None,
+    pub enabled: bool = true,
+    pub is_default: bool = true,
+    pub is_forced: bool = false,
+    pub is_commentary: bool = false,
+    pub is_sdh: bool = false,
+    pub stereo_3d: bool = false,
+    pub duration_ms: Option<u64> = .None,
+    pub sync_samples: Vec<u64> = [],
+}
+
+@derive(Copy, Eq)
+pub struct Keyframe {
+    pub track_idx: u64,
+    pub timestamp_ms: u64,
+    pub cluster_offset: Option<u64> = .None,
+}
+
+@derive(Copy, Eq)
+pub struct Seek {
+    pub id: u64,
+    pub offset: u64,
+}
+
+pub struct ContainerFacts {
+    pub container: Container,
+    pub duration_ms: Option<u64> = .None,
+    pub tracks: Vec<Track> = [],
+    pub timestamp_scale_ns: u64 = 1000000,
+    pub seek_head: Vec<Seek> = [],
+    pub has_ordered_chapters: bool = false,
+    pub segment_linked: bool = false,
+    pub has_cues: bool = false,
+    pub keyframes: Vec<Keyframe> = [],
+    pub major_brand: str = "",
+    pub has_moof: bool = false,
+    pub has_mdat: bool = false,
+    pub faststart: bool = false,
+}
+
+priv fn codec(id: str) -> str {
+    if id.starts_with("A_AAC") { return "aac" }
+    if id.starts_with("A_AC3") { return "ac3" }
+    if id.starts_with("A_PCM") { return "pcm" }
+    match id {
+        "V_MPEGH/ISO/HEVC" | "hvc1" | "hev1" | "dvhe" | "dvh1" => "hevc",
+        "V_MPEG4/ISO/AVC" | "avc1" | "avc3" | "dva1" | "dvav" => "avc",
+        "V_AV1" | "av01" => "av1",
+        "V_VP9" | "vp09" => "vp9",
+        "V_MPEG2" => "mpeg2",
+        "ac-3" => "ac3",
+        "A_EAC3" | "ec-3" => "eac3",
+        "mp4a" => "aac",
+        "A_TRUEHD" | "A_MLP" | "mlpa" => "truehd",
+        "A_DTS" | "A_DTS/EXPRESS" | "dtsc" => "dts",
+        "A_DTS/LOSSLESS" | "dtsh" | "dtsl" => "dts_hd",
+        "A_FLAC" | "fLaC" => "flac",
+        "A_OPUS" | "Opus" => "opus",
+        "A_MPEG/L3" | ".mp3" => "mp3",
+        "A_VORBIS" => "vorbis",
+        "lpcm" => "pcm",
+        "S_TEXT/UTF8" | "S_TEXT/ASCII" => "srt",
+        "S_ASS" | "S_SSA" | "S_TEXT/ASS" | "S_TEXT/SSA" => "ass",
+        "S_HDMV/PGS" => "pgs",
+        "S_VOBSUB" => "vobsub",
+        "D_WEBVTT/CAPTIONS" | "D_WEBVTT/SUBTITLES" | "S_TEXT/WEBVTT" | "wvtt" => "webvtt",
+        "S_TEXT/TTML" | "stpp" => "ttml",
+        "tx3g" => "tx3g",
+        _ => "other",
+    }
+}
+
+priv fn transfer(mut track: Track, code: u64) {
+    if track.dv_profile.is_some() { return }
+    if code == 16 { track.hdr = .Hdr10 }
+    if code == 18 { track.hdr = .Hlg }
+    track.hdr_evidence = code == 1 || (code >= 4 && code <= 18)
+}
+
+priv fn dovi(mut t: Track, c: ByteCursor, data: [u8]) fails { ParseError } {
+    let flags = at(c,data,3,1)?
+    if flags & 4 == 0 { return }
+    let compat = (at(c,data,4,1) ?? 0) >> 4
+    t.dv_profile = .Some((at(c,data,2,1)? >> 1).to_u8())
+    t.dv_bl_compat = .Some(compat.to_u8())
+    t.dv_has_el = flags & 2 != 0
+    t.hdr = if compat == 1 || compat == 6 { .DvHdr10 } else { .Dv }
+    t.hdr_evidence = true
+}
+
+priv fn config(mut t: Track, c: ByteCursor, data: [u8]) fails { ParseError } {
+    if t.codec == "hevc" && c.remaining() >= 23 && at(c,data,0,1)? == 1 {
+        t.bit_depth = .Some((8 + (at(c,data,17,1)? & 7)).to_u8())
+    } else if t.codec == "av1" && c.remaining() >= 4 && at(c,data,0,1)? == 129 {
+        let flags = at(c,data,2,1)?
+        let profile = at(c,data,1,1)? >> 5
+        t.bit_depth = .Some(if flags & 64 == 0 { 8 } else if profile == 2 && flags & 32 != 0 { 12 } else { 10 })
+    } else if t.codec == "avc" && c.remaining() >= 7 && at(c,data,0,1)? == 1 {
+        let p = at(c,data,1,1)?
+        let record = c
+        if (try avc_depth(mut record,data)).ok() is .Some(depth) {
+            t.bit_depth = .Some(depth)
+        } else if p == 66 || p == 77 || p == 88 { t.bit_depth = .Some(8) }
+    } else if t.codec == "aac" && t.channels.is_none() {
+        t.channels = (try aac_channels(c,data)).ok()
+    } else if t.codec == "opus" && t.channels.is_none() && c.remaining() >= 10 {
+        if at(c,data,0,8)? == 0x4f70757348656164 { t.channels = .Some(at(c,data,9,1)?.to_u8()) }
+    }
+}
+
+priv fn language(s: str) -> Option<str> {
+    if std.text.eq_ignore_ascii_case(s,"und") || s.is_empty() { return .None }
+    .Some(s.clone())
+}
+
+@overflow(wrap)
+priv fn hash_sum(mut r: std.bytes.Reader, initial: u64) -> u64 {
+    let sum = initial
+    while r.u64_le() is .Some(word) { sum += word }
+    sum
+}
+
+pub fn opensubtitles_hash(head: [u8], tail: [u8], size: u64) -> Option<str> {
+    let n: u64 = 65536
+    if size < 2 * n || head.len() < n || tail.len() < n { return .None }
+    let h = std.bytes.Reader.new(head[0..n])
+    let t = std.bytes.Reader.new(tail[tail.len() - n..])
+    let first = hash_sum(mut h,size)
+    .Some(std.text.fmt_hex_u64(hash_sum(mut t,first),16))
+}

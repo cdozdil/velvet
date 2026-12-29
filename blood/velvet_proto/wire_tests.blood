@@ -1,0 +1,190 @@
+// SPDX-License-Identifier: MIT
+namespace velvet.proto
+
+test "Rust DeviceProfile golden 0" {
+    let wire = r#"{"device_id":"a","name":"Living Room Fire TV","model":"AFTDCT31","max_width":3840,"max_height":2160,"supports_hevc":true,"supports_av1":true,"supports_dolby_vision":true,"supports_hdr10":true,"audio_output":"optical_spdif","max_bitrate_mbps":65}"#
+    let v = std.json.decode<DeviceProfile>(wire)?
+    assert std.json.encode(v) == wire
+    assert std.json.encode(DeviceProfile.fire_tv_aftdct31("a")) == wire
+}
+
+test "Rust DeviceProfile golden 1" {
+    let wire = r#"{"device_id":"b","name":"Chromecast (sabrina)","model":"sabrina","max_width":3840,"max_height":2160,"supports_hevc":true,"supports_av1":false,"supports_dolby_vision":true,"supports_hdr10":true,"audio_output":"optical_spdif","max_bitrate_mbps":65}"#
+    let v = std.json.decode<DeviceProfile>(wire)?
+    assert std.json.encode(v) == wire
+    assert std.json.encode(DeviceProfile.chromecast_sabrina("b")) == wire
+}
+
+test "Rust DeviceProfile golden 2" {
+    let wire = r#"{"device_id":"c","name":"Generic screen","model":"","max_width":3840,"max_height":2160,"supports_hevc":true,"supports_av1":false,"supports_dolby_vision":false,"supports_hdr10":true,"audio_output":"stereo_pcm","max_bitrate_mbps":60,"hdr_display":true}"#
+    let v = std.json.decode<DeviceProfile>(wire)?
+    assert std.json.encode(v) == wire
+    assert std.json.encode(DeviceProfile.generic("c")) == wire
+}
+
+test "Rust RemoteEvent golden 3" {
+    let wire = r#"{"type":"dpad","target_device_id":"tv","action":"play_pause"}"#
+    let v = std.json.decode<RemoteEvent>(wire)?
+    assert std.json.encode(v) == wire
+}
+
+test "Rust RemoteEvent golden 4" {
+    let wire = r#"{"type":"playback_control","target_device_id":"tv","action":"seek","seek_secs":1.5}"#
+    let v = std.json.decode<RemoteEvent>(wire)?
+    assert std.json.encode(v) == wire
+}
+
+test "Rust Profile golden 5" {
+    let wire = r#"{"id":"household","name":"Everyone","avatar":"initials","color":"oxblood","source_matching":"balanced","audio_mode":"sub","audio_language":null,"subtitle_language":null}"#
+    let v = std.json.decode<Profile>(wire)?
+    assert std.json.encode(v) == wire
+}
+
+test "Rust AdaptivePalette golden 6" {
+    let wire = r#"{"focus_rgb":[233,218,187],"ambient_rgb":[24,19,16],"on_focus_rgb":[18,16,14]}"#
+    let v = std.json.decode<AdaptivePalette>(wire)?
+    assert std.json.encode(v) == wire
+}
+
+test "Rust ParsedRelease golden 7" {
+    let wire = r#"{"resolution":0,"codec":"","hdr":"","dv_profile":"likely_profile7","audio":"","channels":"","is_remux":false,"is_webdl":false,"is_cam":false}"#
+    let v = std.json.decode<ParsedRelease>(wire)?
+    assert std.json.encode(v) == wire
+}
+
+test "Rust ReviewSegment golden 8" {
+    let wire = r#"{"kind":"spoiler","text":"a"}"#
+    let v = std.json.decode<ReviewSegment>(wire)?
+    assert std.json.encode(v) == wire
+}
+
+test "Rust ScreenCaps golden 9" {
+    let wire = r#"{}"#
+    let v = std.json.decode<ScreenCaps>(wire)?
+    assert std.json.encode(v) == wire
+}
+
+test "Rust ExternalIds golden 10" {
+    let wire = r#"{"tmdb":null,"imdb":null,"trakt":null}"#
+    let v = std.json.decode<ExternalIds>(wire)?
+    assert std.json.encode(v) == wire
+}
+
+test "Rust RemoteEvent golden 11" {
+    let wire = r#"{"type":"brain_connectivity","wan_online":true}"#
+    let v = std.json.decode<RemoteEvent>(wire)?
+    assert std.json.encode(v) == wire
+}
+
+test "Rust RemoteEvent golden 12" {
+    let wire = r#"{"type":"device_state","device_id":"a","device_name":"TV","screen":"movie","now_playing":{"media_id":"m","title":"T","subtitle":null,"position_secs":0.0,"duration_secs":100.0,"paused":false,"stream_badge":""},"telemetry":{"video_codec":null,"audio_codec":null,"audio_output":null,"width":null,"height":null,"dropped_frames":0,"last_error":null,"updated_at":null,"buffer":{"buffered_ms":null,"loading":true,"started":false,"seek_recovery":false,"seek_recovery_ms":null,"rebuffering":false,"rebuffer_count":0,"rebuffer_ms":0}}}"#
+    let v = std.json.decode<RemoteEvent>(wire)?
+    assert std.json.encode(v) == wire
+}
+
+test "Rust RemoteEvent golden 13" {
+    let wire = r#"{"type":"play_media","target_device_id":"r","media_id":"s","season":1,"episode":2,"stream_id":null,"start_secs":12.5}"#
+    let v = std.json.decode<RemoteEvent>(wire)?
+    assert std.json.encode(v) == wire
+}
+
+test "Rust HomeSnapshot golden 14" {
+    let wire = r#"{"generated_at":"2026-12-26T10:00:00Z","brain_name":"B","rails":[{"id":"r","section":"movies","title":"T","card_style":"landscape","items":[{"id":"movie:3","ids":{"tmdb":3,"imdb":null,"trakt":null},"kind":"movie","title":"雪","year":null,"premiered":null,"overview":"","rating":7.9,"mdblist_score":null,"runtime_mins":null,"certification":null,"director":null,"genres":[],"poster_path":null,"landscape_path":null,"backdrop_path":null,"clearlogo_path":null,"trailer_youtube_key":null,"palette":{"focus_rgb":[1,2,3],"ambient_rgb":[4,5,6],"on_focus_rgb":[7,8,9]},"progress":{"media_id":"movie:3","kind":"movie","title":"T","season":null,"episode":null,"position_secs":1.0,"duration_secs":null,"percent":4.7,"watched":false,"last_played":"2026-12-26T11:00:00Z"},"poster_has_title":false,"saved":true}]}]}"#
+    let v = std.json.decode<HomeSnapshot>(wire)?
+    assert std.json.encode(v) == wire
+}
+
+test "Rust StreamResolveRequest golden 15" {
+    let wire = r#"{"media_id":"x","ids":{"tmdb":null,"imdb":null,"trakt":null},"kind":"series","title":"Title","year":null,"season":null,"episode":null,"device_id":null,"screen":{"form":"tablet","hevc_10":false,"hdr_display":true}}"#
+    let v = std.json.decode<StreamResolveRequest>(wire)?
+    assert std.json.encode(v) == wire
+}
+
+test "Rust StreamResolveResponse golden 16" {
+    let wire = r#"{"resolve_status":"brain_offline","elapsed_ms":120,"auto_play":null,"candidates":[{"id":"1","provider":"x","debrid_provider":null,"raw_title":"abc","filename":null,"info_hash":null,"file_idx":null,"direct_url":null,"size_bytes":18446744073709551615,"seeders":12,"cached":true,"parsed":{"resolution":2160,"codec":"HEVC","bit_depth":10,"hdr":"DV","dv_profile":"profile8","audio":"AC3","channels":"5.1","is_remux":true,"is_webdl":false,"is_cam":false},"score":-1,"optical_badge":"optical_downmix"}]}"#
+    let v = std.json.decode<StreamResolveResponse>(wire)?
+    assert std.json.encode(v) == wire
+}
+
+test "Rust Radar golden 17" {
+    let wire = r#"{"items":[{"media_id":"m","kind":"anime","title":"t","mode":"copy","revision":"r","state":"found","summary":"s","confidence":"likely","found":1,"total":2,"checked_at":-1,"newly_ready":false,"newly_found":false,"arrived":false}]}"#
+    let v = std.json.decode<Radar>(wire)?
+    assert std.json.encode(v) == wire
+}
+
+test "Rust ReceptionReview golden 18" {
+    let wire = r#"{"id":"r","tier":"quick_take","source":"tmdb","author":"a","body":"x","segments":[{"kind":"text","text":"x"}],"rating":7.5,"rating_scale":"out_of10","spoiler_checked":false,"word_count":1}"#
+    let v = std.json.decode<ReceptionReview>(wire)?
+    assert std.json.encode(v) == wire
+}
+
+test "Rust Profile golden 19" {
+    let wire = r#"{"id":"1","name":"P","avatar":"a","color":"b","source_matching":"exact","audio_mode":"sub","audio_language":null,"subtitle_language":null,"max_maturity":"pg_13","source_policy":{"allow_external_sources":true,"allow_catalog_search":true,"allowed_local_libraries":[]}}"#
+    let v = std.json.decode<Profile>(wire)?
+    assert std.json.encode(v) == wire
+}
+
+test "Rust WatchSession golden 20" {
+    let wire = r#"{"sid":"s","playback_id":"p","lane":"direct","start_secs":0.0,"title":"t","truth":"a","auto_subtitle":null,"night_mix":true,"audience":{"kind":"everyone"},"media_id":"m","idle_secs":60}"#
+    let v = std.json.decode<WatchSession>(wire)?
+    assert std.json.encode(v) == wire
+}
+
+test "Rust PairingInfo golden 21" {
+    let wire = r#"{"brain_name":"b","lan_url":"http://localhost","tailscale_url":null,"pair_code":"test","remote_url":"http://localhost/remote"}"#
+    let v = std.json.decode<PairingInfo>(wire)?
+    assert std.json.encode(v) == wire
+}
+
+test "Rust PairingLinkResponse golden 22" {
+    let wire = r#"{"brain_name":"b","pair_url":"http://localhost","expires_in_secs":300,"single_use":true}"#
+    let v = std.json.decode<PairingLinkResponse>(wire)?
+    assert std.json.encode(v) == wire
+}
+
+test "Rust TrailerResponse golden 23" {
+    let wire = r#"{"youtube_key":"k","stream_url":null,"mime_type":null,"width":null,"height":null,"title":null}"#
+    let v = std.json.decode<TrailerResponse>(wire)?
+    assert std.json.encode(v) == wire
+}
+
+test "Rust AdapterKind golden 24" {
+    let wire = r#""webdav""#
+    let v = std.json.decode<AdapterKind>(wire)?
+    assert std.json.encode(v) == wire
+}
+
+test "Rust AdapterSyncState golden 25" {
+    let wire = r#""syncing""#
+    let v = std.json.decode<AdapterSyncState>(wire)?
+    assert std.json.encode(v) == wire
+}
+
+test "Chrono fractional seconds, UTC offsets and invalid dates" {
+    let stamp = std.json.decode<UtcTimestamp>(r#""2026-12-26T11:00:00.12+01:00""#)?
+    assert std.json.encode(stamp) == r#""2026-12-26T10:00:00.120Z""#
+    assert (try std.json.decode<UtcTimestamp>(r#""2026-02-30T00:00:00Z""#)).is_err()
+}
+
+test "wire rejects invalid arity, duplicate keys, unknown tags and out of range fields" {
+    assert (try std.json.decode<Rgb>("[256,2,3]")).is_err()
+    assert (try std.json.decode<Rgb>("[1,2]")).is_err()
+    assert (try std.json.decode<ExternalIds>(r#"{"imdb":"a","imdb":"b"}"#)).is_err()
+    assert (try std.json.decode<RemoteEvent>(r#"{"type":"other"}"#)).is_err()
+    assert (try std.json.decode<MediaKind>(r#""Movie""#)).is_err()
+    assert (try std.json.decode<ReceptionPrefsPatch>(r#"{"reviews_enabled":true,"rev":0}"#)).is_err()
+    assert std.json.decode<ScreenForm>(r#""future""#)? == .Unknown
+}
+
+test "screen profile applies form factor and explicit codec depth overrides" {
+    let screen = ScreenCaps {form:.Some(.Phone),max_height:.Some(2160),hevc:true,hevc_10:.Some(false),hdr_display:true}
+    let tv = DeviceProfile.for_screen(screen,50)
+    assert tv.max_height == 1080 && tv.supports_hevc && !tv.supports_hdr10
+    screen.form = .Some(.Desktop)
+    screen.av1_10 = .Some(true)
+    let desktop = DeviceProfile.for_screen(screen,60)
+    assert desktop.max_height == 2160 && desktop.supports_av1 && desktop.supports_hdr10
+    assert MediaKind.parse("tvshow") == .Some(.Series)
+    assert AdapterKind.parse(" DAV ") == .Some(.Webdav)
+    assert AdaptivePalette.default().focus_rgb.r == 233
+}

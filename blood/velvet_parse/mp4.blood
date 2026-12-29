@@ -1,0 +1,262 @@
+namespace velvet.parse
+
+priv struct Atom { name: str, body: ByteCursor }
+
+priv fn fourcc(mut c: ByteCursor, data: [u8]) -> str fails { ParseError } {
+    let span = c.take(4)?
+    std.text.from_utf8_slice(span.bytes(data)?) ?? ""
+}
+
+priv fn atom(mut c: ByteCursor, data: [u8], mut budget: u64) -> Atom fails { ParseError } {
+    spend(mut budget)?
+    let before = c.remaining()
+    let size = c.read_be(data,4)?
+    let name = fourcc(mut c,data)?
+    if size == 1 { size = c.read_be(data,8)? }
+    else if size == 0 { size = before }
+    let header = before - c.remaining()
+    if size < header { fail .Invalid }
+    Atom { name, body:c.take(size - header)? }
+}
+
+priv fn milliseconds(ticks: u64, scale: u64) -> u64 fails { ParseError } {
+    if scale == 0 || scale > 0xffffffff { fail .Invalid }
+    add(mul(ticks / scale,1000)?, ((ticks % scale) * 1000) / scale)?
+}
+
+priv fn media_time(c: ByteCursor, data: [u8]) -> (u64, Option<u64>) fails { ParseError } {
+    let v = at(c,data,0,1)?
+    if v > 1 { fail .Invalid }
+    let scale = at(c,data,12 + 8*v,4)?
+    let ticks = at(c,data,16 + 8*v,4 + 4*v)?
+    if scale == 0 || ticks == 0 || ticks == std.u64.MAX || (v == 0 && ticks == 0xffffffff) {
+        return (scale,.None)
+    }
+    (scale,.Some(milliseconds(ticks,scale)?))
+}
+
+priv fn packed_lang(code: u64) -> Option<str> {
+    let mac: Vec<str> = ["eng","fra","deu","ita","nld","swe","spa","dan","por","nor","heb","jpn","ara","fin","ell","isl","mlt","tur","hrv","zho","urd","hin","tha","kor"]
+    if code < 1024 { return mac.get_cloned(code) }
+    let buf = std.bytes.Bytes.new()
+    for i in 0..3 {
+        let letter = (code >> (10 - i*5)) & 31
+        if letter == 0 || letter > 26 { return .None }
+        buf.push_byte((letter + 96).to_u8())
+    }
+    language(buf.to_str() ?? "")
+}
+
+priv fn sample_entry(mut t: Track, mut c: ByteCursor, data: [u8], mut budget: u64) fails { ParseError } {
+    let _ = c.take(4)?
+    let count = c.read_be(data,4)?
+    if count > 4 { fail .Limit }
+    for index in 0..count {
+        let entry = atom(mut c,data,mut budget)?
+        let b = entry.body
+        if index == 0 {
+            t.codec_id = entry.name.clone()
+            t.codec = codec(t.codec_id)
+        }
+        if t.kind == .Video {
+            let width = at(b,data,24,2)?
+            let height = at(b,data,26,2)?
+            if index == 0 && width != 0 && height != 0 {
+                t.width = width
+                t.height = height
+            }
+            let _ = b.take(78)?
+        } else if t.kind == .Audio {
+            let version = at(b,data,8,2)?
+            let channels = if version == 2 { at(b,data,40,4)? } else { at(b,data,16,2)? }
+            if index == 0 && channels > 0 && channels <= 255 { t.channels = .Some(channels.to_u8()) }
+            let skip: u64 = if version == 2 { 64 } else if version == 1 && (at(b,data,28,4) ?? 0) < 8 { 44 } else { 28 }
+            let _ = b.take(skip)?
+        } else {
+            if entry.name == "tx3g" && (at(b,data,8,4) ?? 0) & 0x80000000 != 0 { t.is_forced = true }
+            continue
+        }
+        while b.remaining() > 0 {
+            let sub = atom(mut b,data,mut budget)?
+            let child = sub.body
+            match sub.name {
+                "hvcC" | "av1C" | "avcC" => { if index == 0 { config(mut t,child,data)? } },
+                "dvcC" | "dvvC" | "dvwC" => { dovi(mut t,child,data)? },
+                "colr" => {
+                    let space = fourcc(mut child,data)?
+                    if space == "nclx" || space == "nclc" { transfer(mut t,at(child,data,2,2)?) }
+                },
+                "esds" => {
+                    if t.codec == "aac" {
+                        if (try esds_channels(mut child,data)).ok() is .Some(n) { t.channels = .Some(n) }
+                    }
+                },
+                "dOps" => {
+                    let channels = at(child,data,1,1)?
+                    if channels != 0 { t.channels = .Some(channels.to_u8()) }
+                },
+                "dac3" | "dec3" => {
+                    let bits = if sub.name == "dac3" { at(child,data,1,1)? >> 2 } else { at(child,data,3,1)? }
+                    let base: [u8;8] = [2,1,2,3,3,4,4,5]
+                    let n = base[(bits >> 1) & 7] + (bits & 1).to_u8()
+                    if sub.name == "dec3" && (at(child,data,4,1) ?? 0) & 30 != 0 {
+                        let loc = at(child,data,4,2)?
+                        let extra: [u8;9] = [2,2,1,1,2,2,2,1,1]
+                        for j in 0..9 {
+                            if loc & (1u64 << j) != 0 { n += extra[j] }
+                        }
+                    }
+                    t.channels = .Some(n)
+                },
+                _ => {},
+            }
+        }
+    }
+}
+
+// A run in stts can denote billions of frames. Advance by entire runs,
+// never allocating or looping once per non-sync frame.
+priv fn sync_frames(mut f: ContainerFacts, mut t: Track, scale: u64, stss: ByteCursor, stts: Option<ByteCursor>, data: [u8], mut budget: u64) fails { ParseError } {
+    let samples = stss
+    let _ = samples.take(4)?
+    let count = samples.read_be(data,4)?
+    if count > MAX_KEYFRAMES || count > MAX_KEYFRAMES - f.keyframes.len() { fail .Limit }
+    if count > samples.remaining() / 4 { fail .Truncated }
+    let prev: u64 = 0
+    for _ in 0..count {
+        spend(mut budget)?
+        let n = samples.read_be(data,4)?
+        if n <= prev { fail .Invalid }
+        t.sync_samples.push(n)
+        prev = n
+    }
+    let .Some(table) = stts else { return }
+    let runs = table
+    let _ = runs.take(4)?
+    let entries = runs.read_be(data,4)?
+    if entries > runs.remaining() / 8 { fail .Truncated }
+    let next: u64 = 1
+    let ticks: u64 = 0
+    let i: u64 = 0
+    for _ in 0..entries {
+        spend(mut budget)?
+        let frames = runs.read_be(data,4)?
+        let delta = runs.read_be(data,4)?
+        let end = add(next,frames)?
+        while i < count {
+            let .Some(n) = t.sync_samples.get_cloned(i) else { fail .Invalid }
+            if n >= end { break }
+            if n < next { fail .Invalid }
+            let timestamp = add(ticks,mul(n - next,delta)?)?
+            f.keyframes.push(Keyframe {track_idx:t.track_idx, timestamp_ms:milliseconds(timestamp,scale)?})
+            i += 1
+        }
+        ticks = add(ticks,mul(frames,delta)?)?
+        next = end
+    }
+    if i != count { fail .Invalid }
+}
+
+priv fn mp4_track(mut f: ContainerFacts, root: ByteCursor, data: [u8], mut budget: u64) fails { ParseError } {
+    if f.tracks.len() >= MAX_TRACKS { fail .Limit }
+    let t = Track {}
+    let stack: Vec<Atom> = [Atom {name:"trak",body:root}]
+    let desc: Option<ByteCursor> = .None
+    let sync: Option<ByteCursor> = .None
+    let timing: Option<ByteCursor> = .None
+    let scale: u64 = 0
+    while !stack.is_empty() {
+        let .Some(frame) = (try stack.pop()).ok() else { fail .Invalid }
+        let c = frame.body
+        if c.remaining() == 0 { continue }
+        let e = atom(mut c,data,mut budget)?
+        let b = e.body
+        let parent = frame.name.clone()
+        stack.push(Atom {name:parent.clone(),body:c})
+        // The grammar permits at most four nested frames.
+        if (parent == "trak" && e.name == "mdia") || (parent == "mdia" && e.name == "minf") ||
+            (parent == "minf" && e.name == "stbl") {
+            stack.push(e.clone())
+        } else if parent == "trak" && e.name == "tkhd" {
+            let version = at(b,data,0,1)?
+            if version > 1 { fail .Invalid }
+            t.enabled = at(b,data,3,1)? & 1 != 0
+            t.is_default = t.enabled
+            t.track_idx = at(b,data,12 + 8*version,4)?
+            t.width = (at(b,data,76 + 12*version,4) ?? 0) >> 16
+            t.height = (at(b,data,80 + 12*version,4) ?? 0) >> 16
+        } else if parent == "mdia" && e.name == "mdhd" {
+            let (timescale, duration) = media_time(b,data)?
+            scale = timescale
+            t.duration_ms = duration
+            let lang = 20 + 12*at(b,data,0,1)?
+            if b.remaining() >= lang+2 { t.lang = packed_lang(at(b,data,lang,2)?) }
+        } else if parent == "mdia" && e.name == "hdlr" {
+            let _ = b.take(8)?
+            t.kind = match fourcc(mut b,data)? {
+                "vide" => .Video, "soun" => .Audio,
+                "text" | "subt" | "sbtl" | "clcp" => .Subtitle,
+                _ => .Other,
+            }
+        } else if parent == "stbl" {
+            match e.name {
+                "stsd" => { desc = .Some(b) },
+                "stss" => { sync = .Some(b) },
+                "stts" => { timing = .Some(b) },
+                _ => {},
+            }
+        }
+    }
+    if desc is .Some(body) {
+        let c = body
+        sample_entry(mut t,mut c,data,mut budget)?
+    }
+    if t.kind == .Video {
+        if sync is .Some(body) { sync_frames(mut f,mut t,scale,body,timing,data,mut budget)? }
+    }
+    f.tracks.push(t)
+}
+
+pub fn parse_mp4(data: [u8]) -> ContainerFacts fails { ParseError } {
+    let root = ByteCursor.new(data)
+    let f = ContainerFacts {container:.Mp4}
+    let budget = MAX_ELEMENTS
+    let top: u64 = 1024
+    let moov = false
+    while root.remaining() > 0 {
+        spend(mut top)?
+        let e = atom(mut root,data,mut budget)?
+        let c = e.body
+        match e.name {
+            "ftyp" => {
+                if c.remaining() < 8 { fail .Truncated }
+                f.major_brand = fourcc(mut c,data)?
+            },
+            "moof" => { f.has_moof = true },
+            "mdat" => { f.has_mdat = true },
+            "moov" => {
+                if moov { fail .Invalid }
+                moov = true
+                f.faststart = !f.has_mdat
+                while c.remaining() > 0 {
+                    let part = atom(mut c,data,mut budget)?
+                    if part.name == "mvhd" {
+                        let (_, duration) = media_time(part.body,data)?
+                        f.duration_ms = duration
+                    } else if part.name == "trak" {
+                        mp4_track(mut f,part.body,data,mut budget)?
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    if !moov { fail .Invalid }
+    if f.duration_ms.is_none() {
+        let longest: u64 = 0
+        for t in f.tracks { longest = std.num.max(longest,t.duration_ms ?? 0) }
+        if longest > 0 { f.duration_ms = .Some(longest) }
+    }
+    f.faststart = f.faststart && f.has_mdat
+    f
+}

@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: MIT
+namespace velvet.proto
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum SegmentKind {
+    Recap,
+    Intro,
+    Credits,
+    PostCredits,
+    Preview,
+    Scene,
+}

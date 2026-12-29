@@ -1,0 +1,97 @@
+namespace velvet.parse
+
+// Codec record readers only need the first few fields. A bounded bit reader
+// limits both the prefix length and the decoded Exp-Golomb value.
+@derive(Copy)
+priv struct Bits { cursor: ByteCursor, word: u64 = 0, bits: u64 = 0 }
+
+priv fn bits(mut b: Bits, data: [u8], count: u64) -> u64 fails { ParseError } {
+    if count > 32 { fail .Limit }
+    while b.bits < count {
+        b.word = (b.word << 8) | b.cursor.read_be(data,1)?
+        b.bits += 8
+    }
+    b.bits -= count
+    (b.word >> b.bits) & ((1u64 << count) - 1)
+}
+
+priv fn golomb(mut b: Bits, data: [u8]) -> u64 fails { ParseError } {
+    let zeros: u64 = 0
+    while bits(mut b,data,1)? == 0 {
+        if zeros == 31 { fail .Invalid }
+        zeros += 1
+    }
+    (1u64 << zeros) - 1 + bits(mut b,data,zeros)?
+}
+
+priv fn avc_depth(mut c: ByteCursor, data: [u8]) -> u8 fails { ParseError } {
+    let _ = c.take(5)?
+    let entries = c.read_be(data,1)? & 31
+    for _ in 0..entries {
+        let size = c.read_be(data,2)?
+        let nal = c.take(size)?
+        if nal.read_be(data,1)? & 31 != 7 { continue }
+        let profile = nal.read_be(data,1)?
+        let _ = nal.take(2)?
+        match profile {
+            100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135 => {},
+            _ => { return 8 },
+        }
+        let b = Bits {cursor:nal}
+        let _ = golomb(mut b,data)?
+        let chroma = golomb(mut b,data)?
+        if chroma > 3 { fail .Invalid }
+        if chroma == 3 { let _ = bits(mut b,data,1)? }
+        let extra = golomb(mut b,data)?
+        if extra > 6 { fail .Invalid }
+        return (8+extra).to_u8()
+    }
+    let pps = c.read_be(data,1)?
+    for _ in 0..pps {
+        let size = c.read_be(data,2)?
+        let _ = c.take(size)?
+    }
+    let ext = c.read_be(data,3)?
+    if ext & 0xfcf8f8 != 0xfcf8f8 { fail .Invalid }
+    (8 + ((ext >> 8) & 7)).to_u8()
+}
+
+priv fn aac_channels(c: ByteCursor, data: [u8]) -> u8 fails { ParseError } {
+    let b = Bits {cursor:c}
+    let object = bits(mut b,data,5)?
+    if object == 31 { object = 32 + bits(mut b,data,6)? }
+    if bits(mut b,data,4)? == 15 { let _ = bits(mut b,data,24)? }
+    let channels = bits(mut b,data,4)?
+    match channels {
+        1 if object == 29 => 2,
+        1 | 2 | 3 | 4 | 5 | 6 => channels.to_u8(),
+        7 | 12 | 14 => 8, 11 => 7, 13 => 24,
+        _ => { fail .Invalid },
+    }
+}
+
+priv fn descriptor(mut c: ByteCursor, data: [u8], tag: u64) -> ByteCursor fails { ParseError } {
+    if c.read_be(data,1)? != tag { fail .Invalid }
+    let n: u64 = 0
+    for _ in 0..4 {
+        let byte = c.read_be(data,1)?
+        n = n * 128 + (byte & 127)
+        if byte < 128 { return c.take(n)? }
+    }
+    fail .Invalid
+}
+
+priv fn esds_channels(mut c: ByteCursor, data: [u8]) -> u8 fails { ParseError } {
+    let _ = c.take(4)?
+    let es = descriptor(mut c,data,3)?
+    let flags = es.read_be(data,3)?
+    if flags & 128 != 0 { let _ = es.take(2)? }
+    if flags & 64 != 0 {
+        let len = es.read_be(data,1)?
+        let _ = es.take(len)?
+    }
+    if flags & 32 != 0 { let _ = es.take(2)? }
+    let cfg = descriptor(mut es,data,4)?
+    let _ = cfg.take(13)?
+    aac_channels(descriptor(mut cfg,data,5)?,data)?
+}

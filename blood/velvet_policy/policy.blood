@@ -1,3 +1,320 @@
 namespace velvet.policy
 
-pub const POLICY_VERSION: u32 = 1u32
+pub const POLICY_VERSION: u32 = 1
+pub const MAX_REDIRECT_HOPS: u64 = 3
+
+priv struct Url {
+    scheme: str,
+    host: str,
+    port: u64,
+    path: str,
+    query: str,
+}
+
+priv fn valid_dns(host: str) -> bool {
+    if host.is_empty() || host.len() > 253 { return false }
+    for label in host.split(".") {
+        if label.is_empty() || label.len() > 63 || label.starts_with("-") || label.ends_with("-") { return false }
+        for i in 0..label.len() {
+            let c = label.byte(i)
+            if !std.text.is_ascii_alnum(c) && c != '-' { return false }
+        }
+    }
+    true
+}
+
+// Accept absolute ASCII HTTP URLs only. No implicit base, userinfo, fragments,
+// percent-escaped hosts, zone identifiers or alternate path separators.
+priv fn parse_url(raw: str) -> Option<Url> {
+    if raw.len() > 16384 { return .None }
+    for i in 0..raw.len() {
+        let c = raw.byte(i)
+        if c <= 32 || c >= 127 || c == '\\' || c == '#' { return .None }
+    }
+    let sep = raw.find("://") ?? raw.len()
+    if sep == raw.len() { return .None }
+    let scheme = std.text.ascii_lower_str(raw[0..sep].clone())
+    if scheme != "http" && scheme != "https" { return .None }
+    let start = sep + 3
+    let q = raw.find_from("?", start) ?? raw.len()
+    let slash = std.num.min(q, raw.find_from("/", start) ?? raw.len())
+    let authority = std.text.ascii_lower_str(raw[start..slash].clone())
+    let host: str = ""
+    let end: u64 = 0
+    if authority.starts_with("[") {
+        end = authority.find("]") ?? authority.len()
+        if end == authority.len() { return .None }
+        host = authority[1..end].clone()
+        if !host.contains(":") || parse_ip(host).is_none() { return .None }
+        end += 1
+    } else {
+        end = authority.find(":") ?? authority.len()
+        host = authority[0..end].clone()
+        if host.ends_with(".") { host = host[0..host.len() - 1].clone() }
+        if !valid_dns(host) { return .None }
+    }
+    let port: u64 = if scheme == "https" { 443 } else { 80 }
+    if end < authority.len() {
+        if authority.byte(end) != ':' { return .None }
+        let .Some(p) = decimal(authority[end + 1..].clone()) else { return .None }
+        if p == 0 || p > 65535 { return .None }
+        port = p
+    }
+    let path: str = if q == slash { "/" } else { raw[slash..q].clone() }
+    let query: str = if q < raw.len() { raw[q + 1..].clone() } else { "" }
+    .Some(Url { scheme, host, port, path, query })
+}
+
+priv fn same(a: Url, b: Url) -> bool {
+    if a.scheme != b.scheme || a.port != b.port { return false }
+    if a.host == b.host { return true }
+    let .Some(ip) = parse_ip(a.host) else { return false }
+    parse_ip(b.host) == .Some(ip)
+}
+
+pub fn same_origin_hop_allowed(original: str, next: str, previous_hops: u64) -> bool {
+    if previous_hops > MAX_REDIRECT_HOPS { return false }
+    let .Some(a) = parse_url(original) else { return false }
+    let .Some(b) = parse_url(next) else { return false }
+    same(a,b)
+}
+
+pub fn is_allowed_browser_origin(origin: str, lan_url: str, tailscale_url: Option<str>) -> bool {
+    if origin.len() > 16384 { return false }
+    let .Some(url) = parse_url(origin.trim()) else { return false }
+    if url.path != "/" || origin.contains("?") { return false }
+    if url.host == "localhost" || url.host.ends_with(".localhost") { return true }
+    if parse_ip(url.host) is .Some(ip) {
+        if trusted_ip(ip) { return true }
+    }
+    if parse_url(lan_url) is .Some(lan) {
+        if same(url, lan) { return true }
+    }
+    if tailscale_url is .Some(raw) {
+        if parse_url(raw) is .Some(tail) { return same(url, tail) }
+    }
+    false
+}
+
+pub struct AuthSlot {
+    pub slot: str,
+    pub plugin_id: str,
+    pub roles: Vec<str>,
+    pub read_only: bool = false,
+    // Bound by the host to a record created during this operation.
+    pub created_id: Option<str> = .None,
+}
+
+priv fn allowed_host(a: AuthSlot, host: str) -> bool {
+    if a.slot != a.plugin_id { return false }
+    let catalog = a.roles.contains("metadata") || a.roles.contains("catalog")
+    let debrid = a.roles.contains("debrid")
+    match a.slot {
+        "tmdb" => catalog && host == "api.themoviedb.org",
+        "trakt" => catalog && host == "api.trakt.tv",
+        "mdblist" => catalog && (host == "api.mdblist.com" || host == "mdblist.com"),
+        "realdebrid" => debrid && host == "api.real-debrid.com",
+        "premiumize" => debrid && host == "www.premiumize.me",
+        "torbox" => debrid && host == "api.torbox.app",
+        "alldebrid" => debrid && host == "api.alldebrid.com",
+        _ => false,
+    }
+}
+
+priv fn valid_id(s: str) -> bool {
+    if s.len() == 0 || s.len() > 64 { return false }
+    for i in 0..s.len() {
+        if !std.text.is_ascii_alnum(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn hash_list(s: str, separator: str) -> bool {
+    let items = s.split(separator)
+    if items.len() > 100 { return false }
+    for item in items {
+        if item.len() != 32 && item.len() != 40 { return false }
+        for i in 0..item.len() {
+            let c = item.byte(i)
+            if item.len() == 32 {
+                if !std.text.is_ascii_alpha(c) && !(c >= '2' && c <= '7') { return false }
+            } else if !std.text.is_ascii_hexdigit(c) { return false }
+        }
+    }
+    true
+}
+
+priv fn count(v: str, max: u64) -> bool {
+    let .Some(n) = decimal(v) else { return false }
+    n > 0 && n <= max && v.len() <= 10
+}
+
+priv fn allowed_param(path: str, key: str, v: str) -> bool {
+    match path {
+        "/rest/1.0/torrents" => (key == "page" && count(v, 1000)) || (key == "limit" && count(v, 5000)),
+        "/api/cache/check" => key == "items[]" && !v.contains(",") && hash_list(v, ","),
+        "/v1/api/torrents/checkcached" => match key {
+            "hash" => hash_list(v, ","),
+            "format" => v == "object",
+            "list_files" => v == "true" || v == "false",
+            _ => false,
+        },
+        "/v1/api/torrents/mylist" => match key {
+            "id" => decimal(v).is_some(),
+            "limit" => count(v, 1000),
+            "offset" => (decimal(v) ?? std.u64.MAX) <= 1000000,
+            "bypass_cache" => v == "true" || v == "false",
+            _ => false,
+        },
+        "/v1/api/torrents/requestdl" => match key {
+            "torrent_id" | "file_id" => decimal(v).is_some(),
+            "zip_link" | "redirect" => v == "false",
+            "user_ip" => parse_ip(v).is_some(),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+priv fn query_ok(u: Url) -> bool {
+    let seen: Vec<str> = []
+    if !u.query.is_empty() {
+        for pair in u.query.split("&") {
+            let pos = pair.find("=") ?? pair.len()
+            if pos == pair.len() || seen.len() >= 100 { return false }
+            let k: str = ""
+            let v: str = ""
+            if (try std.enc.push_percent_decode_form(mut k, pair[0..pos])).is_err() { return false }
+            if (try std.enc.push_percent_decode_form(mut v, pair[pos + 1..])).is_err() { return false }
+            if (k != "items[]" && seen.contains(k)) || !allowed_param(u.path, k, v) { return false }
+            seen.push(k)
+        }
+    }
+    u.path != "/v1/api/torrents/requestdl" || (seen.contains("torrent_id") && seen.contains("file_id") &&
+        seen.contains("zip_link") && seen.contains("redirect"))
+}
+
+priv fn read_route(slot: str, u: Url) -> bool {
+    let p = u.path
+    match slot {
+        "realdebrid" => {
+            let info = "/rest/1.0/torrents/info/"
+            let instant = "/rest/1.0/torrents/instantAvailability/"
+            query_ok(u) && (p == "/rest/1.0/torrents" || p == "/rest/1.0/user" ||
+                (p.starts_with(info) && valid_id(p[info.len()..])) ||
+                (p.starts_with(instant) && hash_list(p[instant.len()..], "/")))
+        },
+        "premiumize" => p == "/api/cache/check" && query_ok(u),
+        "alldebrid" => p == "/v4/magnet/status" || p == "/v4/user",
+        _ => false,
+    }
+}
+
+priv fn allowed(a: AuthSlot, method: str, u: Url) -> bool {
+    if u.scheme != "https" || u.port != 443 || !allowed_host(a,u.host) { return false }
+    let p = u.path
+    if p.contains("%") || p.contains("//") { return false }
+    for part in p.split("/") {
+        if part == ".." || part == "." { return false }
+    }
+    let get = method == "GET" || method == "HEAD"
+    let post = method == "POST"
+    if a.slot == "torbox" {
+        if !query_ok(u) { return false }
+        return match p {
+            "/v1/api/torrents/checkcached" | "/v1/api/torrents/mylist" | "/v1/api/user/me" => method == "GET",
+            "/v1/api/torrents/requestdl" => !a.read_only && method == "GET",
+            "/v1/api/torrents/createtorrent" | "/v1/api/torrents/controltorrent" => !a.read_only && post,
+            _ => false,
+        }
+    }
+    if a.read_only { return get && read_route(a.slot, u) }
+    match a.slot {
+        "tmdb" => get && p.starts_with("/3/") && p.len() > 3,
+        "trakt" => (get || post) && p.len() > 1,
+        "mdblist" => get && p.len() > 1,
+        "alldebrid" => (get || post) && p.starts_with("/v4/") && p.len() > 4,
+        "premiumize" => (get || post) && (p == "/api/cache/check" || p == "/api/transfer/directdl" || p == "/api/item/details"),
+        "realdebrid" => {
+            let del = "/rest/1.0/torrents/delete/"
+            if p.starts_with(del) {
+                let .Some(id) = a.created_id else { return false }
+                return method == "DELETE" && u.query.is_empty() && valid_id(id) && p[del.len()..] == id
+            }
+            (get && (p == "/rest/1.0/torrents" || p == "/rest/1.0/user")) ||
+                ((get || post) && p.starts_with("/rest/1.0/torrents/") && p.len() > "/rest/1.0/torrents/".len()) ||
+                (post && p == "/rest/1.0/unrestrict/link")
+        },
+        _ => false,
+    }
+}
+
+pub fn auth_slot_allowed(a: AuthSlot, method: str, url: str) -> bool {
+    let .Some(u) = parse_url(url) else { return false }
+    allowed(a, method, u)
+}
+
+pub struct Hop { pub method: str, pub url: str }
+
+/// Each hop supplies the actual outgoing method after HTTP redirect processing.
+/// The host must disable automatic redirects and call before injecting credentials.
+pub fn authorize_chain(a: AuthSlot, first: Hop, redirects: Vec<Hop>) -> bool {
+    if redirects.len() > MAX_REDIRECT_HOPS { return false }
+    let .Some(base) = parse_url(first.url) else { return false }
+    if !allowed(a, first.method, base) { return false }
+    for hop in redirects {
+        let .Some(next) = parse_url(hop.url) else { return false }
+        if !same(base,next) || !allowed(a,hop.method,next) { return false }
+    }
+    true
+}
+
+pub fn is_local_hostname(host: str) -> bool {
+    if !host.contains(".") { return true }
+    for suffix in [".localhost",".local",".internal",".lan",".home.arpa",".localdomain"] {
+        if host.ends_with(suffix) { return true }
+    }
+    false
+}
+
+priv fn public_dns(host: str) -> bool {
+    if !valid_dns(host) || is_local_hostname(host) || parse_ip(host).is_some() { return false }
+    // URL libraries can interpret a numeric final label as a noncanonical
+    // address. Do not pass one to a second parser as a hostname.
+    let .Some(labels) = (try host.rsplit_once(".")).ok() else { return false }
+    if labels.after.starts_with("0x") { return false }
+    for i in 0..labels.after.len() {
+        if std.text.is_ascii_alpha(labels.after.byte(i)) { return true }
+    }
+    false
+}
+
+pub fn authorize_url(raw: str, allowed_hosts: Vec<str>) -> bool {
+    let .Some(url) = parse_url(raw) else { return false }
+    if url.scheme != "https" || url.port != 443 || !public_dns(url.host) { return false }
+    for item in allowed_hosts {
+        if item.len() > 256 { continue }
+        let pattern = std.text.ascii_lower_str(item.trim())
+        if pattern.ends_with(".") { pattern = pattern[0..pattern.len()-1].clone() }
+        if pattern == url.host { return true }
+        if pattern.starts_with("*.") && public_dns(pattern[2..]) && url.host.ends_with(pattern[1..]) {
+            return true
+        }
+    }
+    false
+}
+
+/// Validate the complete set to be injected, including auxiliary credentials,
+/// before the host makes a request. No secrets are stored in the grant.
+pub fn authorize_credentials(a: AuthSlot, first: Hop, redirects: Vec<Hop>, allowed_hosts: Vec<str>, values: Vec<str>) -> bool {
+    if values.is_empty() || values.len() > 64 || !authorize_chain(a,first,redirects) { return false }
+    if !authorize_url(first.url,allowed_hosts) { return false }
+    for s in values {
+        if s.len() < 8 || s.len() > 4096 { return false }
+        for i in 0..s.len() {
+            let b = s.byte(i)
+            if !std.text.is_ascii_alnum(b) && b != '-' && b != '.' && b != '_' { return false }
+        }
+    }
+    true
+}

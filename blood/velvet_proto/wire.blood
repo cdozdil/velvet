@@ -1,0 +1,1348 @@
+// SPDX-License-Identifier: MIT
+namespace velvet.proto
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum MediaKind {
+    Movie,
+    Series,
+    Anime,
+}
+
+@derive(std.Json)
+pub struct ExternalIds {
+    pub tmdb: Option<u64> = .None,
+    pub imdb: Option<str> = .None,
+    pub trakt: Option<u64> = .None,
+}
+
+@derive(Copy, std.Json)
+pub struct AdaptivePalette {
+    pub focus_rgb: Rgb,
+    pub ambient_rgb: Rgb,
+    pub on_focus_rgb: Rgb,
+}
+
+@derive(std.Json)
+pub struct UpNextRef {
+    pub season: u16,
+    pub episode: u16,
+    @std.Json(omit_empty) pub air_date: Option<str> = .None,
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum RatingSource {
+    Anilist,
+    Tmdb,
+}
+
+pub struct MediaItem {
+    pub id: str,
+    pub ids: ExternalIds,
+    pub kind: MediaKind,
+    pub title: str,
+    pub year: Option<u16> = .None,
+    pub premiered: Option<str> = .None,
+    pub overview: str,
+    pub rating: Option<f32> = .None,
+    pub rating_source: Option<RatingSource> = .None,
+    pub mdblist_score: Option<u8> = .None,
+    pub runtime_mins: Option<u16> = .None,
+    pub certification: Option<str> = .None,
+    pub director: Option<str> = .None,
+    pub genres: Vec<str>,
+    pub poster_path: Option<str> = .None,
+    pub landscape_path: Option<str> = .None,
+    pub backdrop_path: Option<str> = .None,
+    pub clearlogo_path: Option<str> = .None,
+    pub trailer_youtube_key: Option<str> = .None,
+    pub original_language: Option<str> = .None,
+    pub palette: AdaptivePalette,
+    pub progress: Option<WatchProgress> = .None,
+    pub up_next: Option<UpNextRef> = .None,
+    pub work_id: Option<i64> = .None,
+    pub airing: Option<AnimeAiringInfo> = .None,
+    pub poster_has_title: bool = true,
+    pub backdrop_is_composed: bool = false,
+    pub connections: Vec<WorkConnection> = [],
+    pub run: Option<SeriesRun> = .None,
+    pub print_ready: Option<str> = .None,
+    pub saved: bool = false,
+    pub watched: bool = false,
+}
+
+@derive(std.Json)
+priv struct MediaItemInput {
+    id: str,
+    ids: ExternalIds,
+    kind: MediaKind,
+    title: str,
+    year: Option<u16> = .None,
+    premiered: Option<str> = .None,
+    overview: str,
+    rating: Option<f32> = .None,
+    @std.Json(omit_empty) rating_source: Option<RatingSource> = .None,
+    mdblist_score: Option<u8> = .None,
+    runtime_mins: Option<u16> = .None,
+    certification: Option<str> = .None,
+    director: Option<str> = .None,
+    genres: Vec<str>,
+    poster_path: Option<str> = .None,
+    landscape_path: Option<str> = .None,
+    backdrop_path: Option<str> = .None,
+    clearlogo_path: Option<str> = .None,
+    trailer_youtube_key: Option<str> = .None,
+    @std.Json(omit_empty) original_language: Option<str> = .None,
+    palette: AdaptivePalette,
+    progress: Option<WatchProgress> = .None,
+    @std.Json(omit_empty) up_next: Option<UpNextRef> = .None,
+    @std.Json(omit_empty) work_id: Option<i64> = .None,
+    @std.Json(omit_empty) airing: Option<AnimeAiringInfo> = .None,
+    poster_has_title: bool = true,
+    backdrop_is_composed: bool = false,
+    @std.Json(omit_empty) connections: Vec<WorkConnection> = [],
+    @std.Json(omit_empty) run: Option<SeriesRun> = .None,
+    @std.Json(omit_empty) print_ready: Option<str> = .None,
+    saved: bool = false,
+    watched: bool = false,
+}
+
+impl std.Json for MediaItem {
+    fn to_json(x: MediaItem, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{")
+        let start = at
+        put_field(mut out, mut at, start, "id", x.id)
+        put_field(mut out, mut at, start, "ids", x.ids)
+        put_field(mut out, mut at, start, "kind", x.kind)
+        put_field(mut out, mut at, start, "title", x.title)
+        put_field(mut out, mut at, start, "year", x.year)
+        put_field(mut out, mut at, start, "premiered", x.premiered)
+        put_field(mut out, mut at, start, "overview", x.overview)
+        put_field(mut out, mut at, start, "rating", x.rating)
+        if x.rating_source.is_some() { put_field(mut out, mut at, start, "rating_source", x.rating_source) }
+        put_field(mut out, mut at, start, "mdblist_score", x.mdblist_score)
+        put_field(mut out, mut at, start, "runtime_mins", x.runtime_mins)
+        put_field(mut out, mut at, start, "certification", x.certification)
+        put_field(mut out, mut at, start, "director", x.director)
+        put_field(mut out, mut at, start, "genres", x.genres)
+        put_field(mut out, mut at, start, "poster_path", x.poster_path)
+        put_field(mut out, mut at, start, "landscape_path", x.landscape_path)
+        put_field(mut out, mut at, start, "backdrop_path", x.backdrop_path)
+        put_field(mut out, mut at, start, "clearlogo_path", x.clearlogo_path)
+        put_field(mut out, mut at, start, "trailer_youtube_key", x.trailer_youtube_key)
+        if x.original_language.is_some() { put_field(mut out, mut at, start, "original_language", x.original_language) }
+        put_field(mut out, mut at, start, "palette", x.palette)
+        put_field(mut out, mut at, start, "progress", x.progress)
+        if x.up_next.is_some() { put_field(mut out, mut at, start, "up_next", x.up_next) }
+        if x.work_id.is_some() { put_field(mut out, mut at, start, "work_id", x.work_id) }
+        if x.airing.is_some() { put_field(mut out, mut at, start, "airing", x.airing) }
+        if !x.poster_has_title { put_field(mut out, mut at, start, "poster_has_title", x.poster_has_title) }
+        if x.backdrop_is_composed { put_field(mut out, mut at, start, "backdrop_is_composed", x.backdrop_is_composed) }
+        if !x.connections.is_empty() { put_field(mut out, mut at, start, "connections", x.connections) }
+        if x.run.is_some() { put_field(mut out, mut at, start, "run", x.run) }
+        if x.print_ready.is_some() { put_field(mut out, mut at, start, "print_ready", x.print_ready) }
+        if x.saved { put_field(mut out, mut at, start, "saved", x.saved) }
+        if x.watched { put_field(mut out, mut at, start, "watched", x.watched) }
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> MediaItem fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> MediaItem fails { std.json.Bad } {
+        let v: MediaItemInput = std.Json.from_json_at(bytes, mut at, depth)?
+        MediaItem {
+            id: v.id,
+            ids: v.ids,
+            kind: v.kind,
+            title: v.title,
+            year: v.year,
+            premiered: v.premiered,
+            overview: v.overview,
+            rating: v.rating,
+            rating_source: v.rating_source,
+            mdblist_score: v.mdblist_score,
+            runtime_mins: v.runtime_mins,
+            certification: v.certification,
+            director: v.director,
+            genres: v.genres,
+            poster_path: v.poster_path,
+            landscape_path: v.landscape_path,
+            backdrop_path: v.backdrop_path,
+            clearlogo_path: v.clearlogo_path,
+            trailer_youtube_key: v.trailer_youtube_key,
+            original_language: v.original_language,
+            palette: v.palette,
+            progress: v.progress,
+            up_next: v.up_next,
+            work_id: v.work_id,
+            airing: v.airing,
+            poster_has_title: v.poster_has_title,
+            backdrop_is_composed: v.backdrop_is_composed,
+            connections: v.connections,
+            run: v.run,
+            print_ready: v.print_ready,
+            saved: v.saved,
+            watched: v.watched,
+        }
+    }
+    fn absent() -> MediaItem fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "MediaItem", found: .Missing }
+    }
+}
+
+@derive(std.Json)
+pub struct WatchProgress {
+    pub media_id: str,
+    pub kind: MediaKind,
+    pub title: str,
+    pub season: Option<u16> = .None,
+    pub episode: Option<u16> = .None,
+    pub position_secs: f64,
+    pub duration_secs: Option<f64> = .None,
+    pub percent: f32,
+    pub watched: bool,
+    pub last_played: UtcTimestamp,
+}
+
+@derive(std.Json)
+pub struct HistoryRemoveRequest {
+    pub media_id: str,
+}
+
+@derive(std.Json)
+pub struct HistoryRemoveResponse {
+    pub removal_id: str,
+    pub media_id: str,
+    pub removed_rows: u64,
+}
+
+@derive(std.Json)
+pub struct HistoryRestoreRequest {
+    pub removal_id: str,
+}
+
+@derive(std.Json)
+pub struct HistoryRestoreResponse {
+    pub removal_id: str,
+    pub media_id: str,
+    pub restored_rows: u64,
+    pub latest_progress: Option<WatchProgress> = .None,
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum WatchedScope {
+    Title,
+    Episode,
+    Season,
+}
+
+@derive(std.Json)
+pub struct WatchedEpisodeRef {
+    pub season: u16,
+    pub episode: u16,
+    @std.Json(omit_empty) pub title: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct MarkWatchedRequest {
+    pub media_id: str,
+    pub kind: MediaKind,
+    pub title: str = "",
+    pub watched: bool,
+    pub scope: WatchedScope,
+    @std.Json(omit_empty) pub season: Option<u16> = .None,
+    @std.Json(omit_empty) pub episode: Option<u16> = .None,
+    @std.Json(omit_empty) pub episodes: Vec<WatchedEpisodeRef> = [],
+    @std.Json(omit_empty) pub work_id: Option<i64> = .None,
+}
+
+@derive(Copy, std.Json)
+pub struct MarkWatchedResponse {
+    pub ok: bool,
+    pub watched: bool,
+    pub updated: u64,
+}
+
+@derive(std.Json)
+pub struct SetSavedRequest {
+    pub media_id: str,
+    pub kind: MediaKind,
+    pub title: str = "",
+    pub saved: bool,
+    @std.Json(omit_empty) pub work_id: Option<i64> = .None,
+}
+
+@derive(std.Json)
+pub struct SetSavedResponse {
+    pub ok: bool,
+    pub media_id: str,
+    pub canonical_key: str,
+    pub saved: bool,
+    @std.Json(omit_empty) pub saved_at: Option<UtcTimestamp> = .None,
+}
+
+@derive(std.Json)
+pub struct HomeRail {
+    pub id: str,
+    pub section: str,
+    pub title: str,
+    pub card_style: CardStyle,
+    pub items: Vec<MediaItem>,
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum CardStyle {
+    Poster,
+    Landscape,
+}
+
+@derive(std.Json)
+pub struct HomeSnapshot {
+    pub generated_at: UtcTimestamp,
+    pub brain_name: str,
+    pub rails: Vec<HomeRail>,
+}
+
+@derive(std.Json)
+pub struct FeedPageResponse {
+    pub feed: str,
+    pub title: str,
+    pub section: str,
+    pub page: u32,
+    pub has_more: bool,
+    pub items: Vec<MediaItem>,
+}
+
+@derive(std.Json)
+pub struct DiscoveryCategory {
+    pub id: str,
+    pub label: str,
+    pub group: str,
+    pub section: str,
+}
+
+pub struct LibraryDiscoverySummary {
+    pub enabled: bool,
+    pub library_only: bool = false,
+    pub sections: Vec<str> = [],
+}
+
+@derive(std.Json)
+priv struct LibraryDiscoverySummaryInput {
+    enabled: bool,
+    library_only: bool = false,
+    @std.Json(omit_empty) sections: Vec<str> = [],
+}
+
+impl std.Json for LibraryDiscoverySummary {
+    fn to_json(x: LibraryDiscoverySummary, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{")
+        let start = at
+        put_field(mut out, mut at, start, "enabled", x.enabled)
+        if x.library_only { put_field(mut out, mut at, start, "library_only", x.library_only) }
+        if !x.sections.is_empty() { put_field(mut out, mut at, start, "sections", x.sections) }
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> LibraryDiscoverySummary fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> LibraryDiscoverySummary fails { std.json.Bad } {
+        let v: LibraryDiscoverySummaryInput = std.Json.from_json_at(bytes, mut at, depth)?
+        LibraryDiscoverySummary {
+            enabled: v.enabled,
+            library_only: v.library_only,
+            sections: v.sections,
+        }
+    }
+    fn absent() -> LibraryDiscoverySummary fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "LibraryDiscoverySummary", found: .Missing }
+    }
+}
+
+@derive(std.Json)
+pub struct DiscoveryCatalog {
+    pub categories: Vec<DiscoveryCategory>,
+    @std.Json(omit_empty) pub library: Option<LibraryDiscoverySummary> = .None,
+}
+
+@derive(std.Json)
+pub struct SeasonSummary {
+    pub season_number: u16,
+    pub name: str,
+    pub overview: str,
+    pub air_date: Option<str> = .None,
+    pub episode_count: u16,
+    pub poster_path: Option<str> = .None,
+    pub watched_count: u16,
+    pub in_progress_episode: Option<u16> = .None,
+}
+
+@derive(std.Json)
+pub struct EpisodeItem {
+    pub season: u16,
+    pub episode: u16,
+    pub title: str,
+    pub overview: str,
+    pub air_date: Option<str> = .None,
+    pub runtime_mins: Option<u16> = .None,
+    pub rating: Option<f32> = .None,
+    pub still_path: Option<str> = .None,
+    pub progress: Option<WatchProgress> = .None,
+}
+
+@derive(std.Json)
+pub struct NextUpEpisode {
+    pub season: u16,
+    pub episode: u16,
+    pub title: str,
+    pub resume_secs: f64,
+    pub is_resume: bool,
+}
+
+@derive(std.Json)
+pub struct SeriesDetailResponse {
+    pub item: MediaItem,
+    pub seasons: Vec<SeasonSummary>,
+    pub active_season: u16,
+    pub episodes: Vec<EpisodeItem>,
+    pub next_up: Option<NextUpEpisode> = .None,
+}
+
+@derive(std.Json)
+pub struct SeasonEpisodesResponse {
+    pub media_id: str,
+    pub tmdb_id: u64,
+    pub season: u16,
+    pub name: str,
+    pub episodes: Vec<EpisodeItem>,
+}
+
+pub struct DeviceProfile {
+    pub device_id: str,
+    pub name: str,
+    pub model: str,
+    pub max_width: u16,
+    pub max_height: u16,
+    pub supports_hevc: bool,
+    pub supports_av1: bool,
+    pub supports_dolby_vision: bool,
+    pub supports_dv_fel: bool = false,
+    pub supports_hdr10: bool,
+    pub audio_output: AudioOutputProfile,
+    pub max_bitrate_mbps: u16,
+    pub has_hi10p_hw: bool = false,
+    pub supports_ordered_chapters: bool = false,
+    pub device_class: DeviceClass = .Tv,
+    pub audio_decode: Vec<str> = [],
+    pub hdr_display: bool = false,
+    pub containers: Vec<str> = [],
+}
+
+@derive(std.Json)
+priv struct DeviceProfileInput {
+    device_id: str,
+    name: str,
+    model: str,
+    max_width: u16,
+    max_height: u16,
+    supports_hevc: bool,
+    supports_av1: bool,
+    supports_dolby_vision: bool,
+    supports_dv_fel: bool = false,
+    supports_hdr10: bool,
+    audio_output: AudioOutputProfile,
+    max_bitrate_mbps: u16,
+    has_hi10p_hw: bool = false,
+    supports_ordered_chapters: bool = false,
+    device_class: DeviceClass = .Tv,
+    @std.Json(omit_empty) audio_decode: Vec<str> = [],
+    hdr_display: bool = false,
+    @std.Json(omit_empty) containers: Vec<str> = [],
+}
+
+impl std.Json for DeviceProfile {
+    fn to_json(x: DeviceProfile, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{")
+        let start = at
+        put_field(mut out, mut at, start, "device_id", x.device_id)
+        put_field(mut out, mut at, start, "name", x.name)
+        put_field(mut out, mut at, start, "model", x.model)
+        put_field(mut out, mut at, start, "max_width", x.max_width)
+        put_field(mut out, mut at, start, "max_height", x.max_height)
+        put_field(mut out, mut at, start, "supports_hevc", x.supports_hevc)
+        put_field(mut out, mut at, start, "supports_av1", x.supports_av1)
+        put_field(mut out, mut at, start, "supports_dolby_vision", x.supports_dolby_vision)
+        if x.supports_dv_fel { put_field(mut out, mut at, start, "supports_dv_fel", x.supports_dv_fel) }
+        put_field(mut out, mut at, start, "supports_hdr10", x.supports_hdr10)
+        put_field(mut out, mut at, start, "audio_output", x.audio_output)
+        put_field(mut out, mut at, start, "max_bitrate_mbps", x.max_bitrate_mbps)
+        if x.has_hi10p_hw { put_field(mut out, mut at, start, "has_hi10p_hw", x.has_hi10p_hw) }
+        if x.supports_ordered_chapters { put_field(mut out, mut at, start, "supports_ordered_chapters", x.supports_ordered_chapters) }
+        if x.device_class != .Tv { put_field(mut out, mut at, start, "device_class", x.device_class) }
+        if !x.audio_decode.is_empty() { put_field(mut out, mut at, start, "audio_decode", x.audio_decode) }
+        if x.hdr_display { put_field(mut out, mut at, start, "hdr_display", x.hdr_display) }
+        if !x.containers.is_empty() { put_field(mut out, mut at, start, "containers", x.containers) }
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> DeviceProfile fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> DeviceProfile fails { std.json.Bad } {
+        let v: DeviceProfileInput = std.Json.from_json_at(bytes, mut at, depth)?
+        DeviceProfile {
+            device_id: v.device_id,
+            name: v.name,
+            model: v.model,
+            max_width: v.max_width,
+            max_height: v.max_height,
+            supports_hevc: v.supports_hevc,
+            supports_av1: v.supports_av1,
+            supports_dolby_vision: v.supports_dolby_vision,
+            supports_dv_fel: v.supports_dv_fel,
+            supports_hdr10: v.supports_hdr10,
+            audio_output: v.audio_output,
+            max_bitrate_mbps: v.max_bitrate_mbps,
+            has_hi10p_hw: v.has_hi10p_hw,
+            supports_ordered_chapters: v.supports_ordered_chapters,
+            device_class: v.device_class,
+            audio_decode: v.audio_decode,
+            hdr_display: v.hdr_display,
+            containers: v.containers,
+        }
+    }
+    fn absent() -> DeviceProfile fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "DeviceProfile", found: .Missing }
+    }
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum DeviceClass {
+    Tv,
+    Browser,
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum AudioOutputProfile {
+    OpticalSpdif,
+    HdmiEarc,
+    StereoPcm,
+}
+
+pub struct StreamCandidate {
+    pub id: str,
+    pub provider: str,
+    pub debrid_provider: Option<str> = .None,
+    pub raw_title: str,
+    pub filename: Option<str> = .None,
+    pub info_hash: Option<str> = .None,
+    pub file_idx: Option<u32> = .None,
+    pub direct_url: Option<str> = .None,
+    pub size_bytes: u64,
+    pub seeders: u32,
+    pub cached: bool,
+    pub parsed: ParsedRelease,
+    pub score: i32,
+    pub optical_badge: OpticalAudioBadge,
+    pub veto: u32 = 0,
+    pub why: u32 = 0,
+    pub provenance: Option<str> = .None,
+    pub veto_line: Option<str> = .None,
+    pub release_group: Option<str> = .None,
+    pub print: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct StreamCandidateInput {
+    id: str,
+    provider: str,
+    debrid_provider: Option<str> = .None,
+    raw_title: str,
+    filename: Option<str> = .None,
+    info_hash: Option<str> = .None,
+    file_idx: Option<u32> = .None,
+    direct_url: Option<str> = .None,
+    size_bytes: u64,
+    seeders: u32,
+    cached: bool,
+    parsed: ParsedRelease,
+    score: i32,
+    optical_badge: OpticalAudioBadge,
+    veto: u32 = 0,
+    why: u32 = 0,
+    @std.Json(omit_empty) provenance: Option<str> = .None,
+    @std.Json(omit_empty) veto_line: Option<str> = .None,
+    @std.Json(omit_empty) release_group: Option<str> = .None,
+    @std.Json(omit_empty) print: Option<str> = .None,
+}
+
+impl std.Json for StreamCandidate {
+    fn to_json(x: StreamCandidate, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{")
+        let start = at
+        put_field(mut out, mut at, start, "id", x.id)
+        put_field(mut out, mut at, start, "provider", x.provider)
+        put_field(mut out, mut at, start, "debrid_provider", x.debrid_provider)
+        put_field(mut out, mut at, start, "raw_title", x.raw_title)
+        put_field(mut out, mut at, start, "filename", x.filename)
+        put_field(mut out, mut at, start, "info_hash", x.info_hash)
+        put_field(mut out, mut at, start, "file_idx", x.file_idx)
+        put_field(mut out, mut at, start, "direct_url", x.direct_url)
+        put_field(mut out, mut at, start, "size_bytes", x.size_bytes)
+        put_field(mut out, mut at, start, "seeders", x.seeders)
+        put_field(mut out, mut at, start, "cached", x.cached)
+        put_field(mut out, mut at, start, "parsed", x.parsed)
+        put_field(mut out, mut at, start, "score", x.score)
+        put_field(mut out, mut at, start, "optical_badge", x.optical_badge)
+        if x.veto != 0 { put_field(mut out, mut at, start, "veto", x.veto) }
+        if x.why != 0 { put_field(mut out, mut at, start, "why", x.why) }
+        if x.provenance.is_some() { put_field(mut out, mut at, start, "provenance", x.provenance) }
+        if x.veto_line.is_some() { put_field(mut out, mut at, start, "veto_line", x.veto_line) }
+        if x.release_group.is_some() { put_field(mut out, mut at, start, "release_group", x.release_group) }
+        if x.print.is_some() { put_field(mut out, mut at, start, "print", x.print) }
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> StreamCandidate fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> StreamCandidate fails { std.json.Bad } {
+        let v: StreamCandidateInput = std.Json.from_json_at(bytes, mut at, depth)?
+        StreamCandidate {
+            id: v.id,
+            provider: v.provider,
+            debrid_provider: v.debrid_provider,
+            raw_title: v.raw_title,
+            filename: v.filename,
+            info_hash: v.info_hash,
+            file_idx: v.file_idx,
+            direct_url: v.direct_url,
+            size_bytes: v.size_bytes,
+            seeders: v.seeders,
+            cached: v.cached,
+            parsed: v.parsed,
+            score: v.score,
+            optical_badge: v.optical_badge,
+            veto: v.veto,
+            why: v.why,
+            provenance: v.provenance,
+            veto_line: v.veto_line,
+            release_group: v.release_group,
+            print: v.print,
+        }
+    }
+    fn absent() -> StreamCandidate fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "StreamCandidate", found: .Missing }
+    }
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum OpticalAudioBadge {
+    OpticalNative,
+    OpticalDownmix,
+    OpticalHeavy,
+    Unknown,
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum DolbyVisionProfile {
+    Profile5,
+    Profile7,
+    Profile8,
+    Fel,
+    Mel,
+    Hybrid,
+    LikelyProfile7,
+}
+
+@derive(std.Json)
+pub struct ParsedRelease {
+    pub resolution: u16,
+    pub codec: str,
+    @std.Json(omit_empty) pub bit_depth: Option<u8> = .None,
+    pub hdr: str,
+    @std.Json(omit_empty) pub dv_profile: Option<DolbyVisionProfile> = .None,
+    pub audio: str,
+    pub channels: str,
+    pub is_remux: bool,
+    pub is_webdl: bool,
+    pub is_cam: bool,
+}
+
+@derive(std.Json)
+pub struct StreamResolveRequest {
+    pub media_id: str,
+    pub ids: ExternalIds,
+    pub kind: MediaKind,
+    pub title: str,
+    pub year: Option<u16> = .None,
+    pub season: Option<u16> = .None,
+    pub episode: Option<u16> = .None,
+    pub device_id: Option<str> = .None,
+    @std.Json(omit_empty) pub preferred_audio_lang: Option<str> = .None,
+    @std.Json(omit_empty) pub preferred_subtitle_lang: Option<str> = .None,
+    @std.Json(omit_empty) pub original_language: Option<str> = .None,
+    @std.Json(omit_empty) pub work_id: Option<i64> = .None,
+    @std.Json(omit_empty) pub unit: Option<u32> = .None,
+    @std.Json(omit_empty) pub audio_mode: Option<str> = .None,
+    @std.Json(omit_empty) pub screen: Option<ScreenCaps> = .None,
+}
+
+@derive(std.Json)
+pub struct StreamResolveResponse {
+    @std.Json(omit_empty) pub resolve_status: Option<ResolveStatus> = .None,
+    @std.Json(omit_empty) pub degraded_providers: Vec<ProviderIssue> = [],
+    @std.Json(omit_empty) pub audio_mode: Option<str> = .None,
+    @std.Json(omit_empty) pub preferred_audio_lang: Option<str> = .None,
+    @std.Json(omit_empty) pub preferred_subtitle_lang: Option<str> = .None,
+    @std.Json(omit_empty) pub season_plan: Option<SeasonPlan> = .None,
+    pub elapsed_ms: u64,
+    pub auto_play: Option<StreamCandidate> = .None,
+    @std.Json(omit_empty) pub auto_fallback_indices: Option<Vec<u64>> = .None,
+    pub candidates: Vec<StreamCandidate>,
+    @std.Json(omit_empty) pub original_language: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct SubtitleSearchRequest {
+    @std.Json(omit_empty) pub playback_id: Option<str> = .None,
+    @std.Json(omit_empty) pub audio_index: Option<u64> = .None,
+    pub kind: MediaKind,
+    pub imdb_id: Option<str> = .None,
+    pub tmdb_id: Option<u64> = .None,
+    pub season: Option<u16> = .None,
+    pub episode: Option<u16> = .None,
+    pub languages: Vec<str> = [],
+    pub filename: Option<str> = .None,
+    @std.Json(omit_empty) pub info_hash: Option<str> = .None,
+    @std.Json(omit_empty) pub file_idx: Option<u32> = .None,
+}
+
+pub struct ExternalSubtitle {
+    pub id: str,
+    pub provider: str,
+    pub language: str,
+    pub language_name: str,
+    pub label: str,
+    pub format: str,
+    pub mime_type: str,
+    pub url: str,
+    pub hearing_impaired: bool,
+    pub forced: bool,
+    pub hash_match: bool = false,
+    pub sync_id: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct ExternalSubtitleInput {
+    id: str,
+    provider: str,
+    language: str,
+    language_name: str,
+    label: str,
+    format: str,
+    mime_type: str,
+    url: str,
+    hearing_impaired: bool,
+    forced: bool,
+    hash_match: bool = false,
+    @std.Json(omit_empty) sync_id: Option<str> = .None,
+}
+
+impl std.Json for ExternalSubtitle {
+    fn to_json(x: ExternalSubtitle, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{")
+        let start = at
+        put_field(mut out, mut at, start, "id", x.id)
+        put_field(mut out, mut at, start, "provider", x.provider)
+        put_field(mut out, mut at, start, "language", x.language)
+        put_field(mut out, mut at, start, "language_name", x.language_name)
+        put_field(mut out, mut at, start, "label", x.label)
+        put_field(mut out, mut at, start, "format", x.format)
+        put_field(mut out, mut at, start, "mime_type", x.mime_type)
+        put_field(mut out, mut at, start, "url", x.url)
+        put_field(mut out, mut at, start, "hearing_impaired", x.hearing_impaired)
+        put_field(mut out, mut at, start, "forced", x.forced)
+        if x.hash_match { put_field(mut out, mut at, start, "hash_match", x.hash_match) }
+        if x.sync_id.is_some() { put_field(mut out, mut at, start, "sync_id", x.sync_id) }
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> ExternalSubtitle fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> ExternalSubtitle fails { std.json.Bad } {
+        let v: ExternalSubtitleInput = std.Json.from_json_at(bytes, mut at, depth)?
+        ExternalSubtitle {
+            id: v.id,
+            provider: v.provider,
+            language: v.language,
+            language_name: v.language_name,
+            label: v.label,
+            format: v.format,
+            mime_type: v.mime_type,
+            url: v.url,
+            hearing_impaired: v.hearing_impaired,
+            forced: v.forced,
+            hash_match: v.hash_match,
+            sync_id: v.sync_id,
+        }
+    }
+    fn absent() -> ExternalSubtitle fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "ExternalSubtitle", found: .Missing }
+    }
+}
+
+@derive(std.Json)
+pub struct SubtitleSearchResponse {
+    pub elapsed_ms: u64,
+    pub subtitles: Vec<ExternalSubtitle>,
+}
+
+@derive(std.Json)
+pub struct TrailerResponse {
+    pub youtube_key: str,
+    pub stream_url: Option<str> = .None,
+    pub mime_type: Option<str> = .None,
+    pub width: Option<u16> = .None,
+    pub height: Option<u16> = .None,
+    pub title: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct PairingInfo {
+    pub brain_name: str,
+    pub lan_url: str,
+    pub tailscale_url: Option<str> = .None,
+    @std.Json(omit_empty) pub tailscale_name_url: Option<str> = .None,
+    pub pair_code: str,
+    pub remote_url: str,
+    @std.Json(omit_empty) pub mdns_url: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct PairingLinkResponse {
+    pub brain_name: str,
+    pub pair_url: str,
+    pub expires_in_secs: u64,
+    pub single_use: bool,
+    @std.Json(omit_empty) pub mdns_pair_url: Option<str> = .None,
+    @std.Json(omit_empty) pub tailscale_pair_url: Option<str> = .None,
+}
+
+pub struct SkipOffer {
+    pub playback_id: str,
+    pub offer_id: str,
+    pub kind: SegmentKind,
+    pub label: str,
+    pub is_undo: bool = false,
+}
+
+@derive(std.Json)
+priv struct SkipOfferInput {
+    playback_id: str,
+    offer_id: str,
+    kind: SegmentKind,
+    label: str,
+    is_undo: bool = false,
+}
+
+impl std.Json for SkipOffer {
+    fn to_json(x: SkipOffer, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{")
+        let start = at
+        put_field(mut out, mut at, start, "playback_id", x.playback_id)
+        put_field(mut out, mut at, start, "offer_id", x.offer_id)
+        put_field(mut out, mut at, start, "kind", x.kind)
+        put_field(mut out, mut at, start, "label", x.label)
+        if x.is_undo { put_field(mut out, mut at, start, "is_undo", x.is_undo) }
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> SkipOffer fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> SkipOffer fails { std.json.Bad } {
+        let v: SkipOfferInput = std.Json.from_json_at(bytes, mut at, depth)?
+        SkipOffer {
+            playback_id: v.playback_id,
+            offer_id: v.offer_id,
+            kind: v.kind,
+            label: v.label,
+            is_undo: v.is_undo,
+        }
+    }
+    fn absent() -> SkipOffer fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "SkipOffer", found: .Missing }
+    }
+}
+
+pub enum RemoteEvent {
+    RegisterDevice {
+        profile: DeviceProfile,
+    },
+    Dpad {
+        target_device_id: str,
+        action: DpadAction,
+        repeat: bool = false,
+    },
+    PlayMedia {
+        target_device_id: str,
+        viewer_id: Option<str> = .None,
+        media_id: str,
+        season: Option<u16> = .None,
+        episode: Option<u16> = .None,
+        stream_id: Option<str> = .None,
+        season_pick: Option<str> = .None,
+        start_secs: Option<f64> = .None,
+    },
+    PlaybackControl {
+        target_device_id: str,
+        action: PlaybackAction,
+        seek_secs: Option<f64> = .None,
+    },
+    SkipSegment {
+        target_device_id: str,
+        playback_id: str,
+        offer_id: str,
+    },
+    SearchText {
+        target_device_id: str,
+        query: str,
+    },
+    DeviceState {
+        device_id: str,
+        device_name: str,
+        screen: str,
+        now_playing: Option<NowPlayingState> = .None,
+        telemetry: Option<DeviceTelemetry> = .None,
+    },
+    PlaybackFailed {
+        device_id: str,
+        code: str,
+    },
+    DeviceList {
+        devices: Vec<ConnectedDeviceSummary>,
+    },
+    HistoryRemoved {
+        media_id: str,
+    },
+    SavedChanged {
+        media_id: str,
+        canonical_key: str,
+        saved: bool,
+    },
+    PlayheadMoved {
+        media_id: str,
+        season: Option<u16> = .None,
+        episode: Option<u16> = .None,
+        position_secs: f64,
+        owner_name: str,
+        playback_id: str,
+        epoch: i64 = 0,
+        owner_device: Option<str> = .None,
+        prev_playback_id: Option<str> = .None,
+        viewer_id: Option<str> = .None,
+    },
+    BrainConnectivity {
+        wan_online: bool,
+    },
+}
+
+@derive(std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+priv enum RemoteEventInput {
+    RegisterDevice {
+        profile: DeviceProfile,
+    },
+    Dpad {
+        target_device_id: str,
+        action: DpadAction,
+        repeat: bool = false,
+    },
+    PlayMedia {
+        target_device_id: str,
+        @std.Json(omit_empty) viewer_id: Option<str> = .None,
+        media_id: str,
+        season: Option<u16> = .None,
+        episode: Option<u16> = .None,
+        stream_id: Option<str> = .None,
+        @std.Json(omit_empty) season_pick: Option<str> = .None,
+        @std.Json(omit_empty) start_secs: Option<f64> = .None,
+    },
+    PlaybackControl {
+        target_device_id: str,
+        action: PlaybackAction,
+        seek_secs: Option<f64> = .None,
+    },
+    SkipSegment {
+        target_device_id: str,
+        playback_id: str,
+        offer_id: str,
+    },
+    SearchText {
+        target_device_id: str,
+        query: str,
+    },
+    DeviceState {
+        device_id: str,
+        device_name: str,
+        screen: str,
+        now_playing: Option<NowPlayingState> = .None,
+        @std.Json(omit_empty) telemetry: Option<DeviceTelemetry> = .None,
+    },
+    PlaybackFailed {
+        device_id: str,
+        code: str,
+    },
+    DeviceList {
+        devices: Vec<ConnectedDeviceSummary>,
+    },
+    HistoryRemoved {
+        media_id: str,
+    },
+    SavedChanged {
+        media_id: str,
+        canonical_key: str,
+        saved: bool,
+    },
+    PlayheadMoved {
+        media_id: str,
+        @std.Json(omit_empty) season: Option<u16> = .None,
+        @std.Json(omit_empty) episode: Option<u16> = .None,
+        position_secs: f64,
+        owner_name: str,
+        playback_id: str,
+        epoch: i64 = 0,
+        @std.Json(omit_empty) owner_device: Option<str> = .None,
+        @std.Json(omit_empty) prev_playback_id: Option<str> = .None,
+        @std.Json(omit_empty) viewer_id: Option<str> = .None,
+    },
+    BrainConnectivity {
+        wan_online: bool,
+    },
+}
+
+impl std.Json for RemoteEvent {
+    fn to_json(x: RemoteEvent, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{")
+        let start = at
+        match x {
+            .RegisterDevice { profile } => {
+                put_field(mut out, mut at, start, "type", "register_device")
+                put_field(mut out, mut at, start, "profile", profile)
+            },
+            .Dpad { target_device_id, action, repeat } => {
+                put_field(mut out, mut at, start, "type", "dpad")
+                put_field(mut out, mut at, start, "target_device_id", target_device_id)
+                put_field(mut out, mut at, start, "action", action)
+                if repeat { put_field(mut out, mut at, start, "repeat", repeat) }
+            },
+            .PlayMedia { target_device_id, viewer_id, media_id, season, episode, stream_id, season_pick, start_secs } => {
+                put_field(mut out, mut at, start, "type", "play_media")
+                put_field(mut out, mut at, start, "target_device_id", target_device_id)
+                if viewer_id.is_some() { put_field(mut out, mut at, start, "viewer_id", viewer_id) }
+                put_field(mut out, mut at, start, "media_id", media_id)
+                put_field(mut out, mut at, start, "season", season)
+                put_field(mut out, mut at, start, "episode", episode)
+                put_field(mut out, mut at, start, "stream_id", stream_id)
+                if season_pick.is_some() { put_field(mut out, mut at, start, "season_pick", season_pick) }
+                if start_secs.is_some() { put_field(mut out, mut at, start, "start_secs", start_secs) }
+            },
+            .PlaybackControl { target_device_id, action, seek_secs } => {
+                put_field(mut out, mut at, start, "type", "playback_control")
+                put_field(mut out, mut at, start, "target_device_id", target_device_id)
+                put_field(mut out, mut at, start, "action", action)
+                put_field(mut out, mut at, start, "seek_secs", seek_secs)
+            },
+            .SkipSegment { target_device_id, playback_id, offer_id } => {
+                put_field(mut out, mut at, start, "type", "skip_segment")
+                put_field(mut out, mut at, start, "target_device_id", target_device_id)
+                put_field(mut out, mut at, start, "playback_id", playback_id)
+                put_field(mut out, mut at, start, "offer_id", offer_id)
+            },
+            .SearchText { target_device_id, query } => {
+                put_field(mut out, mut at, start, "type", "search_text")
+                put_field(mut out, mut at, start, "target_device_id", target_device_id)
+                put_field(mut out, mut at, start, "query", query)
+            },
+            .DeviceState { device_id, device_name, screen, now_playing, telemetry } => {
+                put_field(mut out, mut at, start, "type", "device_state")
+                put_field(mut out, mut at, start, "device_id", device_id)
+                put_field(mut out, mut at, start, "device_name", device_name)
+                put_field(mut out, mut at, start, "screen", screen)
+                put_field(mut out, mut at, start, "now_playing", now_playing)
+                if telemetry.is_some() { put_field(mut out, mut at, start, "telemetry", telemetry) }
+            },
+            .PlaybackFailed { device_id, code } => {
+                put_field(mut out, mut at, start, "type", "playback_failed")
+                put_field(mut out, mut at, start, "device_id", device_id)
+                put_field(mut out, mut at, start, "code", code)
+            },
+            .DeviceList { devices } => {
+                put_field(mut out, mut at, start, "type", "device_list")
+                put_field(mut out, mut at, start, "devices", devices)
+            },
+            .HistoryRemoved { media_id } => {
+                put_field(mut out, mut at, start, "type", "history_removed")
+                put_field(mut out, mut at, start, "media_id", media_id)
+            },
+            .SavedChanged { media_id, canonical_key, saved } => {
+                put_field(mut out, mut at, start, "type", "saved_changed")
+                put_field(mut out, mut at, start, "media_id", media_id)
+                put_field(mut out, mut at, start, "canonical_key", canonical_key)
+                put_field(mut out, mut at, start, "saved", saved)
+            },
+            .PlayheadMoved { media_id, season, episode, position_secs, owner_name, playback_id, epoch, owner_device, prev_playback_id, viewer_id } => {
+                put_field(mut out, mut at, start, "type", "playhead_moved")
+                put_field(mut out, mut at, start, "media_id", media_id)
+                if season.is_some() { put_field(mut out, mut at, start, "season", season) }
+                if episode.is_some() { put_field(mut out, mut at, start, "episode", episode) }
+                put_field(mut out, mut at, start, "position_secs", position_secs)
+                put_field(mut out, mut at, start, "owner_name", owner_name)
+                put_field(mut out, mut at, start, "playback_id", playback_id)
+                put_field(mut out, mut at, start, "epoch", epoch)
+                if owner_device.is_some() { put_field(mut out, mut at, start, "owner_device", owner_device) }
+                if prev_playback_id.is_some() { put_field(mut out, mut at, start, "prev_playback_id", prev_playback_id) }
+                if viewer_id.is_some() { put_field(mut out, mut at, start, "viewer_id", viewer_id) }
+            },
+            .BrainConnectivity { wan_online } => {
+                put_field(mut out, mut at, start, "type", "brain_connectivity")
+                put_field(mut out, mut at, start, "wan_online", wan_online)
+            },
+        }
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> RemoteEvent fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> RemoteEvent fails { std.json.Bad } {
+        let v: RemoteEventInput = std.Json.from_json_at(bytes, mut at, depth)?
+        match move v {
+            .RegisterDevice { profile } => .RegisterDevice { profile },
+            .Dpad { target_device_id, action, repeat } => .Dpad { target_device_id, action, repeat },
+            .PlayMedia { target_device_id, viewer_id, media_id, season, episode, stream_id, season_pick, start_secs } => .PlayMedia { target_device_id, viewer_id, media_id, season, episode, stream_id, season_pick, start_secs },
+            .PlaybackControl { target_device_id, action, seek_secs } => .PlaybackControl { target_device_id, action, seek_secs },
+            .SkipSegment { target_device_id, playback_id, offer_id } => .SkipSegment { target_device_id, playback_id, offer_id },
+            .SearchText { target_device_id, query } => .SearchText { target_device_id, query },
+            .DeviceState { device_id, device_name, screen, now_playing, telemetry } => .DeviceState { device_id, device_name, screen, now_playing, telemetry },
+            .PlaybackFailed { device_id, code } => .PlaybackFailed { device_id, code },
+            .DeviceList { devices } => .DeviceList { devices },
+            .HistoryRemoved { media_id } => .HistoryRemoved { media_id },
+            .SavedChanged { media_id, canonical_key, saved } => .SavedChanged { media_id, canonical_key, saved },
+            .PlayheadMoved { media_id, season, episode, position_secs, owner_name, playback_id, epoch, owner_device, prev_playback_id, viewer_id } => .PlayheadMoved { media_id, season, episode, position_secs, owner_name, playback_id, epoch, owner_device, prev_playback_id, viewer_id },
+            .BrainConnectivity { wan_online } => .BrainConnectivity { wan_online },
+        }
+    }
+    fn absent() -> RemoteEvent fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "RemoteEvent", found: .Missing }
+    }
+}
+
+@derive(Copy, Eq)
+pub enum StreamRoute {
+    Local,
+    BrainOnline,
+    DirectOnline,
+    Unknown,
+}
+
+impl std.Json for StreamRoute {
+    fn to_json(x: StreamRoute, mut out: [u8], mut at: u64) {
+        let name = match x {
+            .Local => "local",
+            .BrainOnline => "brain_online",
+            .DirectOnline => "direct_online",
+            .Unknown => "unknown",
+        }
+        std.Json.to_json(name, mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> StreamRoute fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> StreamRoute fails { std.json.Bad } {
+        let name: str = std.Json.from_json_at(bytes, mut at, depth)?
+        match name {
+            "local" => .Local,
+            "brain_online" => .BrainOnline,
+            "direct_online" => .DirectOnline,
+            _ => .Unknown,
+        }
+    }
+    fn absent() -> StreamRoute fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "StreamRoute", found: .Missing }
+    }
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum DpadAction {
+    Up,
+    Down,
+    Left,
+    Right,
+    Select,
+    LongSelect,
+    Back,
+    Home,
+    PlayPause,
+    Trailer,
+    MediaNext,
+    MediaPrev,
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum PlaybackAction {
+    Play,
+    Pause,
+    Toggle,
+    Seek,
+    Stop,
+    AudioTrackNext,
+    SubtitleTrackNext,
+    NextEpisode,
+}
+
+@derive(std.Json)
+pub struct NowPlayingState {
+    pub media_id: str,
+    pub title: str,
+    pub subtitle: Option<str> = .None,
+    pub position_secs: f64,
+    pub duration_secs: f64,
+    pub paused: bool,
+    pub stream_badge: str,
+    @std.Json(omit_empty) pub playback_id: Option<str> = .None,
+    @std.Json(omit_empty) pub next_episode: Option<str> = .None,
+    @std.Json(omit_empty) pub skip_offer: Option<SkipOffer> = .None,
+    @std.Json(omit_empty) pub audio_track: Option<str> = .None,
+    @std.Json(omit_empty) pub subtitle_track: Option<str> = .None,
+    @std.Json(omit_empty) pub season: Option<u16> = .None,
+    @std.Json(omit_empty) pub episode: Option<u16> = .None,
+}
+
+pub struct ConnectedDeviceSummary {
+    pub device_id: str,
+    pub name: str,
+    pub model: str,
+    pub online: bool,
+    pub now_playing: Option<NowPlayingState> = .None,
+    pub screen: Option<str> = .None,
+    pub telemetry: Option<DeviceTelemetry> = .None,
+    pub profile: Option<DeviceProfile> = .None,
+    pub room_rev: u64 = 0,
+    pub audience: Option<Audience> = .None,
+}
+
+@derive(std.Json)
+priv struct ConnectedDeviceSummaryInput {
+    device_id: str,
+    name: str,
+    model: str,
+    online: bool,
+    now_playing: Option<NowPlayingState> = .None,
+    @std.Json(omit_empty) screen: Option<str> = .None,
+    @std.Json(omit_empty) telemetry: Option<DeviceTelemetry> = .None,
+    @std.Json(omit_empty) profile: Option<DeviceProfile> = .None,
+    room_rev: u64 = 0,
+    @std.Json(omit_empty) audience: Option<Audience> = .None,
+}
+
+impl std.Json for ConnectedDeviceSummary {
+    fn to_json(x: ConnectedDeviceSummary, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{")
+        let start = at
+        put_field(mut out, mut at, start, "device_id", x.device_id)
+        put_field(mut out, mut at, start, "name", x.name)
+        put_field(mut out, mut at, start, "model", x.model)
+        put_field(mut out, mut at, start, "online", x.online)
+        put_field(mut out, mut at, start, "now_playing", x.now_playing)
+        if x.screen.is_some() { put_field(mut out, mut at, start, "screen", x.screen) }
+        if x.telemetry.is_some() { put_field(mut out, mut at, start, "telemetry", x.telemetry) }
+        if x.profile.is_some() { put_field(mut out, mut at, start, "profile", x.profile) }
+        if x.room_rev != 0 { put_field(mut out, mut at, start, "room_rev", x.room_rev) }
+        if x.audience.is_some() { put_field(mut out, mut at, start, "audience", x.audience) }
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> ConnectedDeviceSummary fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> ConnectedDeviceSummary fails { std.json.Bad } {
+        let v: ConnectedDeviceSummaryInput = std.Json.from_json_at(bytes, mut at, depth)?
+        ConnectedDeviceSummary {
+            device_id: v.device_id,
+            name: v.name,
+            model: v.model,
+            online: v.online,
+            now_playing: v.now_playing,
+            screen: v.screen,
+            telemetry: v.telemetry,
+            profile: v.profile,
+            room_rev: v.room_rev,
+            audience: v.audience,
+        }
+    }
+    fn absent() -> ConnectedDeviceSummary fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "ConnectedDeviceSummary", found: .Missing }
+    }
+}
+
+@derive(std.Json)
+pub struct DeviceTelemetry {
+    pub video_codec: Option<str> = .None,
+    pub audio_codec: Option<str> = .None,
+    pub audio_output: Option<str> = .None,
+    pub width: Option<u16> = .None,
+    pub height: Option<u16> = .None,
+    pub dropped_frames: u64 = 0,
+    pub last_error: Option<str> = .None,
+    pub updated_at: Option<UtcTimestamp> = .None,
+    @std.Json(omit_empty) pub buffer: Option<PlaybackBuffer> = .None,
+}
+
+@derive(Copy, std.Json)
+pub struct PlaybackBuffer {
+    pub buffered_ms: Option<u64> = .None,
+    pub loading: bool,
+    pub started: bool,
+    pub seek_recovery: bool,
+    pub seek_recovery_ms: Option<u64> = .None,
+    pub rebuffering: bool,
+    pub rebuffer_count: u64,
+    pub rebuffer_ms: u64,
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum AdapterKind {
+    Jellyfin,
+    Plex,
+    Webdav,
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum AdapterSyncState {
+    Idle,
+    Syncing,
+    Ok,
+    Error,
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum ResolveStatus {
+    Degraded,
+    BrainOffline,
+}
+
+@derive(std.Json)
+pub struct ProviderIssue {
+    pub provider: str,
+    pub reason: str,
+    @std.Json(omit_empty) pub retry_after_secs: Option<u64> = .None,
+}

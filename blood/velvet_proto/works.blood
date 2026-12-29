@@ -1,0 +1,20 @@
+// SPDX-License-Identifier: MIT
+namespace velvet.proto
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum WorkStatus {
+    Releasing,
+    Finished,
+    Upcoming,
+    Cancelled,
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum EdgeNodeKind {
+    Work,
+    Person,
+    Studio,
+    Collection,
+}

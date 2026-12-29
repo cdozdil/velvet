@@ -1,0 +1,167 @@
+// SPDX-License-Identifier: MIT
+namespace velvet.proto
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum SourceMatching {
+    Exact,
+    Balanced,
+    Flexible,
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum MaturityCeiling {
+    G,
+    @std.Json(rename: "tv_y7") TvY7,
+    Pg,
+    @std.Json(rename: "pg_13") Pg13,
+    R,
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum UnratedPolicy {
+    Allow,
+    AllowInAllowedLibraries,
+    Block,
+}
+
+@derive(std.Json)
+pub struct SourcePolicy {
+    pub allow_external_sources: bool = true,
+    pub allow_catalog_search: bool = true,
+    @std.Json(omit_empty) pub allowed_local_libraries: Option<Vec<str>> = .None,
+    @std.Json(omit_empty) pub allowed_adapter_libraries: Option<Vec<str>> = .None,
+}
+
+pub struct Profile {
+    pub id: str,
+    pub name: str,
+    pub avatar: str,
+    pub color: str,
+    pub source_matching: SourceMatching,
+    pub audio_mode: str,
+    pub audio_language: Option<str> = .None,
+    pub subtitle_language: Option<str> = .None,
+    pub is_kids: bool = false,
+    pub max_maturity: Option<MaturityCeiling> = .None,
+    pub unrated_policy: UnratedPolicy = .Allow,
+    pub source_policy: SourcePolicy = SourcePolicy {},
+    pub pin_required: bool = false,
+    pub pin_length: Option<u8> = .None,
+    pub policy_rev: u64 = 0,
+}
+
+@derive(std.Json)
+priv struct ProfileInput {
+    id: str,
+    name: str,
+    avatar: str,
+    color: str,
+    source_matching: SourceMatching,
+    audio_mode: str,
+    audio_language: Option<str> = .None,
+    subtitle_language: Option<str> = .None,
+    is_kids: bool = false,
+    @std.Json(omit_empty) max_maturity: Option<MaturityCeiling> = .None,
+    unrated_policy: UnratedPolicy = .Allow,
+    source_policy: SourcePolicy = SourcePolicy {},
+    pin_required: bool = false,
+    @std.Json(omit_empty) pin_length: Option<u8> = .None,
+    policy_rev: u64 = 0,
+}
+
+impl std.Json for Profile {
+    fn to_json(x: Profile, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{")
+        let start = at
+        put_field(mut out, mut at, start, "id", x.id)
+        put_field(mut out, mut at, start, "name", x.name)
+        put_field(mut out, mut at, start, "avatar", x.avatar)
+        put_field(mut out, mut at, start, "color", x.color)
+        put_field(mut out, mut at, start, "source_matching", x.source_matching)
+        put_field(mut out, mut at, start, "audio_mode", x.audio_mode)
+        put_field(mut out, mut at, start, "audio_language", x.audio_language)
+        put_field(mut out, mut at, start, "subtitle_language", x.subtitle_language)
+        if x.is_kids { put_field(mut out, mut at, start, "is_kids", x.is_kids) }
+        if x.max_maturity.is_some() { put_field(mut out, mut at, start, "max_maturity", x.max_maturity) }
+        if x.unrated_policy != .Allow { put_field(mut out, mut at, start, "unrated_policy", x.unrated_policy) }
+        if !x.source_policy.is_unrestricted() { put_field(mut out, mut at, start, "source_policy", x.source_policy) }
+        if x.pin_required { put_field(mut out, mut at, start, "pin_required", x.pin_required) }
+        if x.pin_length.is_some() { put_field(mut out, mut at, start, "pin_length", x.pin_length) }
+        if x.policy_rev != 0 { put_field(mut out, mut at, start, "policy_rev", x.policy_rev) }
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Profile fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Profile fails { std.json.Bad } {
+        let v: ProfileInput = std.Json.from_json_at(bytes, mut at, depth)?
+        Profile {
+            id: v.id,
+            name: v.name,
+            avatar: v.avatar,
+            color: v.color,
+            source_matching: v.source_matching,
+            audio_mode: v.audio_mode,
+            audio_language: v.audio_language,
+            subtitle_language: v.subtitle_language,
+            is_kids: v.is_kids,
+            max_maturity: v.max_maturity,
+            unrated_policy: v.unrated_policy,
+            source_policy: v.source_policy,
+            pin_required: v.pin_required,
+            pin_length: v.pin_length,
+            policy_rev: v.policy_rev,
+        }
+    }
+    fn absent() -> Profile fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "Profile", found: .Missing }
+    }
+}
+
+@derive(std.Json)
+pub struct Profiles {
+    pub profiles: Vec<Profile>,
+    pub active_id: str,
+    pub default_id: str,
+    @std.Json(omit_empty) pub room_rev: Option<u64> = .None,
+    pub parental_pin_configured: bool = false,
+    @std.Json(omit_empty) pub parental_pin_length: Option<u8> = .None,
+    pub active_restricted: bool = false,
+}
+
+@derive(std.Json)
+pub struct ProfileSourcesInventory {
+    pub local_libraries: Vec<LocalLibrarySummary>,
+    pub adapters: Vec<AdapterSourceSummary>,
+}
+
+@derive(std.Json)
+pub struct LocalLibrarySummary {
+    pub id: str,
+    pub name: str,
+    pub kind: str,
+}
+
+@derive(std.Json)
+pub struct AdapterSourceSummary {
+    pub id: str,
+    pub name: str,
+    pub kind: str,
+    pub libraries: Vec<AdapterLibraryEntry>,
+}
+
+@derive(std.Json)
+pub struct AdapterLibraryEntry {
+    pub key: str,
+    pub name: str,
+}
+
+@derive(std.Json)
+pub struct PinUnlockResponse {
+    pub token: str,
+    pub expires_in_secs: u64,
+    pub scope_profile_id: str,
+}

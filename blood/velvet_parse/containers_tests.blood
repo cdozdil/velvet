@@ -1,0 +1,208 @@
+namespace velvet.parse
+
+// Tiny deterministic fixtures keep every size, offset and truncation visible.
+priv fn packed(name: str, body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be((8+body.len()).to_u32())
+    out.push_str(name)
+    out.push_bytes(body)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn concat(parts: Vec<Vec<u8>>) -> Vec<u8> {
+    let bytes = std.bytes.Bytes.new()
+    for part in parts { bytes.push_bytes(part) }
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+priv fn hex(s: str) -> Vec<u8> fails { std.Malformed } { std.enc.hex_decode_vec(s)? }
+
+priv fn mp4_fixture(entry: str, handler: str) -> Vec<u8> fails { std.Malformed } {
+    let clock = hex("000000000000000000000000000003e800000fa015c70000")?
+    let payload = std.bytes.Bytes.new()
+    if handler == "vide" {
+        payload.push_bytes(Vec.filled<u8>(24,0))
+        payload.push_u16_be(1920)
+        payload.push_u16_be(1080)
+        payload.push_bytes(Vec.filled<u8>(50,0))
+        payload.push_bytes(packed("dvvC",hex("0100100710")?))
+    } else {
+        payload.push_bytes(Vec.filled<u8>(16,0))
+        payload.push_u16_be(6)
+        payload.push_bytes(Vec.filled<u8>(10,0))
+    }
+    let stsd = packed("stsd",concat([hex("0000000000000001")?,packed(entry,payload)]))
+    let stss = packed("stss",hex("00000000000000020000000100000004")?)
+    let stts = packed("stts",hex("000000000000000200000002000001f400000003000003e8")?)
+    let table = packed("stbl",concat([stsd,stss,stts]))
+    let hdlr = packed("hdlr",concat([Vec.filled<u8>(8,0),std.bytes.of_str(handler)]))
+    let mdia = packed("mdia",concat([packed("minf",table),hdlr,packed("mdhd",clock)]))
+    let tkhd = packed("tkhd",hex("00000001000000000000000000000003")?)
+    let trak = packed("trak",concat([tkhd,mdia]))
+    concat([packed("ftyp","isom0000"),packed("moov",concat([packed("mvhd",clock),trak])),packed("moof",""),packed("mdat","abc")])
+}
+
+test "ISO BMFF movie and media clocks, handlers, sync sample runs and DV" {
+    for id in ["avc1","hvc1","hev1","av01"] {
+        let bytes = mp4_fixture(id,"vide")?
+        let f = parse_mp4(bytes)?
+        assert f.container == .Mp4 && f.major_brand == "isom"
+        assert f.faststart && f.has_moof && f.has_mdat
+        assert f.duration_ms == .Some(4000)
+        assert f.tracks.len() == 1
+        let t = f.tracks[0]
+        assert t.kind == .Video && t.width == 1920 && t.height == 1080
+        assert t.track_idx == 3 && t.enabled && t.lang == .Some("eng")
+        assert t.codec_id == id && t.codec != "other"
+        assert t.hdr == .DvHdr10 && t.dv_profile == .Some(8) && t.dv_has_el
+        assert t.sync_samples.len() == 2 && t.sync_samples[1] == 4
+        assert f.keyframes.len() == 2 && f.keyframes[1].timestamp_ms == 2000
+    }
+}
+
+test "ISO audio sample entries and end-of-file moov" {
+    for id in ["ac-3","ec-3","mp4a","Opus","fLaC"] {
+        let bytes = mp4_fixture(id,"soun")?
+        let f = parse_mp4(bytes)?
+        assert f.tracks.len() == 1 && f.tracks[0].kind == .Audio
+        assert f.tracks[0].channels == .Some(6) && f.tracks[0].codec != "other"
+    }
+    let late = parse_mp4(concat([packed("mdat","abc"),packed("moov","")]))?
+    assert late.has_mdat && !late.faststart
+    let extended = parse_mp4(hex("000000016d6f6f760000000000000010000000006d646174")?)?
+    assert extended.faststart
+}
+
+priv fn ebml(id: str, body: [u8]) -> Vec<u8> fails { std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(hex(id)?)
+    out.push_u16_be((16384 + body.len()).to_u16())
+    out.push_bytes(body)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn segment(body: [u8]) -> Vec<u8> fails { std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(hex("1a45dfa38b4282886d6174726f736b6118538067ff")?)
+    out.push_bytes(ebml("ec","")?)
+    out.push_bytes(body)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn mkv_fixture() -> Vec<u8> fails { std.Malformed } {
+    let seek = ebml("114d9b74",ebml("4dbb",hex("53ab84114d9b7453ac8103")?)?)?
+    let info = ebml("1549a966",hex("4489400840938800000000002ad7b1831e84803cb9238101")?)?
+    let color = ebml("55b0",hex("55b2810a55ba8110")?)?
+    let picture = ebml("e0",concat([hex("b0820780ba820438")?,color]))?
+    let dv = ebml("41e4",hex("41ed8501000e071041e78464766343")?)?
+    let video = ebml("ae",concat([hex("d78101838101")?,ebml("86","V_MPEGH/ISO/HEVC")?,picture,dv]))?
+    let audio = ebml("ae",concat([hex("d78102838102888100e1839f8106")?,ebml("86","A_EAC3")?,ebml("22b59d","ja-JP")?,ebml("22b59c","jpn")?]))?
+    let sub = ebml("ae",concat([hex("d7810383811155aa8101")?,ebml("86","S_TEXT/UTF8")?]))?
+    let tracks = ebml("1654ae6b",concat([video,audio,sub]))?
+    let chapters = ebml("1043a770",ebml("45b9",hex("45dd8101")?)?)?
+    let cues = ebml("1c53bb6b",ebml("bb",hex("b786f78101f18100b38201f4")?)?)?
+    segment(concat([seek,cues,info,tracks,chapters]))?
+}
+
+test "Matroska order-independent cue points, linked segments and track metadata" {
+    let bytes = mkv_fixture()?
+    let f = parse_mkv(bytes)?
+    assert f.container == .Mkv && f.timestamp_scale_ns == 2000000
+    assert f.duration_ms == .Some(2500)
+    assert f.has_cues && f.has_ordered_chapters && f.segment_linked
+    assert f.seek_head.len() == 1 && f.seek_head[0].offset == 24
+    assert f.keyframes.len() == 1 && f.keyframes[0].timestamp_ms == 1000
+    assert f.keyframes[0].cluster_offset == .Some(21)
+    assert f.tracks.len() == 3
+    let video = f.tracks[0]
+    assert video.codec == "hevc" && video.width == 1920 && video.height == 1080
+    assert video.bit_depth == .Some(10) && video.dv_profile == .Some(7)
+    assert video.hdr == .DvHdr10 && video.dv_has_el
+    let audio = f.tracks[1]
+    assert audio.codec == "eac3" && audio.channels == .Some(6)
+    assert audio.lang == .Some("ja-JP") && !audio.is_default
+    assert f.tracks[2].codec == "srt" && f.tracks[2].is_forced
+}
+
+priv fn assert_bounded(bytes: [u8]) {
+    if (try parse_mkv(bytes)).ok() is .Some(f) {
+        assert f.tracks.len() <= MAX_TRACKS && f.keyframes.len() <= MAX_KEYFRAMES
+    }
+    if (try parse_mp4(bytes)).ok() is .Some(f) {
+        assert f.tracks.len() <= MAX_TRACKS && f.keyframes.len() <= MAX_KEYFRAMES
+    }
+    let cues = parse_subtitles(bytes)
+    for cue in cues {
+        assert cue.start_ms < cue.end_ms && cue.end_ms <= MAX_TIME_MS
+    }
+}
+
+test "all strict prefixes and seeded corruptions of MKV MP4 SRT WebVTT" {
+    let rng = std.rand.seeded(0x53b71d97)
+    let samples = [mkv_fixture()?,mp4_fixture("av01","vide")?,std.bytes.of_str("1\n00:10,000 --> 00:12,000\nHello!"),std.bytes.of_str("WEBVTT\n\n00:00.001 --> 00:00.010 line:10%\n猫 <b>test</b>")]
+    let tested: u64 = 0
+    for sample in samples {
+        for len in 0..sample.len() { assert_bounded(sample[0..len]) }
+        if sample.len() == 0 { fail ParseError.Invalid }
+        for _ in 0..512 {
+            let corrupt = sample.clone()
+            let i = rng.below(sample.len())
+            corrupt[i] = (rng.next() & 255).to_u8()
+            assert_bounded(corrupt)
+            tested += 1
+        }
+    }
+    assert tested == 2048
+}
+
+test "VINT sentinels, cyclic sizes, zero progress and structural budgets" {
+    for value in ["","00","1a45dfa3ff","1a45dfa38018538067ffec01ffffffffffffff","1a45dfa38018538067ffec01fffffffffffffe","000000016d6f6f76ffffffffffffffff","000000016d6f6f760000000000000008","000000076d6f6f76","000000006d6f6f76000000007472616b"] {
+        assert_bounded(hex(value)?)
+    }
+    let nested: Vec<u8> = []
+    let boxes: Vec<u8> = []
+    for _ in 0..300 {
+        nested = ebml("b6",nested)?
+        boxes = packed("trak",boxes)
+    }
+    assert (try parse_mkv(segment(ebml("1043a770",nested)?)?)).is_err()
+    assert_bounded(packed("moov",boxes))
+    let many = std.bytes.Bytes.new()
+    for _ in 0..4097 { many.push_bytes(hex("ec80")?) }
+    assert (try parse_mkv(segment(many)?)).is_err()
+    let large = Vec.filled<u8>(MAX_SUBTITLE_BYTES + 1,65)
+    assert parse_subtitles(large).is_empty()
+}
+
+test "bounded decoder records refine track metadata" {
+    let t = Track {codec:"avc"}
+    let avc = hex("016e001fffe10005676e001fa600")?
+    config(mut t,ByteCursor.new(avc),avc)?
+    assert t.bit_depth == .Some(10)
+    t.codec = "av1"
+    let av1 = hex("81406000")?
+    config(mut t,ByteCursor.new(av1),av1)?
+    assert t.bit_depth == .Some(12)
+    t.codec = "hevc"
+    let hevc = hex("0100000000000000000000000000000000020000000000")?
+    config(mut t,ByteCursor.new(hevc),hevc)?
+    assert t.bit_depth == .Some(10)
+    t.codec = "aac"
+    let asc = hex("1230")?
+    config(mut t,ByteCursor.new(asc),asc)?
+    assert t.channels == .Some(6)
+}
+
+test "malformed or oversized clocks cannot wrap sample timestamps" {
+    let clock = hex("010000000000000000000000000000000000000000000001fffffffffffffffe")?
+    assert (try media_time(ByteCursor.new(clock),clock)).is_err()
+    let infinity = segment(ebml("1549a966",hex("4489887ff0000000000000")?)?)?
+    assert parse_mkv(infinity)?.duration_ms.is_none()
+    let nan = segment(ebml("1549a966",hex("4489887ff8000000000001")?)?)?
+    assert parse_mkv(nan)?.duration_ms.is_none()
+    let rows = hex("00000000ffffffff")?
+    let t = Track {}
+    let f = ContainerFacts {container:.Mp4}
+    let budget = MAX_ELEMENTS
+    assert (try sync_frames(mut f,mut t,1,ByteCursor.new(rows),.None,rows,mut budget)).is_err()
+}

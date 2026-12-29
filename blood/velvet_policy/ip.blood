@@ -1,0 +1,79 @@
+namespace velvet.policy
+
+@derive(Copy, Eq)
+pub enum Ip {
+    V4(u64),
+    V6 { hi: u64, lo: u64 },
+}
+
+priv fn digit(c: u8) -> u64 {
+    if std.text.is_ascii_digit(c) { return (c - '0').to_u64() }
+    let b = std.text.ascii_lower(c)
+    if b >= 'a' && b <= 'f' { return (b - 'a').to_u64() + 10 }
+    16
+}
+
+priv fn decimal(s: str) -> Option<u64> {
+    if s.len() == 0 || s.len() > 20 { return .None }
+    for i in 0..s.len() {
+        if !std.text.is_ascii_digit(s.byte(i)) { return .None }
+    }
+    (try std.num.parse_u64(s)).ok()
+}
+
+pub fn parse_ip(s: str) -> Option<Ip> {
+    if s.len() > 45 { return .None }
+    let .Some(ip) = (try std.sys.IpAddr.parse(s)).ok() else { return .None }
+    match ip {
+        .V4(addr) => .Some(.V4(addr.bits().to_u64())),
+        .V6(addr) => {
+            let bytes = addr.octets()
+            let r = std.bytes.Reader.new(bytes)
+            let .Some(hi) = r.u64_be() else { return .None }
+            let .Some(lo) = r.u64_be() else { return .None }
+            .Some(.V6 { hi, lo })
+        },
+    }
+}
+
+priv fn lan4(v: u64) -> bool {
+    let a = v >> 24
+    let b = (v >> 16) & 255
+    a == 127 || a == 10 || (a == 172 && b >= 16 && b <= 31) ||
+        (a == 192 && b == 168) || (a == 100 && b >= 64 && b <= 127) ||
+        (a == 169 && b == 254)
+}
+
+priv fn public4(v: u64) -> bool {
+    let prefix = v >> 8
+    !lan4(v) && v >> 24 > 0 && v >> 24 < 224 && prefix != 0xc00002 &&
+        prefix != 0xc63364 && prefix != 0xcb0071 && prefix != 0xc05863 &&
+        prefix != 0xc00000 && v >> 17 != 0x6309
+}
+
+/// Literal classifier. The transport must also apply this to each pinned DNS answer.
+pub fn is_public_ip(s: str) -> bool {
+    let .Some(ip) = parse_ip(s) else { return false }
+    match ip {
+        .V4(v) => public4(v),
+        .V6 { hi, lo } => {
+            let first = hi >> 48
+            if first == 0x2002 { return public4((hi >> 16) & 0xffffffff) }
+            let net = hi >> 32
+            // Deny the entire mapped range, even for a public embedded address.
+            !((first & 0xfe00) == 0xfc00 || first >= 0xfe80 ||
+                (hi == 0 && (lo >> 32 == 0 || lo >> 32 == 0xffff || lo >> 32 == 0xffff0000)) ||
+                net == 0x0064ff9b || hi == 0x0100000000000000 ||
+                net == 0x20010000 || hi >> 16 == 0x200100020000 || net == 0x20010db8 ||
+                hi >> 44 == 0x3fff0)
+        },
+    }
+}
+
+priv fn trusted_ip(ip: Ip) -> bool {
+    match ip {
+        .V4(v) => lan4(v),
+        .V6 { hi, lo } => (hi == 0 && lo == 1) || hi >> 57 == 0x7e ||
+            hi >> 54 == 0x3fa || (hi == 0 && lo >> 32 == 0xffff && lan4(lo & 0xffffffff)),
+    }
+}

@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: MIT
+namespace velvet.proto
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "SCREAMING_SNAKE_CASE")
+pub enum AnimeSeason {
+    Winter,
+    Spring,
+    Summer,
+    Fall,
+}

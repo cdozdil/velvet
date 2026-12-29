@@ -1,0 +1,95 @@
+namespace velvet.policy
+
+test "browser allows only local or explicitly configured origins" {
+    for s in ["http://127.0.0.1:8000","https://app.localhost","http://[::1]","http://[fd00::1]","http://10.0.0.2","http://100.99.0.2","http://192.168.1.3","https://host.lan","https://my.ts.net:9000"] {
+        assert is_allowed_browser_origin(s,"https://host.lan:443/ui",.Some("https://my.ts.net:9000"))
+    }
+    for s in ["null","http://localhost.evil","http://[::1]x","https://my.ts.net","http://host.lan","http://user@localhost","http://127.1","file://localhost","https://localhost:65536","http://localhost/p","http://localhost?","https://8.8.8.8"] {
+        assert !is_allowed_browser_origin(s,"https://host.lan",.Some("https://my.ts.net:9000"))
+    }
+}
+
+test "every redirected credential is bound to the first origin and route" {
+    let a = AuthSlot { slot: "mdblist", plugin_id: "mdblist", roles: ["metadata"] }
+    let h = Hop {method: "GET", url: "https://api.mdblist.com/x"}
+    let ok = Hop {method: "HEAD", url: "https://API.MDBLIST.COM.:443/y"}
+    assert authorize_chain(a,h,[ok.clone()])
+    for url in ["https://api.mdblist.com:444/y","http://api.mdblist.com:443/y","https://mdblist.com/y","https://u@api.mdblist.com/y","https://api.mdblist.com@other.org/y","https://api.mdblist.com/%2e%2e/a","https://api.mdblist.com/a/../y","https://api.mdblist.com\\y"] {
+        assert !authorize_chain(a,h,[ok.clone(),Hop {method:"GET",url:url.clone()},ok.clone()])
+    }
+    assert !authorize_chain(a,h,[ok.clone(),ok.clone(),ok.clone(),ok.clone()])
+    assert !authorize_chain(a,h,[Hop {method:"POST",url:h.url.clone()}])
+}
+
+test "slot grants and read only operation scopes" {
+    let t = AuthSlot {slot:"tmdb", plugin_id:"tmdb", roles:["catalog"]}
+    let movie = "https://api.themoviedb.org/3/movie/7"
+    assert auth_slot_allowed(t,"GET",movie)
+    for method in ["POST","DELETE","PUT","TRACE"] { assert !auth_slot_allowed(t,method,movie) }
+    assert !auth_slot_allowed(t,"GET","https://api.themoviedb.org/30/movie/7")
+    t.plugin_id = "other"
+    assert !auth_slot_allowed(t,"GET",movie)
+    t.plugin_id = "tmdb"
+    t.roles = ["debrid"]
+    assert !auth_slot_allowed(t,"GET",movie)
+    let a = AuthSlot {slot:"realdebrid",plugin_id:"realdebrid",roles:["debrid"],read_only:true}
+    let base = "https://api.real-debrid.com/rest/1.0/torrents"
+    assert auth_slot_allowed(a,"GET","$base/info/123")
+    assert auth_slot_allowed(a,"GET","$base?page=1&limit=5000")
+    assert !auth_slot_allowed(a,"GET","$base?page=1&page=1")
+    assert !auth_slot_allowed(a,"GET","$base/info/123?extra=1")
+    assert !auth_slot_allowed(a,"POST","$base/addMagnet")
+    assert !auth_slot_allowed(a,"DELETE","$base/delete/123")
+    a.read_only = false
+    assert auth_slot_allowed(a,"POST","$base/addMagnet")
+    assert !auth_slot_allowed(a,"DELETE","$base/delete/123")
+    a.created_id = .Some("123")
+    assert auth_slot_allowed(a,"DELETE","$base/delete/123")
+    assert !auth_slot_allowed(a,"DELETE","$base/delete/456")
+}
+
+test "provider-specific routes and query fields" {
+    let a = AuthSlot {slot:"torbox",plugin_id:"torbox",roles:["debrid"]}
+    let base = "https://api.torbox.app/v1/api/torrents/requestdl?torrent_id=1&file_id=2"
+    assert !auth_slot_allowed(a,"GET",base)
+    assert auth_slot_allowed(a,"GET","$base&redirect=false&zip_link=false")
+    assert !auth_slot_allowed(a,"GET","$base&redirect=true&zip_link=false")
+    assert !auth_slot_allowed(a,"GET","$base&redirect=false&zip_link=false&token=1")
+    let p = AuthSlot {slot:"premiumize",plugin_id:"premiumize",roles:["debrid"],read_only:true}
+    assert auth_slot_allowed(p,"GET","https://www.premiumize.me/api/cache/check?items%5B%5D=0123456789012345678901234567890123456789")
+    let ad = AuthSlot {slot:"alldebrid",plugin_id:"alldebrid",roles:["debrid"],read_only:true}
+    assert auth_slot_allowed(ad,"GET","https://api.alldebrid.com/v4/user")
+    let tr = AuthSlot {slot:"trakt",plugin_id:"trakt",roles:["catalog"]}
+    assert auth_slot_allowed(tr,"POST","https://api.trakt.tv/sync/history")
+}
+
+test "response redaction preserves nonsensitive content and merges overlaps" {
+    let keys: Vec<str> = ["AlphaBeta","BETAend","a+b /","", "éclair"]
+    assert redact_string("aLpHaBeTaEND OK Alpha%42eta",keys) == "[redacted] OK [redacted]"
+    assert redact_string("a%2Bb+%2F A+b / %c3%A9clair",keys) == "[redacted] [redacted] [redacted]"
+    assert redact_string(r#"\u0041lph%61BeTA%"#,keys) == "[redacted]%"
+    assert redact_string("literal%2b",["literal%2b"]) == "[redacted]"
+    assert redact_string("abc",Vec.filled<str>(65,"x")).is_empty()
+}
+
+test "DNS allowlists and credential safety are independent requirements" {
+    let hosts: Vec<str> = ["*.themoviedb.org","*.com","127.0.0.1","example.local","127.1","0x7f.0x1"]
+    assert authorize_url("https://api.themoviedb.org./3/movie",hosts)
+    for raw in ["https://themoviedb.org","https://other.com","https://badthemoviedb.org","https://127.0.0.1","https://example.local","https://127.1","https://0x7f.0x1","http://api.themoviedb.org","https://api.themoviedb.org:444/"] {
+        assert !authorize_url(raw,hosts)
+    }
+    let a = AuthSlot {slot:"tmdb",plugin_id:"tmdb",roles:["catalog"]}
+    let hop = Hop {method:"GET",url:"https://api.themoviedb.org/3/movie"}
+    assert authorize_credentials(a,hop,[],hosts,["sample-A_b.8"])
+    assert !authorize_credentials(a,hop,[],hosts,["sample-A_b.8","short"])
+    assert !authorize_credentials(a,hop,[],hosts,["sample/8"])
+    assert !authorize_credentials(a,hop,[],[],["sample-A_b.8"])
+}
+
+test "JSON unicode sequences, malformed escapes and binary content" {
+    assert redact_string(r#"\u00e9clAir \ud83c\udf5ebread"#,["éclair","🍞bread"]) == "[redacted] [redacted]"
+    assert redact_string(r#"\ud800\u00 %%00"#,["🍞bread"]) == r#"\ud800\u00 %%00"#
+    let data: Vec<u8> = [255,0,65,66,67,68,128]
+    let result = redact(data,["abcd"])
+    assert result.len() == 13 && result[0] == 255 && result[12] == 128
+}

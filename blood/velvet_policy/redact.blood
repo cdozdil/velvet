@@ -1,0 +1,117 @@
+namespace velvet.policy
+
+priv const MAX_BODY: u64 = 8 * 1024 * 1024
+priv const MAX_WORK: u64 = 128 * 1024 * 1024
+
+priv fn unit(data: [u8], at: u64) -> Option<u64> {
+    if at > data.len() || data.len() - at < 4 { return .None }
+    let n: u64 = 0
+    for i in at..at+4 {
+        let d = digit(data[i])
+        if d > 15 { return .None }
+        n = n * 16 + d
+    }
+    .Some(n)
+}
+
+priv fn scalar(data: [u8], start: u64) -> Option<(u64,u64)> {
+    let .Some(high) = unit(data,start) else { return .None }
+    if high < 0xd800 || high > 0xdfff { return .Some((high,start+4)) }
+    if high >= 0xdc00 || data.len()-start < 10 || data[start+4] != '\\' || data[start+5] != 'u' { return .None }
+    let .Some(low) = unit(data,start+6) else { return .None }
+    if low < 0xdc00 || low > 0xdfff { return .None }
+    .Some((65536 + (high-0xd800)*1024 + (low-0xdc00),start+10))
+}
+
+// Match raw bytes even when the credential contains literal '%' or '+'. Also
+// accept mixed percent, form and JSON spellings in the same response.
+priv fn match_end(data: [u8], at: u64, secret: str, encoded: bool, mut budget: u64) -> u64 {
+    let i = at
+    let j: u64 = 0
+    while j < secret.len() {
+        if i >= data.len() || budget == 0 { return at }
+        budget -= 1
+        let want = secret.byte(j)
+        let got = data[i]
+        i += 1
+        if encoded {
+            if got == '%' && data.len() - i >= 2 {
+                let a = digit(data[i])
+                let b = digit(data[i + 1])
+                if a < 16 && b < 16 {
+                    got = (a * 16 + b).to_u8()
+                    i += 2
+                }
+            } else if got == '+' && want == ' ' {
+                got = ' '
+            } else if got == '\\' && i < data.len() {
+                let c = data[i]
+                if c == 'u' {
+                    if scalar(data,i+1) is .Some(pair) {
+                        let (code,next) = pair
+                        if code > 127 {
+                            if !secret.is_char_boundary(j) { return at }
+                            let ch = std.text.decode_char(secret,j)
+                            if ch.c.to_u64() != code { return at }
+                            i = next
+                            j += ch.len
+                            continue
+                        }
+                        got = code.to_u8()
+                        i = next
+                    }
+                } else {
+                    let escaped: Option<u8> = match c {
+                        '/' | '\\' | '"' => .Some(c),
+                        'n' => .Some(10), 'r' => .Some(13), 't' => .Some(9),
+                        'b' => .Some(8), 'f' => .Some(12), _ => .None,
+                    }
+                    if escaped is .Some(byte) {
+                        got = byte
+                        i += 1
+                    }
+                }
+            }
+        }
+        if std.text.ascii_lower(got) != std.text.ascii_lower(want) { return at }
+        j += 1
+    }
+    i
+}
+
+/// Scan all start positions, including overlaps. Merge intersecting spans
+/// before writing the replacement. If budgets run out, withhold the whole
+/// response. Never return an unsanitized prefix on failure.
+pub fn redact(data: [u8], secrets: Vec<str>) -> Vec<u8> {
+    if data.len() > MAX_BODY || secrets.len() > 64 { return [] }
+    let active: Vec<u64> = []
+    for j in 0..secrets.len() {
+        if secrets[j].len() > 4096 { return [] }
+        if !secrets[j].is_empty() { active.push(j) }
+    }
+    let out = std.bytes.Bytes.new()
+    let budget = MAX_WORK
+    let end: u64 = 0
+    for i in 0..data.len() {
+        let prev = end
+        for index in active {
+            let s = secrets[index]
+            let raw_end = match_end(data, i, s, false, mut budget)
+            let escaped_end = match_end(data, i, s, true, mut budget)
+            if budget == 0 { return [] }
+            end = std.num.max(end, std.num.max(raw_end, escaped_end))
+        }
+        if i >= end {
+            out.push_byte(data[i])
+        } else if i >= prev {
+            out.push_str("[redacted]")
+        }
+        if out.len() > MAX_BODY { return [] }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn redact_string(data: str, secrets: Vec<str>) -> str {
+    let bytes = redact(data, secrets)
+    std.text.from_utf8(bytes) ?? ""
+}

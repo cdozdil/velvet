@@ -1,0 +1,69 @@
+// SPDX-License-Identifier: MIT
+namespace velvet.proto
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum RadarMode {
+    Copy,
+    Season,
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum RadarState {
+    Waiting,
+    Found,
+    Ready,
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum RadarConfidence {
+    Unknown,
+    Likely,
+    Confirmed,
+}
+
+@derive(std.Json)
+pub struct RadarRequest {
+    pub media_id: str,
+    pub kind: MediaKind,
+    pub title: str,
+    pub mode: RadarMode,
+    @std.Json(omit_empty) pub work_id: Option<i64> = .None,
+    @std.Json(omit_empty) pub season: Option<u16> = .None,
+    @std.Json(omit_empty) pub episode: Option<u16> = .None,
+}
+
+@derive(std.Json)
+pub struct RadarAssessment {
+    pub state: RadarState,
+    pub summary: str,
+    pub confidence: RadarConfidence,
+    pub found: u16,
+    pub total: u16,
+    pub checked_at: i64,
+}
+
+@derive(std.Json)
+pub struct RadarCoverage {
+    pub tier: str,
+    pub summary: str,
+}
+
+@derive(std.Json)
+pub struct RadarEntry {
+    @std.Json(flatten) pub request: RadarRequest,
+    pub revision: str,
+    @std.Json(flatten) pub assessment: RadarAssessment,
+    pub newly_ready: bool,
+    pub newly_found: bool = false,
+    pub arrived: bool = false,
+}
+
+@derive(std.Json)
+pub struct Radar {
+    pub items: Vec<RadarEntry>,
+    @std.Json(omit_empty) pub outcome: Option<str> = .None,
+    @std.Json(omit_empty) pub coverage: Option<RadarCoverage> = .None,
+}

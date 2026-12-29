@@ -1,0 +1,44 @@
+// SPDX-License-Identifier: MIT
+namespace velvet.proto
+
+@derive(std.Json)
+pub struct SeasonPlan {
+    pub work_id: Option<i64> = .None,
+    pub season: Option<u16> = .None,
+    pub episode: u16,
+    pub aired: Option<u16> = .None,
+    pub remaining: Option<u16> = .None,
+    pub future: u16,
+    pub schedule_unknown: bool,
+    pub remembered: Option<PinRevision> = .None,
+    pub forgotten: bool,
+    pub sources: Vec<SeasonSource>,
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum InventoryStatus {
+    Unknown,
+    Unavailable,
+    Partial,
+    Inspected,
+    Saved,
+}
+
+@derive(std.Json)
+pub struct SeasonSource {
+    pub index: u64,
+    pub inventory: InventoryStatus,
+    pub files: u16,
+    pub run: u16,
+    pub likely: u16,
+    pub played: u16,
+    pub gaps: Vec<u16>,
+    pub unknown: Vec<u16>,
+    pub blocked: Vec<u16>,
+    pub missing_tracks: Vec<u16>,
+    pub remembered: bool,
+    pub line: str,
+    @std.Json(omit_empty) pub choice: Option<str> = .None,
+    @std.Json(omit_empty) pub pick_id: Option<str> = .None,
+}

@@ -1,0 +1,46 @@
+namespace velvet.parse
+
+test "failed reads do not consume or wrap" {
+    let bytes: Vec<u8> = [1,2,3,4]
+    let c = ByteCursor.new(bytes)
+    assert (try c.take(std.u64.MAX)).is_err()
+    assert (try c.read_be(bytes,9)).is_err()
+    assert c.position() == 0
+    assert c.read_be(bytes,2)? == 258
+    assert (try c.read_be(bytes,3)).is_err()
+    assert c.read_be(bytes,2)? == 772
+    assert c.remaining() == 0
+    assert (try c.take(1)).is_err()
+}
+
+test "OpenSubtitles Rust constant vectors and chunk boundaries" {
+    let full = Vec.filled<u8>(65536,255)
+    let zeros = Vec.filled<u8>(65536,0)
+    assert opensubtitles_hash(full,full,200000) == .Some("000000000002cd40")
+    assert opensubtitles_hash(zeros,zeros,734003200) == .Some("000000002bc00000")
+    assert opensubtitles_hash(full,full,131071).is_none()
+    assert opensubtitles_hash("x",zeros,200000).is_none()
+    assert opensubtitles_hash(zeros,"x",200000).is_none()
+    let head = zeros.clone()
+    head.push(255)
+    let tail = zeros.clone()
+    tail.push(1)
+    assert opensubtitles_hash(head,tail,131072) == .Some("0100000000020000")
+}
+
+test "SRT timing, sorting, UTF8 and markup" {
+    let raw = "\u{feff}1\r\n01:00:00,9 --> 01:00:01,25\r\nHi <i>Lampe</i>\r\n\r\n2\r\n00:01.123456 --> 00:02.5\r\n猫 & <script>\r\n"
+    let expected = "WEBVTT\n\n00:00:01.123 --> 00:00:02.500\n猫 &amp; &lt;script&gt;\n\n01:00:00.900 --> 01:00:01.250\nHi <i>Lampe</i>\n\n"
+    assert srt_to_vtt(raw) == .Some(expected)
+    assert to_webvtt(raw,"image/png").is_none()
+    assert to_webvtt("bad\x00data","text/vtt").is_none()
+}
+
+test "WebVTT discards invalid cues, notes, styles and unknown settings" {
+    let raw = "WEBVTT\n\nNOTE now\n00:01 --> 00:03\nignore\n\nSTYLE\nignore\n\n00:10 --> 00:00\nignore\n\nID\n00:04 --> 00:05 line:50% align:left evil:X size:<bad>\ncaption"
+    assert to_webvtt(raw,"text/vtt") == .Some("WEBVTT\n\n00:00:04.000 --> 00:00:05.000 line:50% align:left\ncaption\n\n")
+    assert parse_vtt_or_srt_time_ms("100:00:00.000") == .Some(360000000)
+    for t in ["", "01:60", "-1:02", "00:02.", "100:00:01", "00:00:01:00", "1:1.1234567", "1:1.猫", "18446744073709551615"] {
+        assert parse_vtt_or_srt_time_ms(t).is_none()
+    }
+}
