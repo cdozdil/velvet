@@ -65,6 +65,7 @@ Smart TV `<video>` elements (LG Starfish, Tizen) direct-play 4K MKV video and mu
 
 Rather than forcing a Watch Here remux or spawning `ffmpeg`, Velvet Brain exposes two bearer-authenticated, device-bound endpoints backed by the exact Phase 2 `Cues`-guided MKV subtitle extractor:
 
+- `GET /api/v1/streams/{playback_id}/stats`: live `download_speed`, `active_peers`, `total_peers`, `seeders` and `buffered_bytes` of a torrent played through a bridge on the brain's own machine; 404 otherwise.
 - `GET /api/v1/streams/{playback_id}/tracks[?externals=1&start=<secs>&audio_index=<idx>]`
   - Authorizes that `playback_id` belongs to the calling TV's enrolled device ID before touching any upstream URL.
   - Phase 1 (immediate): probes cached Matroska `Cues` + `Tracks`, seeds all addressable embedded text tracks (`0..k`, excluding PGS/VobSub bitmaps), computes `auto_subtitle` using the same language/dub/signs rules as Watch Here, and prewarms the first 60 s window around `?start=`.

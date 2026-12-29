@@ -265,7 +265,8 @@ const MIX_BLUR_GLSL =
 /// mode 1: calm obsidian with a whisper of blurred art, mode 2: editorial umber left column,
 /// mode 3: Monolith Settings room with fixed quiet Oxblood sheen overhead throw.
 /// The active film's curated Swatch Book dye lifts the floor by at most 8% (0% for neutral art).
-pub const BACKDROP_COMP_FRAG_SRC = withDither(MIX_BLUR_GLSL ++
+pub const BACKDROP_COMP_FRAG_SRC = withDither(BACKDROP_COMP_BODY);
+const BACKDROP_COMP_BODY = MIX_BLUR_GLSL ++
     \\in highp vec2 vUv;
     \\
     \\uniform sampler2D uSharpTex0;
@@ -332,7 +333,7 @@ pub const BACKDROP_COMP_FRAG_SRC = withDither(MIX_BLUR_GLSL ++
     \\    col += (grainHash(gl_FragCoord.xy) - 0.5) * (2.4 / 255.0) * vec3(1.0, 0.96, 0.9);
     \\    fragColor = vec4(dither8(col), 1.0);
     \\}
-);
+;
 
 pub const CARD_TEXTURE_UNITS = 8;
 
@@ -455,7 +456,7 @@ fn mediaCardFragSrc(comptime spoiler_blur: bool) []const u8 {
         \\    highp vec2 dx = dFdx(cardUv) * 0.70710678;
         \\    highp vec2 dy = dFdy(cardUv) * 0.70710678;
         \\    vec3 rgb = vec3(0.0);
-        ++ sample_block ++ "\n" ++
+    ++ sample_block ++ "\n" ++
         \\
         \\    if (uBottomScrim > 0.001) {
         \\        float s = smoothstep(0.34, 1.0, cardUv.y);
@@ -1098,6 +1099,234 @@ pub fn setCacheDir(dir: []const u8) void {
 pub fn cacheDir() []const u8 {
     return kiln_shaders.cacheDir();
 }
+
+// =============================================================================
+// Light variants for OpenGL ES 2.0 GPUs (see gles2.zig)
+//
+// Mali-450 runs the shaders above at about 13 fps. These keep the shapes and colours but drop felt
+// relief, bloom and dither, and do coordinate maths in the vertex stage: the fragment stage only
+// has 16-bit floats there.
+// =============================================================================
+
+/// The backdrop composite with a dither that survives 16-bit floats (the usual hashes turn into
+/// vertical streaks there).
+pub const LITE_BACKDROP_FRAG_SRC = "#version 300 es\nprecision mediump float;\n" ++
+    \\float grainHash(vec2 p) { return 0.5; }
+    \\vec3 dither8(vec3 c) {
+    \\    return c + (fract(52.98 * fract(dot(mod(gl_FragCoord.xy, 16.0), vec2(0.0671, 0.00584)))) - 0.5) / 255.0;
+    \\}
+    \\
+++ BACKDROP_COMP_BODY;
+
+/// Draws the pre-composited backdrops. The flip lives here so texture coordinates keep full precision.
+pub const LITE_BLIT_VERT_SRC =
+    \\#version 300 es
+    \\precision highp float;
+    \\layout(location = 0) in vec2 aPos;
+    \\uniform vec4 uRect;
+    \\uniform vec2 uVirtualRes;
+    \\out vec2 vUv;
+    \\void main() {
+    \\    vUv = vec2(aPos.x, 1.0 - aPos.y);
+    \\    vec2 px = uRect.xy + aPos * uRect.zw;
+    \\    gl_Position = vec4((px.x / uVirtualRes.x) * 2.0 - 1.0, 1.0 - (px.y / uVirtualRes.y) * 2.0, 0.0, 1.0);
+    \\}
+;
+pub const LITE_BLIT_FRAG_SRC =
+    \\#version 300 es
+    \\precision mediump float;
+    \\in vec2 vUv;
+    \\uniform sampler2D uTex0; // incoming picture
+    \\uniform sampler2D uTex1; // outgoing picture
+    \\uniform float uFade;
+    \\out vec4 fragColor;
+    \\void main() {
+    \\    vec3 col = texture(uTex0, vUv).rgb;
+    \\    if (uFade < 1.0) col = mix(texture(uTex1, vUv).rgb, col, uFade);
+    \\    fragColor = vec4(col, 1.0);
+    \\}
+;
+
+/// Serves both Kiln's SDF rect instances and Velvet's felt instances (felt becomes a flat dye).
+pub const LITE_RECT_VERT_SRC =
+    \\#version 300 es
+    \\precision highp float;
+    \\layout(location = 0) in vec4 aRect;
+    \\layout(location = 1) in vec4 aGeometry;
+    \\layout(location = 2) in vec4 aRadii;
+    \\layout(location = 3) in vec4 aColorTop;
+    \\layout(location = 4) in vec4 aColorBottom;
+    \\layout(location = 5) in vec4 aBorderColor;
+    \\layout(location = 6) in vec4 aGlow;
+    \\layout(location = 7) in vec3 aParams;
+    \\layout(location = 8) in vec4 aFillAccent;
+    \\uniform vec2 uVirtualRes;
+    \\out vec3 vPos;
+    \\out vec4 vFill;
+    \\flat out vec4 vShape;
+    \\flat out vec4 vRadii;
+    \\flat out vec4 vBorder;
+    \\flat out vec4 vGlow;
+    \\flat out vec4 vAccent;
+    \\flat out float vProgress;
+    \\const vec2 CORNER[6] = vec2[](vec2(0,0), vec2(1,0), vec2(1,1), vec2(0,0), vec2(1,1), vec2(0,1));
+    \\void main() {
+    \\    vec2 corner = CORNER[gl_VertexID];
+    \\    vec2 px = aRect.xy + corner * aRect.zw;
+    \\    vec2 t = (corner * aRect.zw - aGeometry.z) / max(aGeometry.xy, vec2(1.0));
+    \\    gl_Position = vec4((px.x / uVirtualRes.x) * 2.0 - 1.0, 1.0 - (px.y / uVirtualRes.y) * 2.0, 0.0, 1.0);
+    \\    vPos = vec3((corner - 0.5) * aRect.zw, t.x);
+    \\    vFill = mix(aColorTop, aColorBottom, t.y);
+    \\    vShape = vec4(aGeometry.xy * 0.5, aGeometry.w, max(aParams.x, 4.0));
+    \\    vRadii = min(aRadii, vec4(min(aGeometry.x, aGeometry.y) * 0.5));
+    \\    vBorder = aBorderColor;
+    \\    vGlow = aGlow;
+    \\    vAccent = aFillAccent;
+    \\    vProgress = aParams.y;
+    \\}
+;
+pub const LITE_RECT_FRAG_SRC =
+    \\#version 300 es
+    \\precision mediump float;
+    \\in vec3 vPos;
+    \\in vec4 vFill;
+    \\flat in vec4 vShape; // half size, border width, glow spread
+    \\flat in vec4 vRadii;
+    \\flat in vec4 vBorder;
+    \\flat in vec4 vGlow;
+    \\flat in vec4 vAccent;
+    \\flat in float vProgress;
+    \\out vec4 fragColor;
+    \\void main() {
+    \\    float r = vPos.x > 0.0 ? (vPos.y > 0.0 ? vRadii.z : vRadii.y) : (vPos.y > 0.0 ? vRadii.w : vRadii.x);
+    \\    vec2 q = abs(vPos.xy) - vShape.xy + r;
+    \\    float d = min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
+    \\    float mask = clamp(0.5 - d, 0.0, 1.0);
+    \\    vec4 col = vFill;
+    \\    if (vProgress > 0.001) col.rgb = mix(col.rgb, vAccent.rgb, vAccent.a * step(vPos.z, vProgress));
+    \\    col.a *= mask;
+    \\    if (vShape.z > 0.05) {
+    \\        float rim = mask * clamp(d + vShape.z + 0.5, 0.0, 1.0) * vBorder.a;
+    \\        col = vec4(mix(col.rgb, vBorder.rgb, rim), max(col.a, rim));
+    \\    }
+    \\    if (vGlow.a > 0.001) {
+    \\        float g = clamp(1.0 - d / vShape.w, 0.0, 1.0);
+    \\        g *= g * vGlow.a * (1.0 - mask);
+    \\        col = vec4((col.rgb * col.a + vGlow.rgb * g) / max(col.a + g, 0.001), min(col.a + g, 1.0));
+    \\    }
+    \\    fragColor = col;
+    \\}
+;
+
+pub const LITE_CARD_VERT_SRC =
+    \\#version 300 es
+    \\precision highp float;
+    \\layout(location = 0) in vec4 aRect;
+    \\layout(location = 1) in vec4 aGeometry;
+    \\layout(location = 2) in vec4 aLight;
+    \\layout(location = 3) in vec3 aAccent;
+    \\layout(location = 4) in vec4 aDecor;
+    \\layout(location = 5) in vec2 aTexture;
+    \\uniform vec2 uVirtualRes;
+    \\out vec2 vPos;
+    \\out vec2 vUv;
+    \\flat out vec3 vShape;
+    \\flat out vec4 vLight;
+    \\flat out vec4 vDecor;
+    \\flat out vec2 vTexture;
+    \\const vec2 CORNER[6] = vec2[](vec2(0,0), vec2(1,0), vec2(1,1), vec2(0,0), vec2(1,1), vec2(0,1));
+    \\void main() {
+    \\    vec2 corner = CORNER[gl_VertexID];
+    \\    vec2 px = aRect.xy + corner * aRect.zw;
+    \\    gl_Position = vec4((px.x / uVirtualRes.x) * 2.0 - 1.0, 1.0 - (px.y / uVirtualRes.y) * 2.0, 0.0, 1.0);
+    \\    vPos = (corner - 0.5) * aRect.zw;
+    \\    vUv = (corner * aRect.zw - aGeometry.z) / max(aGeometry.xy, vec2(1.0));
+    \\    vShape = vec3(aGeometry.xy * 0.5, aGeometry.w);
+    \\    vLight = aLight;
+    \\    vDecor = aDecor;
+    \\    vTexture = aTexture;
+    \\}
+;
+
+fn liteCardFragSrc(comptime sample: []const u8) []const u8 {
+    return "#version 300 es\nprecision mediump float;\n" ++ std.fmt.comptimePrint("uniform sampler2D uCards[{d}];\n", .{CARD_TEXTURE_UNITS}) ++
+        \\in vec2 vPos;
+        \\in vec2 vUv;
+        \\flat in vec3 vShape;   // half size, radius
+        \\flat in vec4 vLight;   // luminance, halo, unused, scrim
+        \\flat in vec4 vDecor;   // progress, hairline, inset, alpha
+        \\flat in vec2 vTexture; // slot, watched
+        \\out vec4 fragColor;
+        \\const vec3 INK = vec3(242.0, 239.0, 234.0) / 255.0;
+        \\const vec3 LAMP = vec3(233.0, 218.0, 187.0) / 255.0;
+        \\const vec3 CANVAS = vec3(10.0, 9.0, 8.0) / 255.0;
+        \\vec3 card(vec2 uv, float bias) {
+        \\    float s = vTexture.x;
+        \\    if (s < 3.5) {
+        \\        if (s < 1.5) {
+        \\            if (s < 0.5) return texture(uCards[0], uv, bias).rgb;
+        \\            return texture(uCards[1], uv, bias).rgb;
+        \\        }
+        \\        if (s < 2.5) return texture(uCards[2], uv, bias).rgb;
+        \\        return texture(uCards[3], uv, bias).rgb;
+        \\    }
+        \\    if (s < 5.5) {
+        \\        if (s < 4.5) return texture(uCards[4], uv, bias).rgb;
+        \\        return texture(uCards[5], uv, bias).rgb;
+        \\    }
+        \\    if (s < 6.5) return texture(uCards[6], uv, bias).rgb;
+        \\    return texture(uCards[7], uv, bias).rgb;
+        \\}
+        \\float segment(vec2 p, vec2 a, vec2 b) {
+        \\    vec2 pa = p - a, ba = b - a;
+        \\    return length(pa - ba * clamp(dot(pa, ba) / dot(ba, ba), 0.0, 1.0));
+        \\}
+        \\void main() {
+        \\    vec2 q = abs(vPos) - vShape.xy + vShape.z;
+        \\    float d = min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - vShape.z;
+        \\    float mask = clamp(0.5 - d, 0.0, 1.0);
+        \\
+    ++ "    vec3 rgb = " ++ sample ++ " * vLight.x;\n" ++
+        \\    if (vLight.w > 0.001) {
+        \\        float s = clamp((vUv.y - 0.34) * 1.515, 0.0, 1.0);
+        \\        rgb = mix(rgb, CANVAS, s * s * vLight.w);
+        \\    }
+        \\    if (vDecor.x >= 0.0) {
+        \\        float half_w = max(vShape.x - vDecor.z, 4.0);
+        \\        vec2 b = abs(vec2(vPos.x, vPos.y - vShape.y + 15.5));
+        \\        float bar = clamp(half_w - b.x + 0.5, 0.0, 1.0) * clamp(2.0 - b.y, 0.0, 1.0);
+        \\        float done = clamp(half_w * (2.0 * vDecor.x - 1.0) - vPos.x + 0.5, 0.0, 1.0);
+        \\        rgb = mix(rgb, mix(mix(rgb * 0.35, INK, 0.16), LAMP, done), bar * mix(0.82, 1.0, done));
+        \\    }
+        \\    if (vTexture.y > 0.5) {
+        \\        vec2 c = vPos - vec2(vShape.x - 25.0, 25.0 - vShape.y);
+        \\        float r = length(c) - 13.0;
+        \\        if (r < 1.0) {
+        \\            float disc = clamp(0.5 - r, 0.0, 1.0);
+        \\            rgb = mix(rgb, CANVAS, disc * 0.78);
+        \\            rgb = mix(rgb, INK, clamp(1.5 - abs(r + 0.6), 0.0, 1.0) * 0.22);
+        \\            float tick = min(segment(c, vec2(-5.2, 0.4), vec2(-1.6, 4.0)), segment(c, vec2(-1.6, 4.0), vec2(5.4, -3.6)));
+        \\            rgb = mix(rgb, INK, clamp(1.5 - tick, 0.0, 1.0) * disc * 0.92);
+        \\        }
+        \\    }
+        \\    vec4 col = vec4(rgb, mask);
+        \\    if (vDecor.y > 0.5) col.rgb = mix(rgb, INK, clamp(d + 1.5, 0.0, 1.0) * mask * 0.10 * (1.0 - vLight.y));
+        \\    if (vLight.y > 0.01 && d > -0.5) {
+        \\        float ring = clamp(d - 2.4, 0.0, 1.0) * clamp(6.5 - d, 0.0, 1.0);
+        \\        float edge = max(clamp(3.4 - d, 0.0, 1.0) * 0.92, ring) * vLight.y * (1.0 - mask);
+        \\        vec3 line = mix(CANVAS, LAMP, ring);
+        \\        col = vec4((col.rgb * col.a + line * edge) / max(col.a + edge, 0.001), min(col.a + edge, 1.0));
+        \\    }
+        \\    fragColor = vec4(col.rgb, col.a * vDecor.w);
+        \\}
+    ;
+}
+pub const LITE_CARD_FRAG_SRC = liteCardFragSrc("card(vUv, -0.5)");
+/// Spoiler veil: five taps from deep mip levels instead of thirteen.
+pub const LITE_CARD_BLUR_FRAG_SRC = liteCardFragSrc(
+    "mix((card(vUv, 4.0) * 2.0 + card(vUv + vec2(0.08, 0.05), 4.0) + card(vUv + vec2(-0.08, 0.05), 4.0) + " ++
+        "card(vUv + vec2(0.08, -0.05), 4.0) + card(vUv + vec2(-0.08, -0.05), 4.0)) * 0.14, CANVAS, 0.14)",
+);
 
 test "media card shaders lock focus ring and progress filament to Quiet Champagne" {
     for ([_][]const u8{ MEDIA_CARD_FRAG_SRC, MEDIA_CARD_BLUR_FRAG_SRC }) |src| {

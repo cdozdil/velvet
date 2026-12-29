@@ -47,6 +47,34 @@
       case "ja": return "Japanese";
       case "es": return "Spanish";
       case "fr": return "French";
+      case "ar": return "Arabic";
+      case "bg": return "Bulgarian";
+      case "zh": return "Chinese";
+      case "hr": return "Croatian";
+      case "cs": return "Czech";
+      case "da": return "Danish";
+      case "nl": return "Dutch";
+      case "fi": return "Finnish";
+      case "de": return "German";
+      case "el": return "Greek";
+      case "he": return "Hebrew";
+      case "hi": return "Hindi";
+      case "hu": return "Hungarian";
+      case "id": return "Indonesian";
+      case "it": return "Italian";
+      case "ko": return "Korean";
+      case "no": return "Norwegian";
+      case "pl": return "Polish";
+      case "pt": return "Portuguese";
+      case "ro": return "Romanian";
+      case "ru": return "Russian";
+      case "sr": return "Serbian";
+      case "sk": return "Slovak";
+      case "sv": return "Swedish";
+      case "th": return "Thai";
+      case "tr": return "Turkish";
+      case "uk": return "Ukrainian";
+      case "vi": return "Vietnamese";
       default: return code && code !== "device_default" ? code.toUpperCase() : "Device default";
     }
   }

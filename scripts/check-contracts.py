@@ -130,7 +130,7 @@ def check_android_imports(so: pathlib.Path, machine: str, undef: str) -> None:
     # nm -D -u marks strong imports U and optional weak references w/v.
     imports = {fields[1] for line in undef.splitlines() if (fields := line.split()) and fields[0] == "U"}
     exports = set()
-    for library in ("libc.so", "liblog.so", "libGLESv3.so"):
+    for library in ("libc.so", "libdl.so", "liblog.so", "libGLESv3.so"):
         stub = directory / library
         if not stub.is_file():
             raise AssertionError(f"Missing Android API {api} NDK stub: {stub}")

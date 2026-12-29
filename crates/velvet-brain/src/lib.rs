@@ -4618,6 +4618,16 @@ impl BrainState {
                     native_lang.as_deref(),
                     &title_tokens,
                 );
+                let matched_preferred_audio = audio_lang.as_deref().is_some_and(|audio| {
+                    native_lang.as_deref() != Some(audio)
+                        && release_matches_language(
+                            &c.raw_title,
+                            c.filename.as_deref(),
+                            kind,
+                            audio,
+                            &title_tokens,
+                        )
+                });
                 let canon_hash = c.info_hash.as_deref().and_then(|h| {
                     local::local_uid(h)
                         .map(str::to_owned)
@@ -4742,7 +4752,16 @@ impl BrainState {
                             }
                         }
                     },
-                    None => (if foreign { 0 } else { 2 }, false),
+                    None => (
+                        if foreign {
+                            0
+                        } else if matched_preferred_audio {
+                            3
+                        } else {
+                            2
+                        },
+                        false,
+                    ),
                 };
                 let lang_unfit = lang_unfit
                     || (fact_is_specific
@@ -4799,6 +4818,20 @@ impl BrainState {
             })
             .collect();
         velvet_ranker::rank_candidates_v2_for_profile(&mut candidates, device, &room, &signals);
+        for c in &mut candidates {
+            if let Some(languages) = release_languages_label(
+                &c.raw_title,
+                c.filename.as_deref(),
+                kind,
+                audio_lang.as_deref(),
+                &title_tokens,
+            ) {
+                c.provenance = Some(match c.provenance.take() {
+                    Some(line) => format!("{line}  ·  {languages}"),
+                    None => languages,
+                });
+            }
+        }
         // On LAN phone resolves, clarify over-link vetoes so Choose Source doesn't blame
         // the home network ("Too heavy for this connection") when the cap is phone-sized.
         if request.device_id.is_none()
@@ -5998,25 +6031,20 @@ pub fn refine_ranked_candidates_with_languages(
     candidates
 }
 
-fn is_foreign_only_release(
+/// Languages a release names. `audio_only` leaves out the ones it names for subtitles.
+fn extract_release_languages(
     raw_title: &str,
     filename: Option<&str>,
     kind: MediaKind,
-    wanted_lang: &str,
-    preferred_audio_lang: Option<&str>,
-    original_lang: Option<&str>,
     title_tokens: &HashSet<String>,
-) -> bool {
+    audio_only: bool,
+) -> (bool, Vec<&'static str>) {
     let combined = match filename {
         Some(f) => format!("{raw_title} {f}"),
         None => raw_title.to_string(),
     };
-    if combined.contains("[MULTI]") {
-        return false;
-    }
-
     let mut tagged_langs: Vec<&'static str> = Vec::new();
-    let mut has_multi = false;
+    let mut has_multi = combined.contains("[MULTI]");
 
     // 1. Structured `[LANG:zh,en]` tags preserved by `plugins/common/stremio.mbt`.
     if let Some(start) = combined.find("[LANG:")
@@ -6054,24 +6082,65 @@ fn is_foreign_only_release(
         ("🇲🇽", "es"),
         ("🇮🇹", "it"),
         ("🇩🇪", "de"),
+        ("🇦🇹", "de"),
+        ("🇨🇭", "de"),
         ("🇯🇵", "ja"),
         ("🇰🇷", "ko"),
         ("🇵🇹", "pt"),
         ("🇧🇷", "pt"),
         ("🇵🇱", "pl"),
         ("🇮🇳", "hi"),
+        ("🇹🇷", "tr"),
+        ("🇺🇦", "uk"),
+        ("🇸🇦", "ar"),
+        ("🇳🇱", "nl"),
+        ("🇧🇪", "nl"),
+        ("🇸🇪", "sv"),
+        ("🇳🇴", "no"),
+        ("🇩🇰", "da"),
+        ("🇫🇮", "fi"),
+        ("🇨🇿", "cs"),
+        ("🇷🇴", "ro"),
+        ("🇭🇺", "hu"),
+        ("🇬🇷", "el"),
+        ("🇮🇱", "he"),
+        ("🇻🇳", "vi"),
+        ("🇹🇭", "th"),
+        ("🇮🇩", "id"),
+        ("🇧🇬", "bg"),
+        ("🇭🇷", "hr"),
+        ("🇷🇸", "sr"),
+        ("🇸🇰", "sk"),
     ];
+    const SUBTITLE_MARKERS: &[&str] = &["中字", "简繁", "简体", "繁体", "特效字幕", "双语"];
     for &(needle, code) in flag_markers {
+        if audio_only && SUBTITLE_MARKERS.contains(&needle) {
+            continue;
+        }
         if combined.contains(needle) && !tagged_langs.contains(&code) {
             tagged_langs.push(code);
         }
     }
 
     // 3. Release-name tokens (skipping any word that belongs to the movie title itself).
+    // Bare codes that are also names or words (`ron`, `dan`, `nor`, `fin`, `vie`, `hun`) stay out:
+    // episode titles are full of them, and a wrong match ranks a good release as foreign.
     let tokens: Vec<String> = release_tokens(&combined).collect();
+    let word = |i: Option<usize>| i.and_then(|i| tokens.get(i)).map_or("", String::as_str);
+    let is_sub = |w: &str| matches!(w, "sub" | "subs" | "subbed" | "subtitle" | "subtitles");
     for (idx, tok) in tokens.iter().enumerate() {
         if title_tokens.contains(tok) {
             continue;
+        }
+        if audio_only {
+            // `RUS.SUB` and `SUB.RUS` name subtitles, but `DUB.RUS.SUB.ENG` has Russian audio.
+            let before = word(idx.checked_sub(1));
+            let subtitle = is_sub(before)
+                || (is_sub(word(Some(idx + 1))) && !matches!(before, "dub" | "dubbed" | "audio"))
+                || matches!(tok.as_str(), "subfrench" | "chs" | "cht" | "big5" | "gb");
+            if subtitle {
+                continue;
+            }
         }
         if tok == "multi"
             || tok == "dual"
@@ -6104,6 +6173,28 @@ fn is_foreign_only_release(
             "russian" | "rus" => Some("ru"),
             "polish" | "pol" => Some("pl"),
             "hindi" | "hin" => Some("hi"),
+            "portuguese" | "dublado" | "ptbr" => Some("pt"),
+            "korean" | "kor" => Some("ko"),
+            "turkish" | "tur" | "turkce" => Some("tr"),
+            "ukrainian" | "ukr" => Some("uk"),
+            "arabic" => Some("ar"),
+            "dutch" | "dut" | "nld" => Some("nl"),
+            "czech" | "cze" => Some("cs"),
+            "romanian" => Some("ro"),
+            "hungarian" => Some("hu"),
+            "swedish" | "swe" => Some("sv"),
+            "norwegian" => Some("no"),
+            "danish" => Some("da"),
+            "finnish" => Some("fi"),
+            "greek" | "gre" => Some("el"),
+            "hebrew" | "heb" => Some("he"),
+            "vietnamese" => Some("vi"),
+            "thai" => Some("th"),
+            "indonesian" => Some("id"),
+            "bulgarian" | "bul" => Some("bg"),
+            "croatian" | "hrv" => Some("hr"),
+            "serbian" | "srp" => Some("sr"),
+            "slovak" | "slk" => Some("sk"),
             "japanese" | "jpn" if kind != MediaKind::Anime => Some("ja"),
             _ => None,
         };
@@ -6113,6 +6204,75 @@ fn is_foreign_only_release(
             tagged_langs.push(c);
         }
     }
+
+    (has_multi, tagged_langs)
+}
+
+/// Trackers title Russian and Ukrainian dubs in their own alphabet, often with no language tag.
+/// Only a hint: it labels and prefers a release, but never marks it foreign-only.
+fn cyrillic_language(text: &str) -> Option<&'static str> {
+    if text.contains(['і', 'ї', 'є', 'ґ', 'І', 'Ї', 'Є', 'Ґ']) {
+        return Some("uk");
+    }
+    text.contains(|c: char| ('А'..='я').contains(&c))
+        .then_some("ru")
+}
+
+/// `Russian, English` for the source picker, the viewer's audio language first.
+fn release_languages_label(
+    raw_title: &str,
+    filename: Option<&str>,
+    kind: MediaKind,
+    preferred: Option<&str>,
+    title_tokens: &HashSet<String>,
+) -> Option<String> {
+    const SHOWN: usize = 4;
+    let (has_multi, mut langs) =
+        extract_release_languages(raw_title, filename, kind, title_tokens, true);
+    if let Some(code) = cyrillic_language(raw_title)
+        && !langs.contains(&code)
+    {
+        langs.push(code);
+    }
+    if langs.is_empty() {
+        return has_multi.then(|| "Multiple languages".to_string());
+    }
+    langs.sort_by_key(|code| Some(*code) != preferred);
+    let mut label = langs
+        .iter()
+        .take(SHOWN)
+        .map(|code| subtitles::language_display_name(code))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if langs.len() > SHOWN {
+        label.push_str(&format!(" +{}", langs.len() - SHOWN));
+    }
+    Some(label)
+}
+
+fn release_matches_language(
+    raw_title: &str,
+    filename: Option<&str>,
+    kind: MediaKind,
+    lang: &str,
+    title_tokens: &HashSet<String>,
+) -> bool {
+    let (_, tagged_langs) =
+        extract_release_languages(raw_title, filename, kind, title_tokens, true);
+    tagged_langs.contains(&lang) || cyrillic_language(raw_title) == Some(lang)
+}
+
+fn is_foreign_only_release(
+    raw_title: &str,
+    filename: Option<&str>,
+    kind: MediaKind,
+    wanted_lang: &str,
+    preferred_audio_lang: Option<&str>,
+    original_lang: Option<&str>,
+    title_tokens: &HashSet<String>,
+) -> bool {
+    let (has_multi, tagged_langs) =
+        extract_release_languages(raw_title, filename, kind, title_tokens, false);
 
     if has_multi || tagged_langs.is_empty() {
         return false;
@@ -6282,6 +6442,26 @@ fn static_lang_code(code: &str) -> Option<&'static str> {
         "pt" => Some("pt"),
         "pl" => Some("pl"),
         "hi" => Some("hi"),
+        "ar" => Some("ar"),
+        "nl" => Some("nl"),
+        "tr" => Some("tr"),
+        "vi" => Some("vi"),
+        "th" => Some("th"),
+        "he" => Some("he"),
+        "el" => Some("el"),
+        "sv" => Some("sv"),
+        "no" => Some("no"),
+        "da" => Some("da"),
+        "fi" => Some("fi"),
+        "cs" => Some("cs"),
+        "ro" => Some("ro"),
+        "hu" => Some("hu"),
+        "uk" => Some("uk"),
+        "id" => Some("id"),
+        "sk" => Some("sk"),
+        "bg" => Some("bg"),
+        "hr" => Some("hr"),
+        "sr" => Some("sr"),
         _ => None,
     }
 }
@@ -8852,5 +9032,197 @@ mod tests {
             "256-bit pairing link exchange must not be blocked by short-code global spray"
         );
         assert!(limiter.buckets.len() <= MAX_PAIRING_BUCKETS);
+    }
+
+    #[test]
+    fn names_and_subtitle_tags_are_not_audio_languages() {
+        let none = HashSet::new();
+        for raw in [
+            "Parks.and.Recreation.S02E01.Ron.and.Tammy.1080p.WEB-DL",
+            "The.Office.S08E01.Dan.Returns.1080p",
+            "Lost.S01E02.Neither.Here.Nor.There.1080p",
+            "Dark.S03E08.The.Fin.1080p",
+        ] {
+            assert!(
+                !is_foreign_only_release(raw, None, MediaKind::Series, "en", None, None, &none),
+                "{raw}"
+            );
+        }
+        let audio =
+            |raw: &str, lang| release_matches_language(raw, None, MediaKind::Movie, lang, &none);
+        assert!(!audio("Film.2024.480p.SUBFRENCH.x264", "fr"));
+        assert!(!audio("Film.2024.1080p.RUS.SUB.x264", "ru"));
+        assert!(!audio("Film.2024.1080p.Sub.Tur.x264", "tr"));
+        assert!(!audio("Film 2024 1080p 中字", "zh"));
+        assert!(audio("Film.2024.1080p.Dub.Rus.Sub.Eng.x264", "ru"));
+        assert!(audio("Film.2024.1080p.RUS.x264", "ru"));
+    }
+
+    #[test]
+    fn picker_names_release_languages_with_the_preferred_one_first() {
+        let tokens: HashSet<String> = release_tokens("Avengers Doomsday").collect();
+        let label = |raw: &str, preferred| {
+            release_languages_label(raw, None, MediaKind::Movie, preferred, &tokens)
+        };
+        assert_eq!(
+            label("Avengers Doomsday x264 [LANG:en,zh,ja,ru,hi]", Some("ru")).as_deref(),
+            Some("Russian, English, Chinese, Japanese +1")
+        );
+        assert_eq!(
+            label("Мстители / Avengers Doomsday 1080p", None).as_deref(),
+            Some("Russian")
+        );
+        assert_eq!(
+            label("Месники: Судний день, Дія 1080p і", None).as_deref(),
+            Some("Ukrainian")
+        );
+        assert_eq!(label("Avengers.Doomsday.1080p.WEB-DL", None), None);
+        assert!(release_matches_language(
+            "Мстители / Avengers Doomsday 1080p",
+            None,
+            MediaKind::Movie,
+            "ru",
+            &tokens,
+        ));
+    }
+
+    #[test]
+    fn release_language_extraction_covers_general_iso639_tags_and_flags() {
+        let title_tokens: HashSet<String> = release_tokens("The Matrix").collect();
+        assert!(release_matches_language(
+            "The Matrix 1999 1080p BluRay [LANG:en,ru]",
+            None,
+            MediaKind::Movie,
+            "ru",
+            &title_tokens,
+        ));
+        assert!(release_matches_language(
+            "The Matrix 1999 1080p WEB-DL 🇹🇷 Turkce Dublaj",
+            None,
+            MediaKind::Movie,
+            "tr",
+            &title_tokens,
+        ));
+        assert!(release_matches_language(
+            "The.Matrix.1999.1080p.BluRay.Dublado.PTBR.mkv",
+            None,
+            MediaKind::Movie,
+            "pt",
+            &title_tokens,
+        ));
+        assert!(release_matches_language(
+            "The.Matrix.1999.1080p.BluRay.Ukr.mkv",
+            None,
+            MediaKind::Movie,
+            "uk",
+            &title_tokens,
+        ));
+        assert!(!release_matches_language(
+            "The.Matrix.1999.1080p.BluRay.x264-GROUP.mkv",
+            None,
+            MediaKind::Movie,
+            "ru",
+            &title_tokens,
+        ));
+    }
+
+    #[tokio::test]
+    async fn preferred_audio_language_prioritizes_matching_localized_releases() {
+        let (brain, dir) = v2_brain().await;
+        let device = DeviceProfile::fire_tv_aftdct31("optical");
+        let untagged_hdr = v2_candidate(
+            "untagged-hdr",
+            "The.Matrix.1999.1080p.BluRay.HDR10.HEVC.AC3.5.1-GRP",
+            'a',
+            8_000_000_000,
+        );
+        let russian_sdr = v2_candidate(
+            "ru-sdr",
+            "The.Matrix.1999.1080p.BluRay.x264.AC3.Rus-GRP [LANG:en,ru]",
+            'b',
+            7_000_000_000,
+        );
+        let turkish_sdr = v2_candidate(
+            "tr-sdr",
+            "The.Matrix.1999.1080p.WEB-DL.x264.Turkce 🇹🇷",
+            'c',
+            6_000_000_000,
+        );
+
+        // When preferred_audio_lang is Russian on an English film, the Russian release ranks first.
+        let mut req_ru = v2_request(MediaKind::Movie, "The Matrix", None, None);
+        req_ru.year = Some(1999);
+        req_ru.preferred_audio_lang = Some("ru".into());
+        let ranked_ru = brain
+            .rank_with_goose_v2(
+                vec![
+                    untagged_hdr.clone(),
+                    russian_sdr.clone(),
+                    turkish_sdr.clone(),
+                ],
+                &req_ru,
+                &device,
+                Some("en"),
+                (8160, true),
+                (None, None),
+            )
+            .await;
+        assert_eq!(ranked_ru[0].id, "ru-sdr");
+        assert_eq!(ranked_ru[1].id, "untagged-hdr");
+        assert_eq!(ranked_ru[2].id, "tr-sdr");
+
+        // Same general behavior for Turkish.
+        let mut req_tr = v2_request(MediaKind::Movie, "The Matrix", None, None);
+        req_tr.year = Some(1999);
+        req_tr.preferred_audio_lang = Some("tr".into());
+        let ranked_tr = brain
+            .rank_with_goose_v2(
+                vec![
+                    untagged_hdr.clone(),
+                    russian_sdr.clone(),
+                    turkish_sdr.clone(),
+                ],
+                &req_tr,
+                &device,
+                Some("en"),
+                (8160, true),
+                (None, None),
+            )
+            .await;
+        assert_eq!(ranked_tr[0].id, "tr-sdr");
+
+        // In original mode (no preferred_audio_lang), higher quality untagged native release still wins.
+        let mut req_orig = v2_request(MediaKind::Movie, "The Matrix", None, None);
+        req_orig.year = Some(1999);
+        let ranked_orig = brain
+            .rank_with_goose_v2(
+                vec![untagged_hdr.clone(), russian_sdr.clone()],
+                &req_orig,
+                &device,
+                Some("en"),
+                (8160, true),
+                (None, None),
+            )
+            .await;
+        assert_eq!(ranked_orig[0].id, "untagged-hdr");
+
+        // When no release matches the preferred language, untagged fallback still ranks above foreign-only.
+        let mut req_de = v2_request(MediaKind::Movie, "The Matrix", None, None);
+        req_de.year = Some(1999);
+        req_de.preferred_audio_lang = Some("de".into());
+        let ranked_de = brain
+            .rank_with_goose_v2(
+                vec![untagged_hdr, turkish_sdr],
+                &req_de,
+                &device,
+                Some("en"),
+                (8160, true),
+                (None, None),
+            )
+            .await;
+        assert_eq!(ranked_de[0].id, "untagged-hdr");
+
+        drop(brain);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

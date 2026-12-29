@@ -558,23 +558,35 @@ pub struct PlaybackPrefsPatch {
 }
 
 const VALID_SUB_DEFAULT: &[&str] = &["on", "forced_only", "off"];
-const VALID_SUB_LANG: &[&str] = &["device_default", "en", "ja", "es", "fr"];
 const VALID_SUB_STYLE: &[&str] = &["minimal", "glass", "cinema", "high_contrast"];
 const VALID_SUB_OPACITY: &[&str] = &["subtle", "default", "solid"];
 const VALID_SUB_COLOR: &[&str] = &["white", "ivory", "gold"];
 const VALID_SUB_SIZE: &[&str] = &["small", "default", "large"];
 const VALID_SUB_POSITION: &[&str] = &["low", "default", "raised"];
 const VALID_SUB_STREAM_STYLING: &[&str] = &["velvet", "as_authored"];
-const VALID_AUDIO_LANG: &[&str] = &["original", "device_default", "en", "ja", "es", "fr"];
 const VALID_SKIP_SEGMENTS: &[&str] = &["ask", "auto_intros", "auto_all", "off"];
 const VALID_SEEK_STEPS: &[u16] = &[10, 15, 30];
+
+/// True when `code` is a canonical two-letter lowercase ISO-639-1 language tag
+/// accepted by playback and profile language preferences.
+pub fn is_valid_playback_language_code(code: &str) -> bool {
+    code.len() == 2 && code.bytes().all(|b| b.is_ascii_lowercase()) && code != "xx"
+}
+
+fn is_valid_sub_lang(value: &str) -> bool {
+    value == "device_default" || is_valid_playback_language_code(value)
+}
+
+fn is_valid_audio_lang(value: &str) -> bool {
+    value == "original" || value == "device_default" || is_valid_playback_language_code(value)
+}
 
 impl PlaybackPrefs {
     pub fn sanitize(&mut self) {
         if !VALID_SUB_DEFAULT.contains(&self.subtitle_default.as_str()) {
             self.subtitle_default = "on".into();
         }
-        if !VALID_SUB_LANG.contains(&self.subtitle_lang.as_str()) {
+        if !is_valid_sub_lang(&self.subtitle_lang) {
             self.subtitle_lang = "device_default".into();
         }
         if !VALID_SUB_STYLE.contains(&self.subtitle_style.as_str()) {
@@ -595,7 +607,7 @@ impl PlaybackPrefs {
         if !VALID_SUB_STREAM_STYLING.contains(&self.subtitle_stream_styling.as_str()) {
             self.subtitle_stream_styling = "velvet".into();
         }
-        if !VALID_AUDIO_LANG.contains(&self.audio_lang.as_str()) {
+        if !is_valid_audio_lang(&self.audio_lang) {
             self.audio_lang = "original".into();
         }
         if !VALID_SEEK_STEPS.contains(&self.seek_step_secs) {
@@ -622,7 +634,11 @@ impl PlaybackPrefsPatch {
             &self.subtitle_default,
             VALID_SUB_DEFAULT,
         )?;
-        check("subtitle_lang", &self.subtitle_lang, VALID_SUB_LANG)?;
+        if let Some(v) = &self.subtitle_lang
+            && !is_valid_sub_lang(v)
+        {
+            return Err(format!("invalid subtitle_lang value '{v}'"));
+        }
         check("subtitle_style", &self.subtitle_style, VALID_SUB_STYLE)?;
         check(
             "subtitle_opacity",
@@ -641,7 +657,11 @@ impl PlaybackPrefsPatch {
             &self.subtitle_stream_styling,
             VALID_SUB_STREAM_STYLING,
         )?;
-        check("audio_lang", &self.audio_lang, VALID_AUDIO_LANG)?;
+        if let Some(v) = &self.audio_lang
+            && !is_valid_audio_lang(v)
+        {
+            return Err(format!("invalid audio_lang value '{v}'"));
+        }
         check("skip_segments", &self.skip_segments, VALID_SKIP_SEGMENTS)?;
         if let Some(step) = self.seek_step_secs
             && !VALID_SEEK_STEPS.contains(&step)
@@ -826,5 +846,70 @@ mod tests {
         )
         .unwrap();
         assert_eq!((c.titles, c.caption.as_str()), (0, ""));
+    }
+
+    #[test]
+    fn playback_prefs_accepts_general_iso639_1_languages() {
+        for code in [
+            "en", "ja", "es", "fr", "ru", "tr", "de", "pt", "ko", "zh", "uk", "ar", "pl",
+        ] {
+            assert!(is_valid_playback_language_code(code), "{code}");
+            let patch = PlaybackPrefsPatch {
+                audio_lang: Some(code.into()),
+                subtitle_lang: Some(code.into()),
+                ..Default::default()
+            };
+            assert!(patch.validate().is_ok(), "{code}");
+        }
+        for special in ["original", "device_default"] {
+            let patch = PlaybackPrefsPatch {
+                audio_lang: Some(special.into()),
+                ..Default::default()
+            };
+            assert!(patch.validate().is_ok(), "{special}");
+        }
+        assert!(
+            PlaybackPrefsPatch {
+                subtitle_lang: Some("original".into()),
+                ..Default::default()
+            }
+            .validate()
+            .is_err()
+        );
+        for bad in ["", "x", "xx", "eng", "EN", "en-US", "12", "r1"] {
+            assert!(!is_valid_playback_language_code(bad), "{bad}");
+            assert!(
+                PlaybackPrefsPatch {
+                    audio_lang: Some(bad.into()),
+                    ..Default::default()
+                }
+                .validate()
+                .is_err(),
+                "{bad}"
+            );
+            assert!(
+                PlaybackPrefsPatch {
+                    subtitle_lang: Some(bad.into()),
+                    ..Default::default()
+                }
+                .validate()
+                .is_err(),
+                "{bad}"
+            );
+        }
+        let mut prefs = PlaybackPrefs {
+            audio_lang: "ru".into(),
+            subtitle_lang: "tr".into(),
+            ..Default::default()
+        };
+        prefs.sanitize();
+        assert_eq!(prefs.audio_lang, "ru");
+        assert_eq!(prefs.subtitle_lang, "tr");
+
+        prefs.audio_lang = "xx".into();
+        prefs.subtitle_lang = "invalid".into();
+        prefs.sanitize();
+        assert_eq!(prefs.audio_lang, "original");
+        assert_eq!(prefs.subtitle_lang, "device_default");
     }
 }

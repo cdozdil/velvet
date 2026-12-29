@@ -2,7 +2,7 @@
 
 The Kotlin host for the Velvet TV client, with no Google Play Services. Media3 decodes straight into a full-screen `SurfaceView`, and the Zig + Clay engine draws on a translucent `GLSurfaceView` above it, so video never takes a trip through GL.
 
-Velvet supports Android 7.1+ and Fire OS 6+ (`minSdk 25`) with OpenGL ES 3.0+. Community testing confirmed the Fire OS 6 Stick (`AFTMM`) works. Full hardware verification is pending for that model. It uses live codec, display and audio probes.
+Velvet supports Android 7.1+ and Fire OS 6+ (`minSdk 25`) with OpenGL ES 3.0+, or ES 2.0 with a lighter look. Community testing confirmed the Fire OS 6 Stick (`AFTMM`) works. Full hardware verification is pending for that model. It uses live codec, display and audio probes.
 
 Hardware testing on Fire OS 7+ and Android 9+ includes the Insignia Fire TV (`AFTDCT31`, Fire OS 7 / API 28, 32-bit `armeabi-v7a`) and Chromecast with Google TV (`sabrina`). It builds and boots without `libvelvet_engine.so`: you get a status and pairing screen, and the phone remote can still start playback.
 

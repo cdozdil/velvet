@@ -795,4 +795,18 @@ class ProtocolV2Test {
         assertFalse(gate.hasInFlight("show:7"))
         assertFalse(gate.hasPendingRemoval("show:7"))
     }
+
+    @Test
+    fun generalLanguagePrefsRoundTripWireAndFallbacks() {
+        val ru = AudioLanguagePref.fromWire("ru")
+        assertEquals(AudioLanguagePref.RU, ru)
+        assertEquals(listOf("ru", "en"), ru!!.preferredLanguages("en").toList())
+
+        val trSub = SubtitleLanguagePref.fromWire("tr")
+        assertEquals(SubtitleLanguagePref.TR, trSub)
+        assertEquals(listOf("tr", "en"), trSub!!.preferredLanguages("en").toList())
+
+        val zh = AudioLanguagePref.fromWire("zh")
+        assertEquals(listOf("zh", "yue", "en"), zh!!.preferredLanguages("en").toList())
+    }
 }

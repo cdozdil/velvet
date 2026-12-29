@@ -11,6 +11,17 @@ class PlaybackInfoPayloadsTest {
         MkvChapterReader.Chapter(startSecs = start, titles = titles.toList(), depth = depth)
 
     @Test
+    fun streamStatsReadAsOneShortLine() {
+        val stats = org.json.JSONObject(
+            """{"download_speed":4200000.0,"active_peers":12,"total_peers":48,"seeders":6,"buffered_bytes":180500000}""",
+        )
+        assertEquals(
+            "4.2 MB/s · 12 of 48 peers · 6 seeders · 180 MB buffered",
+            PlaybackInfoPayloads.streamStats(stats),
+        )
+    }
+
+    @Test
     fun thePrintTakesTheBadgeOnlyWhilePausedAndNeverOverATrackNote() {
         val print = "4K · Dolby Vision P8 · TrueHD 7.1 · 62 Mbps · Remux"
         val route = "4K · AC-3 5.1 · Optical native"

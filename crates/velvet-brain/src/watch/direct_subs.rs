@@ -92,7 +92,7 @@ impl DirectSubCache {
     }
 }
 
-/// Only these two endpoints can use the originating playback's viewer
+/// Only these endpoints can use the originating playback's viewer
 /// instead of the screen's current profile.
 pub(crate) fn is_direct_route(path: &str) -> bool {
     let Some((id, route)) = path
@@ -102,7 +102,7 @@ pub(crate) fn is_direct_route(path: &str) -> bool {
         return false;
     };
     !id.is_empty()
-        && (route == "tracks"
+        && (matches!(route, "tracks" | "stats")
             || route
                 .strip_prefix("subs/")
                 .is_some_and(|id| !id.is_empty() && !id.contains('/')))
@@ -111,6 +111,7 @@ pub(crate) fn is_direct_route(path: &str) -> bool {
 pub(crate) fn routes() -> Router<Arc<BrainState>> {
     Router::new()
         .route("/api/v1/streams/{playback_id}/tracks", get(direct_tracks))
+        .route("/api/v1/streams/{playback_id}/stats", get(stream_stats))
         .route(
             "/api/v1/streams/{playback_id}/subs/{id}",
             get(direct_subtitle_vtt),
@@ -161,6 +162,21 @@ fn authorize_source(access: Option<&ClientAccess>, source: &SourceRecord) -> Res
         ));
     }
     Ok(())
+}
+
+/// Peers, speed and buffer of the torrent being played; 404 when the source has none.
+async fn stream_stats(
+    State(state): State<Arc<BrainState>>,
+    Path(pid): Path<String>,
+    access: Option<Extension<ClientAccess>>,
+) -> Result<Json<velvet_plugins::StreamStats>, ApiError> {
+    let none = || api_error(StatusCode::NOT_FOUND, "no stream stats");
+    let source = state.watch.source(&pid).ok_or_else(none)?;
+    authorize_source(access.as_ref().map(|Extension(access)| access), &source)?;
+    let SourceOrigin::Addon { relay, addons } = source.origin() else {
+        return Err(none());
+    };
+    addons.stats(relay).await.map(Json).ok_or_else(none)
 }
 
 async fn get_or_init_entry(

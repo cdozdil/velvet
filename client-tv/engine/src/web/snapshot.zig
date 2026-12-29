@@ -473,7 +473,7 @@ fn writeHero(s: *const AppState, w: anytype) !void {
             (if (p.isResumable()) it.remainingMins() else it.runtime_mins)
         else
             it.runtime_mins;
-        break :blk if (mins) |m| (if (m > 0) s.clock.formatEndsAt12(m, &eb) else "") else "";
+        break :blk if (mins) |m| (if (m > 0) s.clock.formatEndsAt(m, &eb) else "") else "";
     } else "";
     try jopt(w, if (ends.len > 0) ends else null);
     try w.writeAll(",\"up_next_label\":");
@@ -663,7 +663,7 @@ fn writePicker(s: *const AppState, w: anytype) !void {
     var eb: [24]u8 = undefined;
     const cue_ends: ?[]const u8 = if (has_cue) blk: {
         const mins = if (s.source_picker.start_fresh) s.source_picker.totalMins() else s.source_picker.remainingMins();
-        break :blk if (mins) |m| s.clock.formatEndsAt12(m, &eb) else null;
+        break :blk if (mins) |m| s.clock.formatEndsAt(m, &eb) else null;
     } else null;
 
     try w.writeAll("{\"loading\":");
@@ -834,7 +834,7 @@ fn writeOverlays(s: *const AppState, w: anytype) !void {
             s.resume_prompt.totalMins()
         else
             s.resume_prompt.remainingMins();
-        const ends: ?[]const u8 = if (mins) |m| s.clock.formatEndsAt12(m, &eb) else null;
+        const ends: ?[]const u8 = if (mins) |m| s.clock.formatEndsAt(m, &eb) else null;
         try w.writeAll("{\"title\":");
         try jstr(w, s.resume_prompt.title());
         try w.writeAll(",\"subtitle\":");
@@ -896,7 +896,7 @@ fn writePlayback(s: *const AppState, w: anytype) !void {
     }
     const rem_mins = s.playback.displayRemainingMins(s.seek_step);
     var ends_buf: [24]u8 = undefined;
-    const ends_str = if (rem_mins > 0) s.clock.formatEndsAt12(rem_mins, &ends_buf) else "";
+    const ends_str = if (rem_mins > 0) s.clock.formatEndsAt(rem_mins, &ends_buf) else "";
 
     const is_anime = if (s.playback_queue.payload) |*q| q.is_anime else false;
     const has_fit = s.videoZoomable();
@@ -1561,17 +1561,8 @@ fn writeSettingsInspector(s: *const AppState, row: types.SettingsRowId, w: anyty
             }
         },
         .audio_lang => {
-            const opts = [_]types.AudioLanguagePref{ .original, .device_default, .en, .ja, .es, .fr };
-            for (opts) |o| {
-                const detail: []const u8 = switch (o) {
-                    .original => "Native original track",
-                    .device_default => "TV system language",
-                    .en => "Prefer English dubs",
-                    .ja => "Anime & Japanese cinema",
-                    .es => "Prefer Spanish tracks",
-                    .fr => "Prefer French tracks",
-                };
-                try writeSettingOption(w, &opt_first, o.label(), detail, s.audio_lang == o, null);
+            for (types.AudioLanguagePref.ALL) |o| {
+                try writeSettingOption(w, &opt_first, o.label(), o.shortDetail(), s.audio_lang == o, null);
             }
         },
         .nav_sound => {
@@ -1617,8 +1608,7 @@ fn writeSettingsInspector(s: *const AppState, row: types.SettingsRowId, w: anyty
             }
         },
         .sub_lang => {
-            const opts = [_]types.SubtitleLanguagePref{ .device_default, .en, .ja, .es, .fr };
-            for (opts) |o| {
+            for (types.SubtitleLanguagePref.ALL) |o| {
                 try writeSettingOption(w, &opt_first, o.label(), "", s.subtitle_lang == o, null);
             }
         },

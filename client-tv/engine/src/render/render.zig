@@ -25,12 +25,16 @@ pub const shaders = @import("shaders.zig");
 pub const text = @import("text.zig");
 const text_mod = text;
 const textures_mod = @import("textures.zig");
+const gles2 = @import("gles2.zig");
 const custom = @import("../ui/custom.zig");
 const theme = @import("../ui/theme.zig");
 
 // Linear-light blur at 240x135 (two separable iterations at 1-texel steps: wide, ghost-free bokeh).
 pub const BLUR_W: i32 = 240;
 pub const BLUR_H: i32 = 135;
+// ES 2.0 only: each backdrop picture is composited once at this size, then drawn as a texture.
+const BACKDROP_W: i32 = 1280;
+const BACKDROP_H: i32 = 720;
 const CARD_TEXTURE_UNITS = shaders.CARD_TEXTURE_UNITS;
 const OBSIDIAN_CLEAR = [4]f32{ 10.0 / 255.0, 9.0 / 255.0, 8.0 / 255.0, 1.0 };
 
@@ -44,6 +48,14 @@ const PreparedBackdrop = struct {
     sharp: [2]gl.GLuint,
     blur: [2]gl.GLuint,
     fade: f32,
+};
+/// Everything one composited backdrop picture depends on.
+const BackdropKey = struct {
+    art: [2]u32, // texture ID and revision
+    mode: custom.BackdropMode,
+    ambient: [3]f32,
+    lamp: [3]f32,
+    hero_height: f32,
 };
 const BlurLocs = struct {
     uRect: gl.GLint = -1,
@@ -197,6 +209,19 @@ pub const GlesRenderer = struct {
     prog_glass: gl.GLuint = 0,
     prog_swatch: gl.GLuint = 0,
 
+    /// OpenGL ES 2.0 GPU: light shaders and a cached backdrop.
+    lite: bool = false,
+    prog_blit: gl.GLuint = 0,
+    loc_blit_rect: gl.GLint = -1,
+    loc_blit_fade: gl.GLint = -1,
+    /// Two pictures: `backdrop_front` is the current one, the other is what it fades from.
+    backdrop_fbo: [2]gl.GLuint = .{ 0, 0 },
+    backdrop_tex: [2]gl.GLuint = .{ 0, 0 },
+    backdrop_front: u1 = 0,
+    backdrop_picture: u64 = 0,
+    backdrop_key: ?BackdropKey = null,
+    backdrop_fades: bool = false,
+
     // Cached uniform locations for Velvet shaders.
     loc_blur: BlurLocs = .{},
     loc_backdrop: BackdropLocs = .{},
@@ -277,7 +302,10 @@ pub const GlesRenderer = struct {
 
     pub fn initWithAtlas(allocator: std.mem.Allocator, width: i32, height: i32, retained: ?*text.TextAtlas) !*GlesRenderer {
         const self = try allocator.create(GlesRenderer);
-        const caps = kiln_gl.GlCaps.probe();
+        gles2.reset();
+        var caps = kiln_gl.GlCaps.probe();
+        const lite = caps.is_gles and caps.gl_major < 3; // ES 2.0 cannot report a major version
+        if (lite) caps.has_program_binary = false; // core only since ES 3.0
         const atlas = retained orelse text_mod.initAtlas(allocator, true, caps.has_r11_eac) catch |err| {
             allocator.destroy(self);
             return err;
@@ -324,6 +352,7 @@ pub const GlesRenderer = struct {
             .viewport_w = @max(width, 1),
             .viewport_h = @max(height, 1),
             .kiln = kiln_r,
+            .lite = lite,
             .translated_cmds = .empty,
             .frame_arena = std.heap.ArenaAllocator.init(allocator),
             .card_tex_entries = .empty,
@@ -382,11 +411,15 @@ pub const GlesRenderer = struct {
 
         // Link Velvet's 10 domain shaders through Kiln's shared ProgramCache (`<dir>/ksh1`).
         const pcache = &self.kiln.program_cache;
-        self.prog_felt = try pcache.link(shaders.SDF_RECT_VERT_SRC, shaders.SDF_RECT_FRAG_SRC);
+        self.prog_felt = if (lite)
+            try pcache.link(shaders.LITE_RECT_VERT_SRC, shaders.LITE_RECT_FRAG_SRC)
+        else
+            try pcache.link(shaders.SDF_RECT_VERT_SRC, shaders.SDF_RECT_FRAG_SRC);
         self.prog_blur = try pcache.linkQuad(shaders.BLUR_FRAG_SRC);
-        self.prog_backdrop = try pcache.linkQuad(shaders.BACKDROP_COMP_FRAG_SRC);
-        self.prog_card = try pcache.link(shaders.MEDIA_CARD_VERT_SRC, shaders.MEDIA_CARD_FRAG_SRC);
-        self.prog_card_blur = try pcache.link(shaders.MEDIA_CARD_VERT_SRC, shaders.MEDIA_CARD_BLUR_FRAG_SRC);
+        self.prog_backdrop = try pcache.linkQuad(if (lite) shaders.LITE_BACKDROP_FRAG_SRC else shaders.BACKDROP_COMP_FRAG_SRC);
+        const card_vert = if (lite) shaders.LITE_CARD_VERT_SRC else shaders.MEDIA_CARD_VERT_SRC;
+        self.prog_card = try pcache.link(card_vert, if (lite) shaders.LITE_CARD_FRAG_SRC else shaders.MEDIA_CARD_FRAG_SRC);
+        self.prog_card_blur = try pcache.link(card_vert, if (lite) shaders.LITE_CARD_BLUR_FRAG_SRC else shaders.MEDIA_CARD_BLUR_FRAG_SRC);
         self.prog_pie = try pcache.linkQuad(shaders.RADIAL_PIE_FRAG_SRC);
         self.prog_scrub = try pcache.linkQuad(shaders.SCRUB_BAR_FRAG_SRC);
         self.prog_icon = try pcache.linkQuad(shaders.ICON_FRAG_SRC);
@@ -403,6 +436,7 @@ pub const GlesRenderer = struct {
         });
 
         self.cacheUniformLocations();
+        if (lite) try self.initLite();
 
         initInstanceVao(FeltInstance, &self.felt_vao, caps.separate_vertex_bindings);
         initInstanceVao(CardInstance, &self.card_vao, caps.separate_vertex_bindings);
@@ -413,18 +447,7 @@ pub const GlesRenderer = struct {
         gl.glGenFramebuffers(self.blur_fbo.len, &self.blur_fbo);
         gl.glGenTextures(self.blur_tex.len, &self.blur_tex);
         for (0..self.blur_fbo.len) |i| {
-            gl.glBindTexture(gl.GL_TEXTURE_2D, self.blur_tex[i]);
-            gl.glTexImage2D(gl.GL_TEXTURE_2D, 0, gl.GL_RGBA8, BLUR_W, BLUR_H, 0, gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, null);
-            gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MIN_FILTER, gl.GL_LINEAR);
-            gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MAG_FILTER, gl.GL_LINEAR);
-            gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_WRAP_S, gl.GL_CLAMP_TO_EDGE);
-            gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_WRAP_T, gl.GL_CLAMP_TO_EDGE);
-            gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.blur_fbo[i]);
-            gl.glFramebufferTexture2D(gl.GL_FRAMEBUFFER, gl.GL_COLOR_ATTACHMENT0, gl.GL_TEXTURE_2D, self.blur_tex[i], 0);
-            if (gl.glCheckFramebufferStatus(gl.GL_FRAMEBUFFER) != gl.GL_FRAMEBUFFER_COMPLETE) {
-                gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, main_fbo);
-                return error.BlurFramebufferIncomplete;
-            }
+            try initColorTarget(self.blur_fbo[i], self.blur_tex[i], BLUR_W, BLUR_H, main_fbo);
             // Start from obsidian so the glass drawer never samples garbage before the first backdrop.
             gl.glClearColor(OBSIDIAN_CLEAR[0], OBSIDIAN_CLEAR[1], OBSIDIAN_CLEAR[2], 1.0);
             gl.glClear(gl.GL_COLOR_BUFFER_BIT);
@@ -433,6 +456,31 @@ pub const GlesRenderer = struct {
         self.kiln.invalidateGlState();
 
         return self;
+    }
+
+    /// Swaps in Kiln's light box shader and allocates the cached backdrop.
+    fn initLite(self: *GlesRenderer) !void {
+        const pcache = &self.kiln.program_cache;
+        const rect = try pcache.link(shaders.LITE_RECT_VERT_SRC, shaders.LITE_RECT_FRAG_SRC);
+        gl.glDeleteProgram(self.kiln.prog_sdf_rect);
+        self.kiln.prog_sdf_rect = rect;
+        self.prog_blit = try pcache.link(shaders.LITE_BLIT_VERT_SRC, shaders.LITE_BLIT_FRAG_SRC);
+        self.loc_blit_rect = gl.glGetUniformLocation(self.prog_blit, "uRect");
+        for ([_]gl.GLuint{ rect, self.prog_blit }) |program| {
+            gl.glUseProgram(program);
+            setLoc2f(gl.glGetUniformLocation(program, "uVirtualRes"), theme.VIRTUAL_WIDTH, theme.VIRTUAL_HEIGHT);
+        }
+        setLoc1i(gl.glGetUniformLocation(self.prog_blit, "uTex0"), 0);
+        setLoc1i(gl.glGetUniformLocation(self.prog_blit, "uTex1"), 1);
+        gl.glUseProgram(0);
+
+        self.loc_blit_fade = gl.glGetUniformLocation(self.prog_blit, "uFade");
+        gl.glGenTextures(2, &self.backdrop_tex);
+        gl.glGenFramebuffers(2, &self.backdrop_fbo);
+        for (self.backdrop_fbo, self.backdrop_tex) |fbo, tex| {
+            try initColorTarget(fbo, tex, BACKDROP_W, BACKDROP_H, self.kiln.main_fbo);
+        }
+        gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.kiln.main_fbo);
     }
 
     pub fn glContextValid(self: *const GlesRenderer) bool {
@@ -447,10 +495,10 @@ pub const GlesRenderer = struct {
     pub fn deinitEx(self: *GlesRenderer, gl_valid: bool) void {
         if (gl_valid) {
             const progs = [_]gl.GLuint{
-                self.prog_felt,      self.prog_blur, self.prog_backdrop,
-                self.prog_card,      self.prog_card_blur, self.prog_pie,
-                self.prog_scrub,     self.prog_icon, self.prog_logo,
-                self.prog_glass,     self.prog_swatch,
+                self.prog_felt,  self.prog_blur,      self.prog_backdrop,
+                self.prog_card,  self.prog_card_blur, self.prog_pie,
+                self.prog_scrub, self.prog_icon,      self.prog_logo,
+                self.prog_glass, self.prog_swatch,    self.prog_blit,
             };
             for (progs) |p| {
                 if (p != 0) gl.glDeleteProgram(p);
@@ -461,6 +509,8 @@ pub const GlesRenderer = struct {
             if (self.blur_fbo[0] != 0) gl.glDeleteFramebuffers(self.blur_fbo.len, &self.blur_fbo);
             if (self.blur_tex[0] != 0) gl.glDeleteTextures(self.blur_tex.len, &self.blur_tex);
             if (self.qr_tex != 0) gl.glDeleteTextures(1, &self.qr_tex);
+            gl.glDeleteFramebuffers(2, &self.backdrop_fbo); // GL ignores zeros
+            gl.glDeleteTextures(2, &self.backdrop_tex);
         }
         self.textures.deinit();
         self.kiln.deinitEx(gl_valid);
@@ -677,6 +727,7 @@ pub const GlesRenderer = struct {
         self.last_backdrop_mode = bg.mode;
         if (bg.mode == .monolith) {
             self.prepared_backdrop = null;
+            if (self.lite) self.bakeBackdrop(bg, null);
             return .direct_draw;
         }
         gl.glActiveTexture(gl.GL_TEXTURE0);
@@ -697,7 +748,39 @@ pub const GlesRenderer = struct {
             .fade = if (a == b) 1.0 else bg.crossfade,
         };
         self.glass_backdrop = self.prepared_backdrop;
+        if (self.lite) self.bakeBackdrop(bg, curr);
         return .direct_draw;
+    }
+
+    /// Composites the current picture offscreen, once: a crossfade then only blends two finished textures.
+    fn bakeBackdrop(self: *GlesRenderer, bg: *const custom.AmbientBackdrop, art: ?textures_mod.TexRef) void {
+        const picture = if (bg.mode == .monolith) 0 else std.hash.Wyhash.hash(bg.curr_seed, bg.curr_key);
+        const key = BackdropKey{
+            .art = if (art) |t| .{ t.tex_id, t.revision } else .{ 0, 0 },
+            .mode = bg.mode,
+            .ambient = .{ bg.ambient_target.r, bg.ambient_target.g, bg.ambient_target.b },
+            .lamp = .{ bg.focus_target.r, bg.focus_target.g, bg.focus_target.b },
+            .hero_height = bg.hero_height,
+        };
+        if (picture != self.backdrop_picture) {
+            // Only a real change of title leaves a picture to fade from; late artwork replaces in place.
+            self.backdrop_fades = self.backdrop_key != null and bg.mode != .monolith;
+            self.backdrop_front ^= 1;
+            self.backdrop_picture = picture;
+        } else if (self.backdrop_key) |baked| if (std.meta.eql(baked, key)) return;
+        self.backdrop_key = key;
+
+        var still = bg.*;
+        still.ambient_rgb = bg.ambient_target;
+        still.focus_rgb = bg.focus_target;
+        const prepared: ?PreparedBackdrop = if (art) |t| blk: {
+            const blur = self.cachedBlur(t);
+            break :blk .{ .sharp = .{ t.tex_id, t.tex_id }, .blur = .{ blur, blur }, .fade = 1.0 };
+        } else null;
+        gl.glDisable(gl.GL_SCISSOR_TEST);
+        gl.glViewport(0, 0, BACKDROP_W, BACKDROP_H);
+        bindBlurTarget(self.backdrop_fbo[self.backdrop_front]);
+        self.drawBackdrop(&still, prepared, .{ .x = 0, .y = 0, .w = theme.VIRTUAL_WIDTH, .h = theme.VIRTUAL_HEIGHT });
     }
 
     fn cachedBlur(self: *GlesRenderer, source: textures_mod.TexRef) gl.GLuint {
@@ -740,6 +823,20 @@ pub const GlesRenderer = struct {
         const bg = self.active_backdrop orelse return;
         const bb = vp.logical;
         self.last_backdrop_mode = bg.mode;
+        if (!self.lite) return self.drawBackdrop(bg, self.prepared_backdrop, bb);
+        gl.glDisable(gl.GL_BLEND);
+        gl.glUseProgram(self.prog_blit);
+        gl.glBindVertexArray(self.kiln.quad_vao);
+        gl.glActiveTexture(gl.GL_TEXTURE1);
+        gl.glBindTexture(gl.GL_TEXTURE_2D, self.backdrop_tex[self.backdrop_front ^ 1]);
+        gl.glActiveTexture(gl.GL_TEXTURE0);
+        gl.glBindTexture(gl.GL_TEXTURE_2D, self.backdrop_tex[self.backdrop_front]);
+        setLoc1f(self.loc_blit_fade, if (self.backdrop_fades) bg.crossfade else 1.0);
+        setLoc4f(self.loc_blit_rect, bb.x, bb.y, bb.w, bb.h);
+        gl.glDrawArrays(gl.GL_TRIANGLES, 0, 6);
+    }
+
+    fn drawBackdrop(self: *GlesRenderer, bg: *const custom.AmbientBackdrop, prepared: ?PreparedBackdrop, bb: kiln_vp.LogicalRect) void {
         gl.glDisable(gl.GL_BLEND);
         gl.glUseProgram(self.prog_backdrop);
         gl.glBindVertexArray(self.kiln.quad_vao);
@@ -755,8 +852,8 @@ pub const GlesRenderer = struct {
             return;
         }
 
-        const backdrop = self.prepared_backdrop orelse return;
-        self.glass_backdrop = backdrop;
+        const backdrop = prepared orelse return;
+        if (!self.lite) self.glass_backdrop = backdrop;
         gl.glActiveTexture(gl.GL_TEXTURE0);
         gl.glBindTexture(gl.GL_TEXTURE_2D, backdrop.blur[0]);
         gl.glActiveTexture(gl.GL_TEXTURE1);
@@ -1540,6 +1637,22 @@ pub const GlesRenderer = struct {
         gl.glUseProgram(0);
     }
 };
+
+/// Gives `fbo` a `w` x `h` colour texture and leaves it bound; restores `main_fbo` on failure.
+fn initColorTarget(fbo: gl.GLuint, tex: gl.GLuint, w: i32, h: i32, main_fbo: gl.GLuint) !void {
+    gl.glBindTexture(gl.GL_TEXTURE_2D, tex);
+    gl.glTexImage2D(gl.GL_TEXTURE_2D, 0, gl.GL_RGBA8, w, h, 0, gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, null);
+    gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MIN_FILTER, gl.GL_LINEAR);
+    gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MAG_FILTER, gl.GL_LINEAR);
+    gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_WRAP_S, gl.GL_CLAMP_TO_EDGE);
+    gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_WRAP_T, gl.GL_CLAMP_TO_EDGE);
+    gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, fbo);
+    gl.glFramebufferTexture2D(gl.GL_FRAMEBUFFER, gl.GL_COLOR_ATTACHMENT0, gl.GL_TEXTURE_2D, tex, 0);
+    if (gl.glCheckFramebufferStatus(gl.GL_FRAMEBUFFER) != gl.GL_FRAMEBUFFER_COMPLETE) {
+        gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, main_fbo);
+        return error.FramebufferIncomplete;
+    }
+}
 
 fn isClippedInFrame(frame: *const kiln_pass.PassFrame, bounds: Bounds) bool {
     const vw: f32 = @floatFromInt(frame.fb_w);

@@ -138,6 +138,10 @@ impl AddonSources {
         self.plugins.relay_is_live(relay)
     }
 
+    pub(crate) async fn stats(&self, relay: &AddonRelay) -> Option<velvet_plugins::StreamStats> {
+        self.plugins.relay_stats(relay).await
+    }
+
     /// Why `relay` can no longer be played, if it cannot.
     pub(crate) fn ended(&self, relay: &AddonRelay) -> Option<PlaybackError> {
         self.plugins.relay_ended(relay)

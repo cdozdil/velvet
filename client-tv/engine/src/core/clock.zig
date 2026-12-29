@@ -9,6 +9,9 @@ const wasm_clock = if (builtin.target.os.tag == .freestanding) struct {
     extern "env" fn velvet_host_utc_offset_secs() i32;
 } else struct {};
 
+/// The TV's own 12/24-hour setting, sent by the Android shell. One per device, so not per app state.
+pub var use_24h: bool = false;
+
 /// TLS-free POSIX clock reads (Zig 0.17 removed `std.time.Timer`/`timestamp`; `std.Io.Threaded`
 /// holds `threadlocal`s that bionic < API 29 cannot load, so it must never reach the Android `.so`).
 /// libc targets use `std.c`, libc-free Linux hosts the vDSO-backed `std.os.linux`; others read 0.
@@ -118,6 +121,7 @@ pub const WallClock = struct {
     override_enabled: bool = false,
     accum_secs: f32 = 0.0,
     sync_accum_secs: f32 = 10.0,
+    synced_minute: i64 = 0,
 
     pub fn setFixed(self: *WallClock, hour: u8, minute: u8) void {
         self.setFixedDate(hour, minute, 2026, 11, 29, 0);
@@ -155,8 +159,11 @@ pub const WallClock = struct {
         }
         // Only query local wall clock once per second instead of every 60fps frame
         self.sync_accum_secs += dt;
-        if (self.sync_accum_secs < 1.0) return;
+        // An idle screen draws one short frame a minute, far less than a second of `dt`.
+        const minute_now: i64 = if (comptime builtin.link_libc) @divFloor(@as(i64, c_time.time(null)), 60) else self.synced_minute;
+        if (self.sync_accum_secs < 1.0 and minute_now == self.synced_minute) return;
         self.sync_accum_secs = 0.0;
+        self.synced_minute = minute_now;
 
         if (comptime builtin.link_libc) {
             var now: c_time.time_t = c_time.time(null);
@@ -283,7 +290,7 @@ pub const WallClock = struct {
         }
 
         var tbuf: [16]u8 = undefined;
-        const t12 = formatTime12(target_hour, target_min, &tbuf);
+        const t12 = formatTime(target_hour, target_min, &tbuf);
         if (day_diff == 0) {
             const prefix = if (target_hour >= 18) "Tonight" else "Today";
             return std.fmt.bufPrint(buf, "{s} {s}", .{ prefix, t12 }) catch "";
@@ -296,6 +303,11 @@ pub const WallClock = struct {
         }
         const mon = MONTHS[std.math.clamp(target_date.month, 1, 12) - 1];
         return std.fmt.bufPrint(buf, "{s} {d}", .{ mon, target_date.day }) catch "";
+    }
+
+    /// "9:15 PM", or "21:15" on a TV set to 24-hour time.
+    pub fn formatTime(hour: u8, minute: u8, buf: []u8) []const u8 {
+        return if (use_24h) formatTime24(hour, minute, buf) else formatTime12(hour, minute, buf);
     }
 
     /// Formats e.g. "2:27 AM" or "9:15 PM" (matches 10-foot living-room reference captures).
@@ -323,12 +335,12 @@ pub const WallClock = struct {
     }
 
     pub fn formatNow(self: *const WallClock, buf: []u8) []const u8 {
-        return formatTime12(self.hour, self.minute, buf);
+        return formatTime(self.hour, self.minute, buf);
     }
 
-    pub fn formatEndsAt12(self: *const WallClock, remaining_mins: u16, buf: []u8) []const u8 {
+    pub fn formatEndsAt(self: *const WallClock, remaining_mins: u16, buf: []u8) []const u8 {
         const end = self.computeEndsAt(remaining_mins);
-        return formatTime12(end.hour, end.minute, buf);
+        return formatTime(end.hour, end.minute, buf);
     }
 
     pub fn formatEndsAt24(self: *const WallClock, remaining_mins: u16, buf: []u8) []const u8 {

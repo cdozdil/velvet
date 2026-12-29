@@ -534,6 +534,7 @@ fn addAndroidSharedLib(b: *std.Build, step: *std.Build.Step, ndk_sysroot_opt: ?[
     lib.root_module.addLibraryPath(b.graph.cwdRelativePath(base_lib_dir));
 
     lib.root_module.linkSystemLibrary("GLESv3", .{});
+    lib.root_module.linkSystemLibrary("dl", .{}); // gles2.zig looks up the driver's own GL functions
     lib.root_module.linkSystemLibrary("log", .{});
     lib.root_module.linkSystemLibrary("m", .{});
     // Android 15 (targetSdk 35) 16 KB page-size compatibility on ARM64 devices.

@@ -14,7 +14,7 @@
     <!-- The Wi-Fi permissions above would otherwise imply Wi-Fi is required, hiding the app
          from Ethernet-only TVs. Without Wi-Fi the multicast lock is simply skipped. -->
     <uses-feature android:name="android.hardware.wifi" android:required="false" />
-    <uses-feature android:glEsVersion="0x00030000" android:required="true" />
+    <uses-feature android:glEsVersion="0x00020000" android:required="true" />
 
     <!-- usesCleartextTraffic: the brain is plain HTTP/WS on the LAN or inside Tailscale. -->
     <application

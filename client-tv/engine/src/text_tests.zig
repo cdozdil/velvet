@@ -1,5 +1,8 @@
 const std = @import("std");
 const text = @import("render/text.zig");
+test {
+    _ = @import("render/gles2.zig");
+}
 const textures = @import("render/textures.zig");
 const core_types = @import("core/types.zig");
 const core_dye = @import("core/dye.zig");

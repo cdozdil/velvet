@@ -2,6 +2,7 @@ pub const types = @import("types.zig");
 pub const dye = @import("dye.zig");
 pub const motion = @import("motion.zig");
 pub const clock = @import("clock.zig");
+pub const translit = @import("translit.zig");
 pub const json_parse = @import("json_parse.zig");
 pub const qr = @import("qr.zig");
 pub const state = @import("state.zig");

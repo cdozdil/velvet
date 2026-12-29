@@ -1408,6 +1408,7 @@ pub const AppState = struct {
         if (patch.chapters_enabled) |v| self.setChaptersEnabled(v);
         if (patch.tray_hint_uses) |v| self.tray_hint_uses = v;
         if (patch.reduced_motion) |v| self.setReducedMotion(v);
+        if (patch.clock_24h) |v| clock.use_24h = v; // before lights_out: its lens label shows a time
         if (patch.default_felt) |v| self.setDefaultFeltDye(v, true);
         if (patch.adaptive_color) |v| self.setAdaptiveColor(v, true);
         if (patch.poster_size) |v| self.setPosterSize(v);
@@ -6023,14 +6024,7 @@ pub const AppState = struct {
                 .hdmi_earc => 2,
                 .stereo_pcm => 3,
             },
-            .audio_lang => switch (self.audio_lang) {
-                .original => 0,
-                .device_default => 1,
-                .en => 2,
-                .ja => 3,
-                .es => 4,
-                .fr => 5,
-            },
+            .audio_lang => self.audio_lang.index(),
             .nav_sound => self.nav_sound.ladderIndex(),
             .default_felt => @backingInt(self.default_felt_dye),
             .poster_size => self.poster_size.index(),
@@ -6051,13 +6045,7 @@ pub const AppState = struct {
                 .forced_only => 1,
                 .off => 2,
             },
-            .sub_lang => switch (self.subtitle_lang) {
-                .device_default => 0,
-                .en => 1,
-                .ja => 2,
-                .es => 3,
-                .fr => 4,
-            },
+            .sub_lang => self.subtitle_lang.index(),
             .sub_style => switch (self.subtitle_style) {
                 .minimal => 0,
                 .glass => 1,
@@ -6105,8 +6093,7 @@ pub const AppState = struct {
                 self.emitPlaybackSettings();
             },
             .audio_lang => {
-                const opts = [_]types.AudioLanguagePref{ .original, .device_default, .en, .ja, .es, .fr };
-                const next = opts[@min(idx, opts.len - 1)];
+                const next = types.AudioLanguagePref.fromIndex(idx);
                 if (next == self.audio_lang) return;
                 self.audio_lang = next;
                 self.emitPlaybackSettings();
@@ -6155,8 +6142,7 @@ pub const AppState = struct {
                 self.emitSubtitleSettings();
             },
             .sub_lang => {
-                const opts = [_]types.SubtitleLanguagePref{ .device_default, .en, .ja, .es, .fr };
-                const next = opts[@min(idx, opts.len - 1)];
+                const next = types.SubtitleLanguagePref.fromIndex(idx);
                 if (next == self.subtitle_lang) return;
                 self.subtitle_lang = next;
                 self.emitSubtitleSettings();

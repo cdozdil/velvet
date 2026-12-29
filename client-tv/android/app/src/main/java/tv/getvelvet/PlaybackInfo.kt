@@ -2,6 +2,7 @@ package tv.getvelvet
 
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.Locale
 import kotlin.math.roundToLong
 
 /**
@@ -62,6 +63,19 @@ object PlaybackInfoPayloads {
      */
     fun osdBadge(print: String?, media: Boolean, paused: Boolean, routeBadge: String, shown: String): String =
         if (print != null && media && paused && shown == routeBadge) print else shown
+
+    /** `4.2 MB/s · 12 of 48 peers · 6 seeders · 180 MB buffered`, from the Brain's stream stats. */
+    fun streamStats(stats: JSONObject): String {
+        val speed = stats.optDouble("download_speed", 0.0) / 1_000_000
+        return "%.1f MB/s · %d of %d peers · %d seeders · %d MB buffered".format(
+            Locale.ROOT,
+            speed,
+            stats.optInt("active_peers"),
+            stats.optInt("total_peers"),
+            stats.optInt("seeders"),
+            stats.optLong("buffered_bytes") / 1_000_000,
+        )
+    }
 
     fun build(chapters: List<Chapter>, print: String?, printVerified: Boolean): String {
         val list = JSONArray()

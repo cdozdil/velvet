@@ -926,7 +926,7 @@ fn present<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
 fn check_language(language: Option<String>, default: &str) -> Result<String, ApiError> {
     match language.as_deref() {
         None | Some("") => Ok(default.into()),
-        Some(v) if matches!(v, "en" | "ja" | "es" | "fr") => Ok(v.into()),
+        Some(v) if velvet_proto::is_valid_playback_language_code(v) => Ok(v.into()),
         _ => Err(bad("unsupported playback language")),
     }
 }

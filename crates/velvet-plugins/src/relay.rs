@@ -1558,6 +1558,39 @@ impl Inner {
         Ok(Activity::admit(entry, purpose))
     }
 
+    /// See [`crate::PluginHost::relay_stats`].
+    pub(crate) async fn relay_stats(&self, relay: &AddonRelay) -> Option<StreamStats> {
+        let entry = self
+            .playable_relay(&relay.id)
+            .filter(|entry| entry.matches_handle(relay))?;
+        let url = stats_url(&entry.state().target)?;
+        let request = StreamRequest {
+            url,
+            headers: Vec::new(),
+            head_timeout: STATS_WAIT,
+            pin: entry.pin,
+        };
+        let read = async {
+            let mut response = self
+                .addon_transports
+                .for_scope(entry.scope)
+                .open_stream(request)
+                .await
+                .ok()
+                .filter(|response| response.status == 200)?;
+            let mut body = Vec::new();
+            while let Some(chunk) = response.body.next().await {
+                body.extend_from_slice(&chunk.ok()?);
+                // An addon without stats answers with the film itself.
+                if body.len() > MAX_STATS_BYTES {
+                    return None;
+                }
+            }
+            serde_json::from_slice(&body).ok()
+        };
+        tokio::time::timeout(STATS_WAIT, read).await.ok()?
+    }
+
     /// Why `relay` can no longer be played, if it cannot. See
     /// [`crate::PluginHost::relay_ended`].
     pub(crate) fn relay_ended(&self, relay: &AddonRelay) -> Option<PlaybackError> {
@@ -2087,6 +2120,35 @@ struct Unanswered {
     upstream: bool,
 }
 
+/// Live numbers of a torrent behind a relay.
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
+pub struct StreamStats {
+    /// Bytes per second.
+    pub download_speed: f64,
+    pub active_peers: u32,
+    pub total_peers: u32,
+    pub seeders: u32,
+    pub buffered_bytes: u64,
+}
+
+const STATS_WAIT: Duration = Duration::from_secs(4);
+const MAX_STATS_BYTES: usize = 4096;
+
+/// Where to ask for a stream's stats. Only a bridge on this machine is asked: a remote addon would
+/// see an unexpected request, and could count it as another play.
+fn stats_url(target: &Url) -> Option<Url> {
+    let local = match target.host()? {
+        url::Host::Ipv4(ip) => ip.is_loopback(),
+        url::Host::Ipv6(ip) => ip.is_loopback(),
+        url::Host::Domain(name) => name == "localhost",
+    };
+    local.then(|| {
+        let mut url = target.clone();
+        url.query_pairs_mut().append_pair("stats", "1");
+        url
+    })
+}
+
 /// One range request to `target`, answered by `deadline`. The status comes
 /// back beside the response so a caller can judge it and drop the body.
 async fn request_range(
@@ -2387,6 +2449,17 @@ mod tests {
 
     /// The registry's side of a press of play, a stop and the reuse window
     /// (rule 10 of [`RelayEntry`]).
+    #[test]
+    fn stats_are_asked_only_of_a_bridge_on_this_machine() {
+        let ask = |url: &str| stats_url(&Url::parse(url).unwrap()).map(String::from);
+        assert_eq!(
+            ask("http://127.0.0.1:8091/play/a.mkv?h=ab&i=1").as_deref(),
+            Some("http://127.0.0.1:8091/play/a.mkv?h=ab&i=1&stats=1")
+        );
+        assert_eq!(ask("https://addon.example/play/a.mkv?h=ab"), None);
+        assert_eq!(ask("http://192.168.1.5:8091/play/a.mkv"), None);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_relay_is_kept_while_it_is_held_and_through_its_reuse_window() {
         let mut registry = RelayRegistry::new(8);

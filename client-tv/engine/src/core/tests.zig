@@ -153,7 +153,7 @@ test "wall clock Ends at wraps midnight and formats 12h and 24h" {
 
     var buf2: [32]u8 = undefined;
     // 2:27 AM + 175 mins (2h 55m) = 5:22 AM
-    try std.testing.expectEqualStrings("5:22 AM", clk.formatEndsAt12(175, &buf2));
+    try std.testing.expectEqualStrings("5:22 AM", clk.formatEndsAt(175, &buf2));
 
     clk.setFixed(23, 10);
     var buf3: [32]u8 = undefined;
@@ -7762,4 +7762,48 @@ test "next_episode watched flag survives switching Episode Tray seasons" {
     try std.testing.expect(app.post_episode.has_next);
     try std.testing.expect(app.post_episode.still_is_next_episode);
     try std.testing.expect(app.post_episode.next_watched);
+}
+
+test "24-hour clock setting reaches every time label" {
+    defer clock.use_24h = false;
+    clock.use_24h = true;
+    var buf: [40]u8 = undefined;
+    var clk = clock.WallClock{};
+    clk.hour = 21;
+    clk.minute = 5;
+    try std.testing.expectEqualStrings("21:05", clk.formatNow(&buf));
+    try std.testing.expectEqualStrings("00:05", clk.formatEndsAt(180, &buf));
+    try std.testing.expectEqualStrings("Ends Before 23:00", types.LightsOut.at(23 * 60).formatLens(&buf));
+    try std.testing.expectEqualStrings("00:00", types.LightsOut.at(0).formatValue(&buf));
+    _ = @import("translit.zig");
+}
+
+test "general ISO-639-1 audio and subtitle language preferences round-trip" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+
+    try std.testing.expectEqual(types.AudioLanguagePref.ALL.len, types.SettingsRowId.audio_lang.optionCount());
+    try std.testing.expectEqual(types.SubtitleLanguagePref.ALL.len, types.SettingsRowId.sub_lang.optionCount());
+    try std.testing.expectEqual(types.AudioLanguagePref.ru, types.AudioLanguagePref.fromWire("ru").?);
+    try std.testing.expectEqual(types.AudioLanguagePref.tr, types.AudioLanguagePref.fromWire("tr").?);
+    try std.testing.expectEqual(types.SubtitleLanguagePref.uk, types.SubtitleLanguagePref.fromWire("uk").?);
+
+    try app.setSettingsJson("{\"audio_lang\":\"ru\",\"sub_lang\":\"tr\"}");
+    try std.testing.expectEqual(types.AudioLanguagePref.ru, app.audio_lang);
+    try std.testing.expectEqual(types.SubtitleLanguagePref.tr, app.subtitle_lang);
+    try std.testing.expectEqualStrings("Russian", app.audio_lang.label());
+    try std.testing.expectEqualStrings("Turkish", app.subtitle_lang.label());
+}
+
+test "a single short frame brings a clock that fell behind up to date" {
+    if (comptime !@import("builtin").link_libc) return error.SkipZigTest;
+    var wall = clock.WallClock{};
+    wall.advance(0.016);
+    const now = wall;
+    wall.minute = (wall.minute + 30) % 60;
+    wall.synced_minute -= 12;
+    wall.advance(0.016);
+    // The real minute may turn over between the two reads.
+    try std.testing.expect((wall.minute + 60 - now.minute) % 60 <= 1);
 }

@@ -1588,6 +1588,12 @@ class VelvetBrainClient(
         executeRequest(api, request, toBrain = false, scope = viewer, parse = ::JSONObject, done = done)
     }
 
+    /** Live torrent numbers of the playback [playbackId]; fails when its source has none. */
+    fun fetchStreamStats(playbackId: String, done: (Result<JSONObject>) -> Unit) {
+        val url = apiUrl("streams", playbackId, "stats") ?: return done(Result.failure(IOException("Bad brain URL")))
+        execute(api, Request.Builder().url(url).build(), parse = ::JSONObject, done = done)
+    }
+
     fun fetchTrailer(ref: MediaRef, done: (Result<JSONObject>) -> Unit) {
         val tmdb = ref.tmdbId ?: return done(Result.failure(IOException("No TMDb id")))
         val url = BrainUrls.resolve(baseUrl, "/api/v1/trailer/${ref.kind}/$tmdb")

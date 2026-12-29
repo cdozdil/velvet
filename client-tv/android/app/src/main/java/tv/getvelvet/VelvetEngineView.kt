@@ -1,6 +1,7 @@
 package tv.getvelvet
 
 import android.annotation.SuppressLint
+import android.app.ActivityManager
 import android.content.Context
 import android.graphics.PixelFormat
 import android.opengl.GLSurfaceView
@@ -111,6 +112,9 @@ interface EngineLink {
 
     /** Playing item's chapters + Print; `PlaybackInfoPayloads.RESET_JSON` at every start/stop/item change. */
     fun setPlaybackInfoJson(json: String) = Unit
+
+    /** Draw one frame, so an idle screen's clock moves on. */
+    fun wake() = Unit
 
     /** `{"aspect":2.39,"fit":"fit"|"fill"}`; aspect 0 while unknown. */
     fun setVideoGeometryJson(json: String) = Unit
@@ -231,7 +235,9 @@ class VelvetEngineView(
     private val lowRateTick = Runnable { scheduleRender() }
 
     init {
-        setEGLContextClientVersion(3)
+        // The engine has a light path for ES 2.0-only GPUs (Mali-450 boxes); asking those for 3 crashes.
+        val glEs = context.getSystemService(ActivityManager::class.java).deviceConfigurationInfo.reqGlEsVersion
+        setEGLContextClientVersion(if (glEs >= 0x30000) 3 else 2)
         // 2D overlay has no depth testing; dropping the 16-bit depth buffer saves ~4 MiB GPU RAM.
         setEGLConfigChooser(8, 8, 8, 8, 0, 0)
         holder.setFormat(PixelFormat.TRANSLUCENT)
@@ -243,6 +249,8 @@ class VelvetEngineView(
         renderMode = RENDERMODE_WHEN_DIRTY
         isFocusable = false // the Activity owns the remote
     }
+
+    override fun wake() = scheduleRender()
 
     private fun scheduleRender() {
         if (!destroyed && !failed) renderRequester()

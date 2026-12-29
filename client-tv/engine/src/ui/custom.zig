@@ -92,6 +92,9 @@ pub const AmbientBackdrop = struct {
     crossfade: f32,
     ambient_rgb: core.Rgb,
     focus_rgb: core.Rgb,
+    /// Where the two animated colours above will settle; the ES 2.0 path bakes with these.
+    ambient_target: core.Rgb,
+    focus_target: core.Rgb,
     mode: BackdropMode,
     hero_height: f32,
 };

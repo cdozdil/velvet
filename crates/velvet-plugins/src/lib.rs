@@ -83,7 +83,7 @@ pub use load_stats::{LoadCounters, load_counters};
 pub use policy::{KNOWN_SLOTS, SlotSpec, is_known_slot, looks_like_jwt, secret_for_slot};
 pub use relay::{
     AddonPlayback, AddonRelay, OpenedRelay, RelayBody, RelayBodyError, RelayHold, RelayId,
-    RelayKind, RelaySpan, RelayStop, SelfServedKind,
+    RelayKind, RelaySpan, RelayStop, SelfServedKind, StreamStats,
 };
 pub use target::{AnimeIds, ScrapeTarget};
 pub use transport::{
@@ -3077,6 +3077,12 @@ impl PluginHost {
         self.inner
             .open_relay(relay, span, deadline, relay::Purpose::Probe)
             .await
+    }
+
+    /// Live download numbers for a relay served by a bridge on this machine. `None` for any other
+    /// addon, and when the bridge has none.
+    pub async fn relay_stats(&self, relay: &AddonRelay) -> Option<StreamStats> {
+        self.inner.relay_stats(relay).await
     }
 
     /// Why `relay` can no longer be played, if it cannot: its addon was

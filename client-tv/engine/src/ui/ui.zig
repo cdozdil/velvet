@@ -124,6 +124,11 @@ pub const VelvetUi = struct {
         return self.ctx.dupeStr(s);
     }
 
+    /// The baked fonts have no Cyrillic, so release and track names show in Latin letters.
+    fn latin(self: *VelvetUi, s: []const u8) []const u8 {
+        return core.translit.latinFromCyrillic(self.ctx.frameAllocator(), s) catch s;
+    }
+
     // Keep atlas traversal out of the many layout call sites on both Android ABIs.
     noinline fn measure(self: *VelvetUi, s: []const u8, font: u16, size: u16) f32 {
         return kiln.text.atlas.TextAtlas.measureCallback(s, font, size, 0, self.atlas).width;
@@ -585,6 +590,8 @@ pub const VelvetUi = struct {
                     .crossfade = app.backdrop_crossfade.value,
                     .ambient_rgb = floor_rgb,
                     .focus_rgb = if (mode == .monolith) self.ui_dye.sheen else self.focus_dye.sheen,
+                    .ambient_target = if (app.focus_neutral) floor_rgb else app.focus_dye.with.target,
+                    .focus_target = if (mode == .monolith) self.ui_dye.sheen else app.focus_dye.sheen.target,
                     .mode = mode,
                     // With the category strip showing, the art finishes fading before the strip so the
                     // words sit on calm obsidian (no bright art behind small type).
@@ -849,7 +856,7 @@ pub const VelvetUi = struct {
                 if (!showed_history and !app.isSavedRadarTab()) {
                     var eb: [24]u8 = undefined;
                     if (!first) dot(theme.COLOR_PEWTER, size);
-                    text(self.fmt("Ends at {s}", .{app.clock.formatEndsAt12(item.remainingMins(), &eb)}), theme.FONT_MONO, theme.SIZE_TELEMETRY, theme.COLOR_INK, line_h);
+                    text(self.fmt("Ends at {s}", .{app.clock.formatEndsAt(item.remainingMins(), &eb)}), theme.FONT_MONO, theme.SIZE_TELEMETRY, theme.COLOR_INK, line_h);
                     first = false;
                 }
             }
@@ -882,7 +889,7 @@ pub const VelvetUi = struct {
                 const mins = item.runtime_mins orelse return false;
                 var eb: [24]u8 = undefined;
                 var rb: [16]u8 = undefined;
-                const ends = self.fmt("Ends at {s}", .{app.clock.formatEndsAt12(mins, &eb)});
+                const ends = self.fmt("Ends at {s}", .{app.clock.formatEndsAt(mins, &eb)});
                 const runtime = self.dupeStr(core.clock.formatRuntimeShort(mins, &rb));
                 if (lens == .ends_before) {
                     segs[0] = ends;
@@ -2725,18 +2732,14 @@ pub const VelvetUi = struct {
             },
             .audio_lang => {
                 self.settingsInspectorHeader("TRACK SELECTION", "Preferred Audio", app.audio_lang.description(), false);
-                const opts = [_]core.types.AudioLanguagePref{ .original, .device_default, .en, .ja, .es, .fr };
-                for (opts, 0..) |opt, oi| {
-                    const detail: []const u8 = switch (opt) {
-                        .original => "Native original track",
-                        .device_default => "TV system language",
-                        .en => "Prefer English dubs",
-                        .ja => "Anime & Japanese cinema",
-                        .es => "Prefer Spanish tracks",
-                        .fr => "Prefer French tracks",
-                    };
-                    self.settingsOptionItem(focused_row, oi, opt.label(), detail, app.audio_lang == opt, opts_focused and app.settings_option_idx == oi, null, 46.0);
-                    if (oi + 1 < opts.len) space(1, 2);
+                const opts = core.types.AudioLanguagePref.ALL;
+                const active = app.audio_lang.index();
+                const center = if (opts_focused) @min(app.settings_option_idx, opts.len - 1) else active;
+                const win = lightsOutWindow(center, opts.len);
+                for (win.first..win.last) |oi| {
+                    const opt = opts[oi];
+                    self.settingsOptionItem(focused_row, oi, opt.label(), opt.shortDetail(), app.audio_lang == opt, opts_focused and app.settings_option_idx == oi, null, 42.0);
+                    if (oi + 1 < win.last) space(1, 2);
                 }
                 settingsInspectorFooter("Language outranks codec during playback so a dub never replaces your preferred language.");
             },
@@ -3087,8 +3090,12 @@ pub const VelvetUi = struct {
                 }
             },
             .sub_lang => {
-                const opts = [_]core.types.SubtitleLanguagePref{ .device_default, .en, .ja, .es, .fr };
-                for (opts, 0..) |opt, oi| {
+                const opts = core.types.SubtitleLanguagePref.ALL;
+                const active = app.subtitle_lang.index();
+                const center = if (opts_focused) @min(app.settings_option_idx, opts.len - 1) else active;
+                const win = lightsOutWindow(center, opts.len);
+                for (win.first..win.last) |oi| {
+                    const opt = opts[oi];
                     self.settingsOptionItem(focused_row, oi, opt.label(), "", app.subtitle_lang == opt, opts_focused and app.settings_option_idx == oi, null, 38.0);
                 }
             },
@@ -5178,7 +5185,7 @@ pub const VelvetUi = struct {
         growX();
         const mins_opt = if (fresh) sp.totalMins() else sp.remainingMins();
         if (mins_opt) |mins| {
-            const ends_str = self.dupeStr(app.clock.formatEndsAt12(mins, &end_buf));
+            const ends_str = self.dupeStr(app.clock.formatEndsAt(mins, &end_buf));
             const dur_label = if (fresh)
                 (if (mins >= 60) self.fmt("{d}h {d}m", .{ mins / 60, mins % 60 }) else self.fmt("{d}m", .{mins}))
             else
@@ -5299,7 +5306,7 @@ pub const VelvetUi = struct {
                 (if (mins >= 60) self.fmt("{d}h {d}m", .{ mins / 60, mins % 60 }) else self.fmt("{d}m", .{mins}))
             else
                 (if (mins >= 60) self.fmt("{d}h {d}m left", .{ mins / 60, mins % 60 }) else self.fmt("{d}m left", .{mins}));
-            const ends_str = self.dupeStr(app.clock.formatEndsAt12(mins, &end_buf));
+            const ends_str = self.dupeStr(app.clock.formatEndsAt(mins, &end_buf));
             open(.{ .layout = .{ .sizing = .{ .width = clay_wrap.sizingFit(), .height = clay_wrap.sizingFit() }, .childGap = 10, .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER }, .layoutDirection = clay.CLAY_LEFT_TO_RIGHT } });
             text(dur_label, theme.FONT_REGULAR, theme.SIZE_METADATA, theme.fade(theme.COLOR_STONE, a), 36);
             dot(theme.fade(theme.COLOR_PEWTER, a), theme.SIZE_METADATA);
@@ -5550,9 +5557,10 @@ pub const VelvetUi = struct {
             // The raw release filename only on the selected row: quiet, decision-supporting detail.
             const trunc_title = blk: {
                 const max_len: usize = 96;
-                if (cand.raw_title.len <= max_len) break :blk cand.raw_title;
-                const end = core.state.utf8Floor(cand.raw_title, max_len - 1);
-                break :blk self.fmt("{s}…", .{cand.raw_title[0..end]});
+                const title = self.latin(cand.raw_title);
+                if (title.len <= max_len) break :blk title;
+                const end = core.state.utf8Floor(title, max_len - 1);
+                break :blk self.fmt("{s}…", .{title[0..end]});
             };
             self.sourceText("picker.details", idx, cand.raw_title, trunc_title, theme.FONT_REGULAR, theme.SIZE_OPTICAL, self.dyeMuted(row_a), 26);
         }
@@ -5651,7 +5659,7 @@ pub const VelvetUi = struct {
         var now_buf: [24]u8 = undefined;
         text(self.dupeStr(app.clock.formatNow(&now_buf)), theme.FONT_MONO, theme.SIZE_CLOCK, theme.fade(theme.COLOR_INK, a), 34);
         var end_buf: [24]u8 = undefined;
-        text(self.fmt("Ends at {s}", .{app.clock.formatEndsAt12(app.playback.displayRemainingMins(app.seek_step), &end_buf)}), theme.FONT_MONO, theme.SIZE_HINT, self.dyeMuted(a), 30);
+        text(self.fmt("Ends at {s}", .{app.clock.formatEndsAt(app.playback.displayRemainingMins(app.seek_step), &end_buf)}), theme.FONT_MONO, theme.SIZE_HINT, self.dyeMuted(a), 30);
         close();
         close();
 
@@ -5923,7 +5931,7 @@ pub const VelvetUi = struct {
             var dur_buf: [24]u8 = undefined;
             var end_buf: [24]u8 = undefined;
             const dur_str = self.dupeStr(core.clock.formatDurationSecs(app.playback.dur_secs, &dur_buf));
-            const ends = self.dupeStr(app.clock.formatEndsAt12(app.playback.displayRemainingMins(app.seek_step), &end_buf));
+            const ends = self.dupeStr(app.clock.formatEndsAt(app.playback.displayRemainingMins(app.seek_step), &end_buf));
             // One single-spaced middle dot, like the episode line above it.
             break :blk self.fmt("{s} / {s} · Ends at {s}", .{ pos_str, dur_str, ends });
         } else pos_str;
@@ -6536,6 +6544,8 @@ pub const VelvetUi = struct {
                 .crossfade = 1.0,
                 .ambient_rgb = app.palette.ambient.current,
                 .focus_rgb = app.palette.focus.current,
+                .ambient_target = app.palette.ambient.target,
+                .focus_target = app.palette.focus.target,
                 .mode = .calm,
                 .hero_height = 680.0,
             } } }) },
@@ -7252,8 +7262,8 @@ pub const VelvetUi = struct {
                         "subtitles",
                         idx,
                         w,
-                        tr.label,
-                        tr.detail,
+                        self.latin(tr.label),
+                        self.latin(tr.detail),
                         tr.format,
                         active,
                         focused,
@@ -7349,7 +7359,7 @@ pub const VelvetUi = struct {
             const focused = list_focused and app.playback_rail.selected_idx == idx;
             if (idx < app.playback.audio_tracks.len) {
                 const tr = &app.playback.audio_tracks[idx];
-                self.railTrackRow("audio", idx, w, tr.label, tr.detail, tr.codec, tr.selected, focused, false, t);
+                self.railTrackRow("audio", idx, w, self.latin(tr.label), self.latin(tr.detail), tr.codec, tr.selected, focused, false, t);
             } else {
                 self.railActionRow(
                     "audio",

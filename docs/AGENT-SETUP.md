@@ -444,7 +444,7 @@ velvet-brain tv sideload <HOST> [--apk PATH] [--brain-url URL] [--json]
 velvet-brain tv profile <DEVICE_ID> --audio-output <optical_spdif|hdmi_earc|stereo_pcm> [--max-bitrate-mbps N] [--name NAME] [--brain URL] [--config PATH] [--json]
 ```
 
-The APK supports Android 7.1+ and Fire OS 6+ (`minSdk 25`) with OpenGL ES 3.0+.
+The APK supports Android 7.1+ and Fire OS 6+ (`minSdk 25`) with OpenGL ES 3.0+, or ES 2.0 with a lighter look.
 Hardware tests cover Android 9+ and Fire OS 7+. The community validated the Fire OS 6 Stick
 (`AFTMM`). Full hardware testing is still pending for that model.
 

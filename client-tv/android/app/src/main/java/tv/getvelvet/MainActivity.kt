@@ -22,6 +22,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.text.format.DateFormat
 import android.text.InputFilter
 import android.text.InputType
 import android.util.Log
@@ -412,6 +413,13 @@ class MainActivity :
         confirmingPin?.release(brain::releasePlaybackLease)
         confirmingPin = null
     }
+
+    /** Live torrent numbers for the player's details line, and the playback they belong to. */
+    private var streamStats: String? = null
+    private var streamStatsFor: String? = null
+    private var streamStatsAt = 0L
+    private var streamStatsPending = false
+    private var clockMinute = 0L
 
     /** Playback info (contract §1): chapters of the playing item, for movies and episodes. */
     private var playbackInfoChapters: List<PlaybackInfoPayloads.Chapter> = emptyList()
@@ -1137,6 +1145,7 @@ class MainActivity :
             .put("hide_watched", pb.hideWatched)
             .put("blur_unwatched_episodes", pb.blurUnwatchedEpisodes)
             .put("reduced_motion", pb.reducedMotion)
+            .put("clock_24h", DateFormat.is24HourFormat(this))
             .put("tray_hint_uses", loadTrayHintUses())
             .put("wrestling_enabled", wrestlingEnabled)
             .put("lights_out_mins", loadLightsOut() ?: JSONObject.NULL)
@@ -1537,12 +1546,18 @@ class MainActivity :
         root = FrameLayout(this)
         val videoFrame = AspectRatioFrameLayout(this)
         videoFrame.resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
-        // Keep the video SurfaceView GONE while idle so SurfaceFlinger only composites one surface.
-        val videoSurface = SurfaceView(this).apply { visibility = View.GONE }
+        subtitles = VelvetSubtitleView(this)
+        // Keep the video SurfaceView GONE while idle so SurfaceFlinger only composites one surface. The
+        // subtitle view follows it: visible, it makes the whole window a second full-screen layer.
+        val videoSurface = object : SurfaceView(this) {
+            override fun setVisibility(visibility: Int) {
+                super.setVisibility(visibility)
+                subtitles.visibility = visibility
+            }
+        }.apply { visibility = View.GONE }
         videoFrame.addView(videoSurface, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         root.addView(videoFrame, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT, Gravity.CENTER))
 
-        subtitles = VelvetSubtitleView(this)
         subtitles.setSettings(initialCaptions)
         subtitles.setSafeRect(CaptionSafeRect.restingFor(initialCaptions.position), animate = false)
         root.addView(subtitles, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
@@ -7371,7 +7386,8 @@ class MainActivity :
         val overlayNeedsArt = playbackOverlayTrayOpen || playbackOverlayUpNext || playbackOverlayPostEpisode
         artwork.setPaused(media && !overlayNeedsArt)
         val badge = if (media && engine == null && now < trackNoteUntil) trackNote ?: snapshot.badge else snapshot.badge
-        val osdBadge = engineBadge(snapshot, badge)
+        val statsLine = streamStats?.takeIf { media && streamStatsFor == snapshot.session?.brainPlaybackId }
+        val osdBadge = listOfNotNull(engineBadge(snapshot, badge).ifEmpty { null }, statsLine).joinToString(" · ")
         // Stop paths that close no session (a held fallback, an error) still clear the engine's info.
         if (playbackInfoActive && (!media || snapshot.session == null)) resetPlaybackInfo()
         val osdVisible = media && (
@@ -7382,6 +7398,12 @@ class MainActivity :
                 now - lastInputAt < OSD_MS ||
                 now < trackNoteUntil
             )
+        if (osdVisible || (media && playback.isBuffering)) pollStreamStats(snapshot.session?.brainPlaybackId, now)
+        val minute = System.currentTimeMillis() / 60_000
+        if (minute != clockMinute) {
+            clockMinute = minute
+            engine?.wake()
+        }
         val mediaMetaKey = "${snapshot.mode}|${snapshot.paused}|${snapshot.title}|$osdBadge|${snapshot.durationSecs.toInt()}|${snapshot.videoVisible}"
 
         var creditsJustEntered = false
@@ -7515,6 +7537,18 @@ class MainActivity :
         }
         sendDeviceState(snapshot, badge, now)
         scheduleTicker(snapshot.mode, osdVisible)
+    }
+
+    /** Asks for the torrent's numbers every two seconds while someone can see them. */
+    private fun pollStreamStats(playbackId: String?, now: Long) {
+        if (playbackId.isNullOrBlank() || streamStatsPending || now - streamStatsAt < STREAM_STATS_MS) return
+        streamStatsAt = now
+        streamStatsPending = true
+        brain.fetchStreamStats(playbackId) { result ->
+            streamStatsPending = false
+            streamStatsFor = playbackId
+            streamStats = result.getOrNull()?.let(PlaybackInfoPayloads::streamStats)
+        }
     }
 
     /** The engine's playback-state badge: the Print while paused (contract §5), else [badge]. */
@@ -7704,6 +7738,7 @@ class MainActivity :
         private const val TIMING_SWITCH_HOLD_MS = 3_000L
         private const val TRAILER_TICK_MS = 1_000L
         private const val IDLE_TICK_MS = 10_000L
+        private const val STREAM_STATS_MS = 2_000L
         private const val OSD_MS = 4_000L
         private const val NOTICE_MS = 3_000L
         private const val PROGRESS_INTERVAL_MS = 15_000L

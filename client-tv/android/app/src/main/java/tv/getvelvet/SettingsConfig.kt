@@ -24,7 +24,35 @@ enum class AudioLanguagePref(val wire: String, val label: String) {
     EN("en", "English"),
     JA("ja", "Japanese"),
     ES("es", "Spanish"),
-    FR("fr", "French");
+    FR("fr", "French"),
+    AR("ar", "Arabic"),
+    BG("bg", "Bulgarian"),
+    ZH("zh", "Chinese"),
+    HR("hr", "Croatian"),
+    CS("cs", "Czech"),
+    DA("da", "Danish"),
+    NL("nl", "Dutch"),
+    FI("fi", "Finnish"),
+    DE("de", "German"),
+    EL("el", "Greek"),
+    HE("he", "Hebrew"),
+    HI("hi", "Hindi"),
+    HU("hu", "Hungarian"),
+    ID("id", "Indonesian"),
+    IT("it", "Italian"),
+    KO("ko", "Korean"),
+    NO("no", "Norwegian"),
+    PL("pl", "Polish"),
+    PT("pt", "Portuguese"),
+    RO("ro", "Romanian"),
+    RU("ru", "Russian"),
+    SR("sr", "Serbian"),
+    SK("sk", "Slovak"),
+    SV("sv", "Swedish"),
+    TH("th", "Thai"),
+    TR("tr", "Turkish"),
+    UK("uk", "Ukrainian"),
+    VI("vi", "Vietnamese");
 
     fun preferredLanguages(
         defaultLocaleLang: String,
@@ -38,9 +66,8 @@ enum class AudioLanguagePref(val wire: String, val label: String) {
         }
         DEVICE_DEFAULT -> listOf(defaultLocaleLang, "en").filter { it.isNotBlank() }.distinct().toTypedArray()
         EN -> arrayOf("en")
-        JA -> arrayOf("ja", "en")
-        ES -> arrayOf("es", "en")
-        FR -> arrayOf("fr", "en")
+        ZH -> arrayOf("zh", "yue", "en")
+        else -> arrayOf(wire, "en")
     }
 
     companion object {
@@ -78,14 +105,40 @@ enum class SubtitleLanguagePref(val wire: String, val label: String) {
     EN("en", "English"),
     JA("ja", "Japanese"),
     ES("es", "Spanish"),
-    FR("fr", "French");
+    FR("fr", "French"),
+    AR("ar", "Arabic"),
+    BG("bg", "Bulgarian"),
+    ZH("zh", "Chinese"),
+    HR("hr", "Croatian"),
+    CS("cs", "Czech"),
+    DA("da", "Danish"),
+    NL("nl", "Dutch"),
+    FI("fi", "Finnish"),
+    DE("de", "German"),
+    EL("el", "Greek"),
+    HE("he", "Hebrew"),
+    HI("hi", "Hindi"),
+    HU("hu", "Hungarian"),
+    ID("id", "Indonesian"),
+    IT("it", "Italian"),
+    KO("ko", "Korean"),
+    NO("no", "Norwegian"),
+    PL("pl", "Polish"),
+    PT("pt", "Portuguese"),
+    RO("ro", "Romanian"),
+    RU("ru", "Russian"),
+    SR("sr", "Serbian"),
+    SK("sk", "Slovak"),
+    SV("sv", "Swedish"),
+    TH("th", "Thai"),
+    TR("tr", "Turkish"),
+    UK("uk", "Ukrainian"),
+    VI("vi", "Vietnamese");
 
     fun preferredLanguages(defaultLocaleLang: String): Array<String> = when (this) {
         DEVICE_DEFAULT -> listOf(defaultLocaleLang, "en").filter { it.isNotBlank() }.distinct().toTypedArray()
         EN -> arrayOf("en")
-        JA -> arrayOf("ja", "en")
-        ES -> arrayOf("es", "en")
-        FR -> arrayOf("fr", "en")
+        else -> arrayOf(wire, "en")
     }
 
     companion object {

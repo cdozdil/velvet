@@ -1,4 +1,5 @@
 const std = @import("std");
+const clock = @import("clock.zig");
 
 pub const MediaKind = enum {
     movie,
@@ -970,7 +971,7 @@ pub const SettingsRowId = enum {
     pub fn optionCount(self: SettingsRowId) usize {
         return switch (self) {
             .audio_output => 4,
-            .audio_lang => 6,
+            .audio_lang => AudioLanguagePref.ALL.len,
             .nav_sound => 11,
             .default_felt => 5,
             .poster_size => PosterSize.ALL.len,
@@ -978,7 +979,7 @@ pub const SettingsRowId = enum {
             .skip_segments => 4,
             .lights_out => LightsOut.LADDER_LEN,
             .sub_default => 3,
-            .sub_lang => 5,
+            .sub_lang => SubtitleLanguagePref.ALL.len,
             .sub_style => 4,
             .sub_opacity => 3,
             .sub_color => 3,
@@ -1862,16 +1863,57 @@ pub const AudioLanguagePref = enum {
     ja,
     es,
     fr,
+    ar,
+    bg,
+    zh,
+    hr,
+    cs,
+    da,
+    nl,
+    fi,
+    de,
+    el,
+    he,
+    hi,
+    hu,
+    id,
+    it,
+    ko,
+    no,
+    pl,
+    pt,
+    ro,
+    ru,
+    sr,
+    sk,
+    sv,
+    th,
+    tr,
+    uk,
+    vi,
+
+    pub const ALL = [_]AudioLanguagePref{
+        .original, .device_default,
+        .en,       .ja,
+        .es,       .fr,
+        .ar,       .bg,
+        .zh,       .hr,
+        .cs,       .da,
+        .nl,       .fi,
+        .de,       .el,
+        .he,       .hi,
+        .hu,       .id,
+        .it,       .ko,
+        .no,       .pl,
+        .pt,       .ro,
+        .ru,       .sr,
+        .sk,       .sv,
+        .th,       .tr,
+        .uk,       .vi,
+    };
 
     pub fn wire(self: AudioLanguagePref) []const u8 {
-        return switch (self) {
-            .original => "original",
-            .device_default => "device_default",
-            .en => "en",
-            .ja => "ja",
-            .es => "es",
-            .fr => "fr",
-        };
+        return @tagName(self);
     }
 
     pub fn label(self: AudioLanguagePref) []const u8 {
@@ -1882,6 +1924,46 @@ pub const AudioLanguagePref = enum {
             .ja => "Japanese",
             .es => "Spanish",
             .fr => "French",
+            .ar => "Arabic",
+            .bg => "Bulgarian",
+            .zh => "Chinese",
+            .hr => "Croatian",
+            .cs => "Czech",
+            .da => "Danish",
+            .nl => "Dutch",
+            .fi => "Finnish",
+            .de => "German",
+            .el => "Greek",
+            .he => "Hebrew",
+            .hi => "Hindi",
+            .hu => "Hungarian",
+            .id => "Indonesian",
+            .it => "Italian",
+            .ko => "Korean",
+            .no => "Norwegian",
+            .pl => "Polish",
+            .pt => "Portuguese",
+            .ro => "Romanian",
+            .ru => "Russian",
+            .sr => "Serbian",
+            .sk => "Slovak",
+            .sv => "Swedish",
+            .th => "Thai",
+            .tr => "Turkish",
+            .uk => "Ukrainian",
+            .vi => "Vietnamese",
+        };
+    }
+
+    pub fn shortDetail(self: AudioLanguagePref) []const u8 {
+        return switch (self) {
+            .original => "Native original track",
+            .device_default => "TV system language",
+            .en => "Prefer English dubs",
+            .ja => "Anime & Japanese cinema",
+            .es => "Prefer Spanish tracks",
+            .fr => "Prefer French tracks",
+            else => "Prefer dubbed or native tracks",
         };
     }
 
@@ -1893,28 +1975,30 @@ pub const AudioLanguagePref = enum {
             .ja => "Prefers Japanese audio tracks first, ideal for anime and Japanese cinema.",
             .es => "Prefers Spanish audio tracks when available.",
             .fr => "Prefers French audio tracks when available.",
+            else => "Prefers audio tracks and releases in your chosen language when available, falling back to English.",
         };
     }
 
     pub fn fromWire(s: []const u8) ?AudioLanguagePref {
-        if (std.mem.eql(u8, s, "original")) return .original;
-        if (std.mem.eql(u8, s, "device_default")) return .device_default;
-        if (std.mem.eql(u8, s, "en")) return .en;
-        if (std.mem.eql(u8, s, "ja")) return .ja;
-        if (std.mem.eql(u8, s, "es")) return .es;
-        if (std.mem.eql(u8, s, "fr")) return .fr;
+        for (ALL) |opt| {
+            if (std.mem.eql(u8, s, opt.wire())) return opt;
+        }
         return null;
     }
 
+    pub fn index(self: AudioLanguagePref) usize {
+        for (ALL, 0..) |opt, i| {
+            if (opt == self) return i;
+        }
+        return 0;
+    }
+
+    pub fn fromIndex(idx: usize) AudioLanguagePref {
+        return ALL[@min(idx, ALL.len - 1)];
+    }
+
     pub fn next(self: AudioLanguagePref) AudioLanguagePref {
-        return switch (self) {
-            .original => .device_default,
-            .device_default => .en,
-            .en => .ja,
-            .ja => .es,
-            .es => .fr,
-            .fr => .original,
-        };
+        return ALL[(self.index() + 1) % ALL.len];
     }
 };
 
@@ -2016,6 +2100,7 @@ pub const LightsOut = struct {
     /// Settings value: `Off`, `7:00 PM`, `10:45 PM`, `Midnight`, `12:15 AM`, `2:00 AM`.
     pub fn formatValue(self: LightsOut, buf: []u8) []const u8 {
         const m = self.mins orelse return "Off";
+        if (clock.use_24h) return clock.WallClock.formatTime24(@intCast(m / 60), @intCast(m % 60), buf);
         if (m == 0) return "Midnight";
         const p = clockParts(m);
         return std.fmt.bufPrint(buf, "{d}:{d:0>2} {s}", .{ p.h12, p.mm, if (p.pm) "PM" else "AM" }) catch "";
@@ -2024,6 +2109,7 @@ pub const LightsOut = struct {
     /// Lens label: `Ends Before 8 PM`, `Ends Before 10:30 PM`, `Ends Before Midnight`.
     pub fn formatLens(self: LightsOut, buf: []u8) []const u8 {
         const m = self.mins orelse return "Ends Before";
+        if (clock.use_24h) return std.fmt.bufPrint(buf, "Ends Before {d:0>2}:{d:0>2}", .{ (m / 60) % 24, m % 60 }) catch "Ends Before";
         if (m == 0) return "Ends Before Midnight";
         const p = clockParts(m);
         const ampm: []const u8 = if (p.pm) "PM" else "AM";
@@ -2034,6 +2120,7 @@ pub const LightsOut = struct {
     /// Empty-state words: `Nothing ends before 8 tonight`, `Nothing ends before midnight tonight`.
     pub fn formatEmpty(self: LightsOut, buf: []u8) []const u8 {
         const m = self.mins orelse return "Nothing fits tonight";
+        if (clock.use_24h) return std.fmt.bufPrint(buf, "Nothing ends before {d:0>2}:{d:0>2} tonight", .{ (m / 60) % 24, m % 60 }) catch "";
         if (m == 0) return "Nothing ends before midnight tonight";
         const p = clockParts(m);
         if (p.mm == 0) return std.fmt.bufPrint(buf, "Nothing ends before {d} tonight", .{p.h12}) catch "";
@@ -2197,15 +2284,73 @@ pub const SubtitleLanguagePref = enum {
     ja,
     es,
     fr,
+    ar,
+    bg,
+    zh,
+    hr,
+    cs,
+    da,
+    nl,
+    fi,
+    de,
+    el,
+    he,
+    hi,
+    hu,
+    id,
+    it,
+    ko,
+    no,
+    pl,
+    pt,
+    ro,
+    ru,
+    sr,
+    sk,
+    sv,
+    th,
+    tr,
+    uk,
+    vi,
+
+    pub const ALL = [_]SubtitleLanguagePref{
+        .device_default,
+        .en,
+        .ja,
+        .es,
+        .fr,
+        .ar,
+        .bg,
+        .zh,
+        .hr,
+        .cs,
+        .da,
+        .nl,
+        .fi,
+        .de,
+        .el,
+        .he,
+        .hi,
+        .hu,
+        .id,
+        .it,
+        .ko,
+        .no,
+        .pl,
+        .pt,
+        .ro,
+        .ru,
+        .sr,
+        .sk,
+        .sv,
+        .th,
+        .tr,
+        .uk,
+        .vi,
+    };
 
     pub fn wire(self: SubtitleLanguagePref) []const u8 {
-        return switch (self) {
-            .device_default => "device_default",
-            .en => "en",
-            .ja => "ja",
-            .es => "es",
-            .fr => "fr",
-        };
+        return @tagName(self);
     }
 
     pub fn label(self: SubtitleLanguagePref) []const u8 {
@@ -2215,26 +2360,57 @@ pub const SubtitleLanguagePref = enum {
             .ja => "Japanese",
             .es => "Spanish",
             .fr => "French",
+            .ar => "Arabic",
+            .bg => "Bulgarian",
+            .zh => "Chinese",
+            .hr => "Croatian",
+            .cs => "Czech",
+            .da => "Danish",
+            .nl => "Dutch",
+            .fi => "Finnish",
+            .de => "German",
+            .el => "Greek",
+            .he => "Hebrew",
+            .hi => "Hindi",
+            .hu => "Hungarian",
+            .id => "Indonesian",
+            .it => "Italian",
+            .ko => "Korean",
+            .no => "Norwegian",
+            .pl => "Polish",
+            .pt => "Portuguese",
+            .ro => "Romanian",
+            .ru => "Russian",
+            .sr => "Serbian",
+            .sk => "Slovak",
+            .sv => "Swedish",
+            .th => "Thai",
+            .tr => "Turkish",
+            .uk => "Ukrainian",
+            .vi => "Vietnamese",
         };
     }
 
     pub fn fromWire(s: []const u8) ?SubtitleLanguagePref {
-        if (std.mem.eql(u8, s, "device_default")) return .device_default;
-        if (std.mem.eql(u8, s, "en")) return .en;
-        if (std.mem.eql(u8, s, "ja")) return .ja;
-        if (std.mem.eql(u8, s, "es")) return .es;
-        if (std.mem.eql(u8, s, "fr")) return .fr;
+        for (ALL) |opt| {
+            if (std.mem.eql(u8, s, opt.wire())) return opt;
+        }
         return null;
     }
 
+    pub fn index(self: SubtitleLanguagePref) usize {
+        for (ALL, 0..) |opt, i| {
+            if (opt == self) return i;
+        }
+        return 0;
+    }
+
+    pub fn fromIndex(idx: usize) SubtitleLanguagePref {
+        return ALL[@min(idx, ALL.len - 1)];
+    }
+
     pub fn next(self: SubtitleLanguagePref) SubtitleLanguagePref {
-        return switch (self) {
-            .device_default => .en,
-            .en => .ja,
-            .ja => .es,
-            .es => .fr,
-            .fr => .device_default,
-        };
+        return ALL[(self.index() + 1) % ALL.len];
     }
 };
 
