@@ -16,5 +16,6 @@ Workspace {
         "velvet_native/stream",
         "velvet_native/killtests",
         "velvet_store",
+        "velvet_brain",
     ]
 }
