@@ -131,6 +131,8 @@ fn etag(name: &str) -> String {
 enum Engine {
     /// The bytes asked for.
     Film,
+    /// The film too, but `?stats=1` gets live numbers.
+    Stats,
     Redirect(String),
     /// A `206` for a span one byte further on.
     WrongSpan,
@@ -470,6 +472,14 @@ impl Shared {
             if token[3] != format!("v{}", self.version(name)) {
                 return reply(&mut socket, "403 Forbidden", &[], b"expired").await;
             }
+            if path.contains("stats=1")
+                && self.engine.lock().unwrap().get(name) == Some(&Engine::Stats)
+            {
+                let body = json!({"download_speed": 4200000, "active_peers": 12,
+                    "total_peers": 48, "seeders": 6, "buffered_bytes": 180500000});
+                let headers = [("Content-Type", "application/json".to_string())];
+                return reply(&mut socket, "200 OK", &headers, body.to_string().as_bytes()).await;
+            }
             return self
                 .serve_film(name, token.get(4).copied(), range, socket)
                 .await;
@@ -541,7 +551,7 @@ impl Shared {
             out
         };
         match mode {
-            Engine::Film => reply(&mut socket, partial, &headers, &body).await,
+            Engine::Film | Engine::Stats => reply(&mut socket, partial, &headers, &body).await,
             Engine::Redirect(location) => {
                 reply(&mut socket, "302 Found", &[("Location", location)], b"").await
             }
@@ -899,6 +909,23 @@ async fn a_play_and_twenty_seeks_ask_the_playback_link_once() {
     }
     let unknown = RelayId::from_hex("00000000000000000000000000000000").unwrap();
     assert!(host.lookup_relay(&unknown).is_none());
+}
+
+#[tokio::test]
+async fn a_source_that_answers_stats_with_its_film_is_asked_only_once() {
+    let (aio, host, _dir) = fake_aio_host().await;
+    let relay = play(&host, "film").await;
+    assert!(host.relay_stats(&relay).await.is_none());
+    assert!(host.relay_stats(&relay).await.is_none());
+    assert_eq!(aio.hits("stats=1"), 1);
+    assert_eq!(bytes(&host, &relay, 0, 9).await, film(0, 9), "still plays");
+
+    let (aio, host, _dir) = fake_aio_host().await;
+    aio.engine("film", Engine::Stats);
+    let relay = play(&host, "film").await;
+    for _ in 0..2 {
+        assert_eq!(host.relay_stats(&relay).await.unwrap().active_peers, 12);
+    }
 }
 
 /// The kind of a stream comes from its links. A link that serves the video

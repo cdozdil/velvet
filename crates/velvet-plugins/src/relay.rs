@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 use std::num::NonZeroU64;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -545,6 +545,8 @@ pub(crate) struct RelayEntry {
     state: Mutex<RelayState>,
     /// Opens and refreshes in progress: [`Activity`] guards alive.
     activity: AtomicUsize,
+    /// Set once the source answers a stats request with something else, like the film.
+    no_stats: AtomicBool,
 }
 
 /// What a refresh answers everyone who waited for it.
@@ -1027,6 +1029,7 @@ impl RelayRegistry {
                 start_charged: false,
             }),
             activity: AtomicUsize::new(0),
+            no_stats: AtomicBool::new(false),
         });
         self.entries.insert(id, entry.clone());
         Ok(entry)
@@ -1559,9 +1562,9 @@ impl Inner {
 
     /// See [`crate::PluginHost::relay_stats`].
     pub(crate) async fn relay_stats(&self, relay: &AddonRelay) -> Option<StreamStats> {
-        let entry = self
-            .playable_relay(&relay.id)
-            .filter(|entry| entry.matches_handle(relay))?;
+        let entry = self.playable_relay(&relay.id).filter(|entry| {
+            entry.matches_handle(relay) && !entry.no_stats.load(Ordering::Relaxed)
+        })?;
         let url = stats_url(&entry.state().target)?;
         let request = StreamRequest {
             url,
@@ -1575,12 +1578,21 @@ impl Inner {
                 .for_scope(entry.scope)
                 .open_stream(request)
                 .await
-                .ok()
-                .filter(|response| response.status == 200)?;
+                .ok()?;
+            let json = response.headers.iter().any(|(name, value)| {
+                name.eq_ignore_ascii_case("content-type") && value.contains("json")
+            });
+            // An addon without stats answers with the film itself, or a redirect to it. Asking
+            // again could count as another play; a server error may pass.
+            if !json && response.status < 500 {
+                entry.no_stats.store(true, Ordering::Relaxed);
+            }
+            if !json || response.status != 200 {
+                return None;
+            }
             let mut body = Vec::new();
             while let Some(chunk) = response.body.next().await {
                 body.extend_from_slice(&chunk.ok()?);
-                // An addon without stats answers with the film itself.
                 if body.len() > MAX_STATS_BYTES {
                     return None;
                 }
