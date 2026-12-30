@@ -1700,6 +1700,10 @@ fn entry_item(e: &ProviderEntry) -> Option<MediaItem> {
     item.premiered = e.date().map(str::to_string);
     item.overview = e.overview.clone().unwrap_or_default();
     item.rating = e.vote_average.filter(|v| *v > 0.0);
+    if anime {
+        // The fallback for an anime AniList does not list has to be TMDb's.
+        item.rating_source = item.rating.map(|_| velvet_proto::RatingSource::Tmdb);
+    }
     item.original_language = e.original_language.clone();
     item.poster_path = tmdb_image("w500", e.poster_path.as_deref());
     item.backdrop_path = tmdb_image("w1280", e.backdrop_path.as_deref());
@@ -2012,7 +2016,8 @@ async fn cached_similar(state: &BrainState, origin: SimilarOrigin) -> Option<(Si
         .await
         .ok()
         .flatten()?;
-    let set = serde_json::from_str::<SimilarSet>(&raw).ok()?;
+    let mut set = serde_json::from_str::<SimilarSet>(&raw).ok()?;
+    crate::series::proxy_cached_artwork(state, &mut set.items).await;
     let ttl = if set.partial {
         SIMILAR_PARTIAL_TTL_SECS
     } else {
@@ -2468,7 +2473,10 @@ mod tests {
         );
         assert_eq!(touched.len(), 5);
         assert_eq!(g.director().as_deref(), Some("Denis Villeneuve"));
-        assert_eq!(first_billed(g.credits.cast), ["Timothée Chalamet", "Zendaya"]);
+        assert_eq!(
+            first_billed(g.credits.cast),
+            ["Timothée Chalamet", "Zendaya"]
+        );
     }
 
     #[test]

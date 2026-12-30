@@ -181,6 +181,9 @@ class VelvetBrainClient(
 
         fun onRadar(json: String) {}
 
+        /** The Brain's Dolby Vision policy for this TV. `Override(null)` follows the hardware. */
+        fun onDolbyVisionPolicy(policy: DolbyVisionPolicy) {}
+
         fun onRemoteCommand(command: RemoteCommand)
 
         /** The socket just (re)connected, so the brain needs this TV's current state. */
@@ -286,6 +289,7 @@ class VelvetBrainClient(
     private var selectingProfile = false
     private var refreshAfterSelect = false
     private var audience: RemoteCommand.DeviceAudience? = null
+    private var lastDolbyVision: DolbyVisionPolicy? = null
     private var policy: ViewerPolicy? = null
     internal val pendingRoomPlay = PendingRoomPlay()
     private var radarRequest = 0L
@@ -387,6 +391,8 @@ class VelvetBrainClient(
         if (baseUrl.isNotEmpty() && baseUrl != brainUrl) {
             viewer = null
             resetProfiles = true
+            lastDolbyVision = null
+            listener.onDolbyVisionPolicy(DolbyVisionPolicy.Override(null))
         }
         baseUrl = brainUrl
         synchronized(trustLock) {
@@ -524,7 +530,13 @@ class VelvetBrainClient(
             return
         }
         controlPost("/api/v1/devices/register", profile.toJson(), token, publish = false) { result ->
-            result.onSuccess {
+            result.onSuccess { body ->
+                // HTTP /register may return a stale online base while a previous socket lingers on
+                // Brain (lib.rs short-circuit), so only turn Dolby Vision off here; device_list turns
+                // it on or clears an override once this TV's socket is registered (RegistrationWatch).
+                runCatching {
+                    JSONObject(body).let { DeviceProfiles.parseDolbyVisionPolicy(it, it, profile.deviceId) }
+                }.getOrNull()?.takeIf { it.turnsOff }?.let(::applyDolbyVision)
                 bearer = token
                 enrollment = null
                 revokeRepin()
@@ -1008,14 +1020,23 @@ class VelvetBrainClient(
      * 401 or 404 here never marks the Brain unreachable or surfaces an error.
      */
     fun fetchUpdateStatus(done: (String?) -> Unit) {
-        val url = BrainUrls.resolve(baseUrl, BrainUpdateCheck.PATH)
+        fetchCachedStatus(BrainUpdateCheck.PATH, null, done)
+    }
+
+    fun fetchServiceStatus(done: (String?) -> Unit) {
+        val scope = viewer ?: return done(null)
+        fetchCachedStatus("/api/v1/system/status", scope, done)
+    }
+
+    private fun fetchCachedStatus(path: String, scope: ViewerScope?, done: (String?) -> Unit) {
+        val url = BrainUrls.resolve(baseUrl, path)
         if (!verified || url == null) {
             main.post { done(null) }
             return
         }
         val request = Request.Builder().url(url).header("Cache-Control", "no-store")
         bearer?.let { request.header("Authorization", "Bearer $it") }
-        executeRequest(updateClient, request.build(), toBrain = false, parse = { it }) { done(it.getOrNull()) }
+        executeRequest(updateClient, request.build(), toBrain = false, scope = scope, parse = { it }) { done(it.getOrNull()) }
     }
 
     /** Re-registers the active profile on the verified Brain, carrying the enrolled TV bearer if any. */
@@ -1026,8 +1047,16 @@ class VelvetBrainClient(
         }
     }
 
-    /** Updates the active TV profile (e.g. Audio output change) and re-registers with Brain immediately. */
+    private fun applyDolbyVision(policy: DolbyVisionPolicy) {
+        if (lastDolbyVision == policy) return
+        lastDolbyVision = policy
+        listener.onDolbyVisionPolicy(policy)
+    }
+
+    /** Updates the active TV profile (audio route or display change) and re-registers with Brain immediately. */
     fun updateProfile(next: VelvetDeviceProfile) {
+        // The same effective policy means something else against a new base, so report it again.
+        if (next.supportsDolbyVision != profile.supportsDolbyVision) lastDolbyVision = null
         profile = next
         if (!running) return
         registerDevice()
@@ -1134,7 +1163,7 @@ class VelvetBrainClient(
         val request = Request.Builder().url(url).apply {
             if (token != null) header("Authorization", "Bearer $token")
         }.build()
-        executeRequest(api, request, toBrain = false, parse = ::JSONObject, done = onResult)
+        executeRequest(api, request, toBrain = false, scope = viewer, parse = ::JSONObject, done = onResult)
     }
 
     /** `FeedPageResponse`. The brain fans out to plugins, so these get the patient client. */
@@ -1175,8 +1204,15 @@ class VelvetBrainClient(
         tmdbId: Long,
         prefetch: Boolean = false,
         onResult: (Result<ParsedPayload>) -> Unit,
+    ): Call? = fetchSeries(tmdbId.toString(), prefetch, onResult)
+
+    /** [showId] is a TMDb id, or the `tt…` of a show no TMDb id is known for. */
+    fun fetchSeries(
+        showId: String,
+        prefetch: Boolean = false,
+        onResult: (Result<ParsedPayload>) -> Unit,
     ): Call? {
-        val url = apiUrl("series", tmdbId.toString())
+        val url = apiUrl("series", showId)
         if (url == null) {
             onResult(Result.failure(IOException("Bad brain URL")))
             return null
@@ -1194,8 +1230,11 @@ class VelvetBrainClient(
     }
 
     /** `SeasonEpisodesResponse`. */
-    fun fetchSeason(tmdbId: Long, season: Int, onResult: (Result<ParsedPayload>) -> Unit) {
-        val url = apiUrl("series", tmdbId.toString(), "season", season.toString())
+    fun fetchSeason(tmdbId: Long, season: Int, onResult: (Result<ParsedPayload>) -> Unit) =
+        fetchSeason(tmdbId.toString(), season, onResult)
+
+    fun fetchSeason(showId: String, season: Int, onResult: (Result<ParsedPayload>) -> Unit) {
+        val url = apiUrl("series", showId, "season", season.toString())
             ?: return onResult(Result.failure(IOException("Bad brain URL")))
         execute(
             slow,
@@ -1604,6 +1643,34 @@ class VelvetBrainClient(
     fun fetchStreamStats(playbackId: String, done: (Result<JSONObject>) -> Unit) {
         val url = apiUrl("streams", playbackId, "stats") ?: return done(Result.failure(IOException("Bad brain URL")))
         execute(api, Request.Builder().url(url).build(), parse = ::JSONObject, done = done)
+    }
+
+    /** The playing file's own subtitles for a soundtrack. Like every timing call, it never moves this client's reachability. */
+    internal fun subtitleInventory(id: String, audio: Int?, done: (Result<JSONObject>) -> Unit) {
+        if (!verified) return done(Result.failure(IOException("Waiting for Brain verification")))
+        val url = apiUrl("streams", id, "tracks")?.newBuilder()?.apply {
+            if (audio != null) addQueryParameter("audio_index", audio.toString())
+        }?.build() ?: return done(Result.failure(IOException("Invalid playback")))
+        val request = Request.Builder().url(url).apply {
+            bearer?.let { header("Authorization", "Bearer $it") }
+        }.build()
+        executeRequest(api, request, toBrain = false, scope = viewer, parse = ::JSONObject, done = done)
+    }
+
+    internal fun timedCaptions(path: String, variant: String, from: Long, companion: Boolean, done: (Result<SpeechCaptions>) -> Unit) {
+        // Only a path of this Brain's: an absolute URL would take the bearer elsewhere.
+        if (!verified || !path.startsWith("/api/v1/") || !SubtitleSync.isValidSyncId(variant)) {
+            return done(Result.failure(IOException("Invalid subtitle lease")))
+        }
+        val url = BrainUrls.resolve(baseUrl, path)?.toHttpUrlOrNull()?.newBuilder()?.apply {
+            addQueryParameter("v", variant)
+            addQueryParameter("from", (from / 1000.0).toString())
+            if (companion) addQueryParameter("companion", "auto")
+        }?.build() ?: return done(Result.failure(IOException("Invalid subtitle path")))
+        val req = Request.Builder().url(url).apply {
+            bearer?.let { header("Authorization", "Bearer $it") }
+        }.build()
+        executeRequest(api, req, toBrain = false, scope = viewer, parse = SpeechCaptions::parse, done = done)
     }
 
     fun fetchTrailer(ref: MediaRef, done: (Result<JSONObject>) -> Unit) {
@@ -2060,6 +2127,7 @@ class VelvetBrainClient(
                 // Reader-thread only. Adjacent device_list and Play frames can both arrive
                 // before the main thread has even started the authoritative roster read.
                 private var announced: RemoteCommand.DeviceAudience? = null
+                private val registration = RegistrationWatch()
 
                 private fun onMain(webSocket: WebSocket, block: () -> Unit) {
                     main.post { if (expected == epoch && socket === webSocket) block() }
@@ -2079,6 +2147,10 @@ class VelvetBrainClient(
 
                 // Parsed on OkHttp's reader thread; only the dispatch hops to main.
                 override fun onMessage(webSocket: WebSocket, text: String) {
+                    RemoteCommand.parseRegisteredRoomRev(text, profile.deviceId)?.let(registration::acknowledge)
+                    RemoteCommand.parseOwnDeviceRow(text, profile.deviceId)
+                        ?.let(registration::dolbyVisionFrom)
+                        ?.let { dolbyVision -> onMain(webSocket) { applyDolbyVision(dolbyVision) } }
                     val receivedFor = viewer
                     val command = RemoteCommand.parse(text, profile.deviceId) ?: return
                     if (command is RemoteCommand.DeviceAudience) announced = command

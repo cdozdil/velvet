@@ -52,9 +52,7 @@ APPROVED_LICENSES = {
 }
 
 # Crates that specify `license-file` instead of an SPDX string, audited manually.
-AUDITED_LICENSE_FILES = {
-    ("cfg_block", "LICENSE"): "Apache-2.0",
-}
+AUDITED_LICENSE_FILES: dict[tuple[str, str], str] = {}
 
 # Android dependencies from releaseRuntimeClasspath and coreLibraryDesugaring
 # (excluding test-only JUnit / Robolectric / MockWebServer). Versions keyed to build.gradle.kts
@@ -96,6 +94,34 @@ ANDROID_RUNTIME_DEPS = [
     ("org.jetbrains.kotlin:kotlin-stdlib-jdk8", "1.9.10", "Apache-2.0", "JetBrains s.r.o."),
     ("org.jetbrains:annotations", "13.0", "Apache-2.0", "JetBrains s.r.o."),
 ]
+
+# Shared by `rusqlite` and `libsqlite3-sys`, which come from one repository.
+RUSQLITE_COPYRIGHT = "Copyright (c) 2014 The rusqlite developers"
+# Verbatim, so that `--check` needs no Cargo registry. Generating compares it to the crates.
+RUSQLITE_LICENSE = f"""{RUSQLITE_COPYRIGHT}
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE."""
+RUSQLITE_NOTICE = f"""#### `rusqlite` and `libsqlite3-sys` (`MIT`)
+
+```text
+{RUSQLITE_LICENSE}
+```"""
 
 REQUIRED_LICENSE_MARKERS = [
     ("Apache License, Version 2.0", "Apache License\n                           Version 2.0, January 2004"),
@@ -389,6 +415,10 @@ def generate_section() -> str:
     for name, ver, lic, repo in rows:
         lines.append(f"| `{name}` | `{ver}` | `{lic}` | {repo} |")
 
+    for crate in ("rusqlite", "libsqlite3-sys"):
+        if _read_crate_file(pkg_dirs, crate, "LICENSE") != RUSQLITE_LICENSE:
+            raise AssertionError(f"The LICENSE of {crate} is no longer RUSQLITE_LICENSE; update its notice")
+
     # Crate-specific NOTICE and custom license attributions.
     lines.extend(
         [
@@ -407,11 +437,14 @@ def generate_section() -> str:
             _read_crate_file(pkg_dirs, "ring", "LICENSE-BoringSSL"),
             "```",
             "",
-            "#### `cfg_block` (`LICENSE` — Apache-2.0)",
+            "#### SQLite 3 Amalgamation (Public Domain, bundled via `libsqlite3-sys`)",
             "",
             "```text",
-            _read_crate_file(pkg_dirs, "cfg_block", "LICENSE"),
+            "The author disclaims copyright to the SQLite source code. In place of a legal notice,",
+            "SQLite is dedicated to the public domain (https://www.sqlite.org/copyright.html).",
             "```",
+            "",
+            RUSQLITE_NOTICE,
         ]
     )
     for heading, _crate, txt in special_notices:
@@ -502,6 +535,15 @@ def check_notices() -> None:
     for label, marker in REQUIRED_LICENSE_MARKERS:
         if marker not in block:
             raise AssertionError(f"docs/legal/THIRD_PARTY_NOTICES.md missing full text for {label}")
+
+    # The copyright line is counted on its own: a second, truncated notice also has it.
+    for label, needle in (("complete notice", RUSQLITE_NOTICE), ("copyright line", RUSQLITE_COPYRIGHT)):
+        if (count := text.count(needle)) != 1 or needle not in block:
+            raise AssertionError(
+                f"docs/legal/THIRD_PARTY_NOTICES.md must have the {label} of rusqlite / libsqlite3-sys "
+                f"exactly once in the generated section, found {count}. "
+                "Run: python3 scripts/update-third-party-notices.py"
+            )
 
     print(
         f"  [ok] Third-party notices parity: {len(lock_pkgs)} Rust crates, "

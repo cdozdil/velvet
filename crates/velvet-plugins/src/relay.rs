@@ -1395,7 +1395,6 @@ impl Inner {
             "addon serves this stream itself; relay ready"
         };
         tracing::info!(
-            addon = %addon.id,
             total_bytes = entry.total.get(),
             kind = ?entry.kind,
             via = ?served.via,
@@ -1671,7 +1670,7 @@ impl Inner {
             }
             limits.record_failed_start(addon_base, title, error, retry_after, Instant::now());
         }
-        tracing::info!(addon = %addon_id, reason = %error, "addon relay would not start; counted against its title");
+        tracing::info!(reason = %error, "addon relay would not start; counted against its title");
     }
 
     /// Open `span` of a relayed file for `purpose`, answered by `deadline`
@@ -1765,11 +1764,8 @@ impl Inner {
                     // resolve of the title.
                     self.charge_relay(&active);
                     match &active.source {
-                        RelaySource::Addon { addon_id, .. } => {
-                            tracing::warn!(
-                                addon = %addon_id,
-                                "the file behind an addon relay changed; relay ended"
-                            );
+                        RelaySource::Addon { .. } => {
+                            tracing::warn!("the file behind an addon relay changed; relay ended");
                         }
                         RelaySource::Debrid { provider, .. } => {
                             tracing::warn!(
@@ -2052,10 +2048,10 @@ async fn refresh_flight(inner: Arc<Inner>, mut flight: Flight) {
     };
     match answer {
         Ok(()) => {
-            tracing::info!(addon = %flight.active.source.source_id(), "addon relay target refreshed")
+            tracing::info!("addon relay target refreshed")
         }
         Err(error) => {
-            tracing::info!(addon = %flight.active.source.source_id(), reason = %error, "addon relay target did not refresh")
+            tracing::info!(reason = %error, "addon relay target did not refresh")
         }
     }
     flight.land(answer);

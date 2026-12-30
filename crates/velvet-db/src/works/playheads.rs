@@ -14,13 +14,13 @@
 //! * The legacy `watch_progress` row (and its receipt projection) is written one way from an
 //!   accepted receipt, inside the same `BEGIN IMMEDIATE` transaction.
 
+use crate::sqlite::{Connection, Value as TursoValue};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Duration, Utc};
-use turso::{Connection, Value as TursoValue};
 use velvet_proto::WatchProgress;
 
 use super::super::{
-    VelvetDb, canonical_history_key, nullable_text, parse_timestamp, read,
+    DbCache, VelvetDb, canonical_history_key, nullable_text, parse_timestamp, read,
     viewer::{self, GuestMarker, GuestScope, LegacyPlay},
     works, write as write_lock,
 };
@@ -372,7 +372,7 @@ fn opt_int(value: Option<i64>) -> TursoValue {
     value.map_or(TursoValue::Null, TursoValue::Integer)
 }
 
-fn col_opt_i64(row: &turso::Row, idx: usize) -> Result<Option<i64>> {
+fn col_opt_i64(row: &crate::sqlite::Row, idx: usize) -> Result<Option<i64>> {
     Ok(match row.get_value(idx)? {
         TursoValue::Integer(i) => Some(i),
         TursoValue::Real(f) => Some(f as i64),
@@ -380,7 +380,7 @@ fn col_opt_i64(row: &turso::Row, idx: usize) -> Result<Option<i64>> {
     })
 }
 
-fn col_opt_f64(row: &turso::Row, idx: usize) -> Result<Option<f64>> {
+fn col_opt_f64(row: &crate::sqlite::Row, idx: usize) -> Result<Option<f64>> {
     Ok(match row.get_value(idx)? {
         TursoValue::Real(f) => Some(f),
         TursoValue::Integer(i) => Some(i as f64),
@@ -388,7 +388,7 @@ fn col_opt_f64(row: &turso::Row, idx: usize) -> Result<Option<f64>> {
     })
 }
 
-fn decode(row: &turso::Row) -> Result<Playhead> {
+fn decode(row: &crate::sqlite::Row) -> Result<Playhead> {
     let opt_ts = |idx: usize| -> Result<Option<DateTime<Utc>>> {
         Ok(nullable_text(row.get_value(idx)?).map(|raw| parse_timestamp(&raw)))
     };
@@ -414,7 +414,32 @@ fn decode(row: &turso::Row) -> Result<Playhead> {
     })
 }
 
-async fn select_by_key(conn: &Connection, key: &PlayheadKey) -> Result<Option<Playhead>> {
+/// The lease of a unit under whichever key of its title it is stored: a play
+/// that began under an IMDb id keeps its row, fence and undo when the TMDb id
+/// becomes known. Leases taken under both before that: the newest counts.
+pub(crate) async fn select_by_key(
+    conn: &Connection,
+    cache: &DbCache,
+    key: &PlayheadKey,
+) -> Result<Option<Playhead>> {
+    let mut newest: Option<Playhead> = None;
+    for title_key in cache.title_keys(&key.title_key) {
+        let stored = PlayheadKey {
+            title_key,
+            ..key.clone()
+        };
+        if let Some(found) = select_stored(conn, &stored).await?
+            && newest
+                .as_ref()
+                .is_none_or(|old| found.acquired_at > old.acquired_at)
+        {
+            newest = Some(found);
+        }
+    }
+    Ok(newest)
+}
+
+async fn select_stored(conn: &Connection, key: &PlayheadKey) -> Result<Option<Playhead>> {
     let mut rows = conn
         .prepare_cached(&format!(
             "SELECT {PLAYHEAD_COLS} FROM playheads WHERE viewer_id = ?1 AND title_key = ?2 \
@@ -543,10 +568,26 @@ struct LegacyClaim {
 /// handoff. The title-free Guest and deletion markers have neither owner.
 async fn legacy_claims(
     conn: &Connection,
+    cache: &DbCache,
     unit: &PlayheadKey,
     device: Option<&str>,
     peer: Option<&str>,
 ) -> Result<Vec<LegacyClaim>> {
+    let mut claims = Vec::new();
+    for title_key in cache.title_keys(&unit.title_key) {
+        stored_claims(conn, &title_key, unit, device, peer, &mut claims).await?;
+    }
+    Ok(claims)
+}
+
+async fn stored_claims(
+    conn: &Connection,
+    title_key: &str,
+    unit: &PlayheadKey,
+    device: Option<&str>,
+    peer: Option<&str>,
+    claims: &mut Vec<LegacyClaim>,
+) -> Result<()> {
     let mut rows = conn
         .prepare_cached(
             "SELECT viewer_id, owner_device, owner_peer, playback_id, 0 FROM playheads
@@ -559,14 +600,13 @@ async fn legacy_claims(
         )
         .await?
         .query((
-            unit.title_key.as_str(),
+            title_key,
             unit.season_num,
             unit.unit_num,
             opt_text(device),
             opt_text(peer),
         ))
         .await?;
-    let mut claims = Vec::new();
     while let Some(row) = rows.next().await? {
         claims.push(LegacyClaim {
             viewer: row.get(0)?,
@@ -576,11 +616,12 @@ async fn legacy_claims(
             retired: row.get::<i64>(4)? != 0,
         });
     }
-    Ok(claims)
+    Ok(())
 }
 
 async fn legacy_play(
     conn: &Connection,
+    cache: &DbCache,
     unit: &PlayheadKey,
     writer: &LeaseOwner,
 ) -> Result<LegacyPlay> {
@@ -588,7 +629,7 @@ async fn legacy_play(
     // anonymous writer may use a peer to identify a potential lease.
     let device = writer.device.as_deref();
     let peer = writer.peer.as_deref().filter(|_| device.is_none());
-    let claims = legacy_claims(conn, unit, device, peer).await?;
+    let claims = legacy_claims(conn, cache, unit, device, peer).await?;
     let current = claims.iter().find(|c| !c.retired);
     let Some(first) = current.or_else(|| claims.first()) else {
         return Ok(LegacyPlay::Unknown);
@@ -758,19 +799,34 @@ async fn write_row(conn: &Connection, p: &Playhead) -> Result<()> {
     Ok(())
 }
 
-/// Acquire `key` for `owner` under `playback_id`, inside an open transaction. `playing` is
-/// the play the screen says it is still on, when it said.
+/// A play that asks for its unit's lease.
+struct Claim<'a> {
+    owner: &'a LeaseOwner,
+    playback_id: &'a str,
+    position_secs: Option<f64>,
+    /// The play the screen says it is still on, when it said.
+    playing: Option<&'a str>,
+}
+
+/// Acquire `key` for `claim`, inside an open transaction.
 async fn acquire_conn(
     conn: &Connection,
+    cache: &DbCache,
     key: &PlayheadKey,
-    owner: &LeaseOwner,
-    playback_id: &str,
-    position_secs: Option<f64>,
-    playing: Option<&str>,
+    claim: Claim<'_>,
     now: DateTime<Utc>,
 ) -> Result<Acquired> {
+    let Claim {
+        owner,
+        playback_id,
+        position_secs,
+        playing,
+    } = claim;
     viewer::writable(conn, &key.viewer_id).await?;
-    let previous = select_by_key(conn, key).await?;
+    let previous = select_by_key(conn, cache, key).await?;
+    // One row per unit: a lease already stored under another key of the title
+    // passes that key on.
+    let key = previous.as_ref().map_or(key, |old| &old.key);
     if let Some(old) = &previous
         && old.playback_id == playback_id
     {
@@ -858,17 +914,21 @@ impl VelvetDb {
         playback_id: &str,
         position_secs: Option<f64>,
     ) -> Result<Acquired> {
+        self.know_title(&key.title_key).await?;
         let conn = self.lock_write_conn().await?;
         conn.execute("BEGIN IMMEDIATE", ())
             .await
             .context("failed to begin playhead transaction")?;
         let result = acquire_conn(
             &conn,
+            &self.cache,
             key,
-            owner,
-            playback_id,
-            position_secs,
-            None,
+            Claim {
+                owner,
+                playback_id,
+                position_secs,
+                playing: None,
+            },
             Utc::now(),
         )
         .await;
@@ -896,13 +956,14 @@ impl VelvetDb {
         position_secs: Option<f64>,
         expect: Option<&LeaseExpectation>,
     ) -> Result<Option<Acquired>> {
+        self.know_title(&key.title_key).await?;
         let conn = self.lock_write_conn().await?;
         conn.execute("BEGIN IMMEDIATE", ())
             .await
             .context("failed to begin playhead transaction")?;
         let result: Result<Option<Acquired>> = async {
             if let Some(expect) = expect {
-                let current = select_by_key(&conn, key).await?;
+                let current = select_by_key(&conn, &self.cache, key).await?;
                 let ours = current
                     .as_ref()
                     .is_some_and(|c| c.playback_id == playback_id);
@@ -916,11 +977,14 @@ impl VelvetDb {
             }
             acquire_conn(
                 &conn,
+                &self.cache,
                 key,
-                owner,
-                playback_id,
-                position_secs,
-                expect.and_then(|e| e.playing.as_deref()),
+                Claim {
+                    owner,
+                    playback_id,
+                    position_secs,
+                    playing: expect.and_then(|e| e.playing.as_deref()),
+                },
                 Utc::now(),
             )
             .await
@@ -1030,21 +1094,24 @@ impl VelvetDb {
         let Some(retired) = select_retired(&conn, playback_id).await? else {
             return Ok(RetiredPlay::No);
         };
-        Ok(match select_by_key(&conn, &retired.key).await? {
-            Some(current) if current.awaits_switch_from(playback_id, writer) => {
-                if current.switch_lapsed(now) && retired.key.viewer_id == viewer_id {
-                    RetiredPlay::Reclaimable
-                } else {
-                    RetiredPlay::Switching
+        Ok(
+            match select_by_key(&conn, &self.cache, &retired.key).await? {
+                Some(current) if current.awaits_switch_from(playback_id, writer) => {
+                    if current.switch_lapsed(now) && retired.key.viewer_id == viewer_id {
+                        RetiredPlay::Reclaimable
+                    } else {
+                        RetiredPlay::Switching
+                    }
                 }
-            }
-            _ => RetiredPlay::Superseded,
-        })
+                _ => RetiredPlay::Superseded,
+            },
+        )
     }
 
     pub async fn playhead(&self, key: &PlayheadKey) -> Result<Option<Playhead>> {
+        self.know_title(&key.title_key).await?;
         let conn = self.lock_conn().await?;
-        select_by_key(&conn, key).await
+        select_by_key(&conn, &self.cache, key).await
     }
 
     pub async fn playhead_by_playback(&self, playback_id: &str) -> Result<Option<Playhead>> {
@@ -1056,7 +1123,7 @@ impl VelvetDb {
     /// scope. Fenced progress repeats the check under the writer gate.
     pub async fn legacy_play(&self, unit: &PlayheadKey, writer: &LeaseOwner) -> Result<LegacyPlay> {
         let conn = self.lock_conn().await?;
-        legacy_play(&conn, unit, writer).await
+        legacy_play(&conn, &self.cache, unit, writer).await
     }
 
     /// For late playback outcomes without a live lease. A deleted viewer
@@ -1098,14 +1165,20 @@ impl VelvetDb {
                 retire_guest_id(conn, id).await?;
                 return self.guard_guest_unit_conn(conn, brain, tv, key, peer).await;
             }
-            if select_by_key(conn, key).await?.is_some() {
+            if select_by_key(conn, &self.cache, key).await?.is_some() {
                 // Another screen can still own this unit. Keep the rejected
                 // claim so an idle update or restart cannot turn this UUID
                 // or its anonymous final report into another viewer's play.
                 viewer::writable(conn, &key.viewer_id).await?;
                 return retire_claim(conn, key, owner, id, None, Utc::now()).await;
             }
-            acquire_conn(conn, key, owner, id, None, None, Utc::now()).await?;
+            let claim = Claim {
+                owner,
+                playback_id: id,
+                position_secs: None,
+                playing: None,
+            };
+            acquire_conn(conn, &self.cache, key, claim, Utc::now()).await?;
             Ok(())
         })
         .await
@@ -1235,7 +1308,7 @@ impl VelvetDb {
         // Include displaced plays: a Catch can still be undone. A shared
         // peer can mute an anonymous recovery but never another TV's ID.
         let peer = lan_peer.map(|ip| ip.to_string());
-        for claim in legacy_claims(conn, unit, Some(tv), peer.as_deref()).await? {
+        for claim in legacy_claims(conn, &self.cache, unit, Some(tv), peer.as_deref()).await? {
             if claim.device.as_deref() == Some(tv) {
                 markers.push(GuestMarker::muted_device_play(brain, &claim.playback_id));
             }
@@ -1276,6 +1349,7 @@ impl VelvetDb {
     }
 
     async fn apply_viewer_progress(&self, write: FencedProgress) -> Result<FenceOutcome> {
+        self.know_title(&write.progress.media_id).await?;
         let conn = self.lock_write_conn().await?;
         viewer::writable(&conn, &write.viewer_id).await?;
         conn.execute("BEGIN IMMEDIATE", ())
@@ -1307,8 +1381,8 @@ impl VelvetDb {
         write: &FencedProgress,
         bridge: &mut works::LegacyBridge,
     ) -> Result<(FenceOutcome, Option<WatchProgress>)> {
-        let key = PlayheadKey::of_progress(&write.viewer_id, &write.progress);
-        let current = select_by_key(conn, &key).await?;
+        let key = self.unit_key(&PlayheadKey::of_progress(&write.viewer_id, &write.progress));
+        let current = select_by_key(conn, &self.cache, &key).await?;
         let writer = &write.writer;
         let same_writer = |p: &Playhead| {
             p.owner()
@@ -1327,7 +1401,10 @@ impl VelvetDb {
             }
             // The lookup before viewer selection is only a snapshot. A
             // replay, handoff or second viewer can intervene before BEGIN.
-            match (legacy_play(conn, &key, writer).await?, recovered_id) {
+            match (
+                legacy_play(conn, &self.cache, &key, writer).await?,
+                recovered_id,
+            ) {
                 (LegacyPlay::Unknown, None) => {}
                 (LegacyPlay::Current { playback_id, .. }, Some(id))
                     if playback_id == *id
@@ -1413,11 +1490,14 @@ impl VelvetDb {
                 }
                 let acquired = acquire_conn(
                     conn,
+                    &self.cache,
                     &key,
-                    writer,
-                    playback_id,
-                    Some(write.progress.position_secs),
-                    None,
+                    Claim {
+                        owner: writer,
+                        playback_id,
+                        position_secs: Some(write.progress.position_secs),
+                        playing: None,
+                    },
                     write.received_at,
                 )
                 .await?;
@@ -1454,7 +1534,8 @@ impl VelvetDb {
             // even when an import under another spelling had a future clock.
             let stored = {
                 let map = read(&self.cache.progress);
-                crate::title_spellings(&progress.media_id)
+                self.cache
+                    .spellings(&progress.media_id)
                     .iter()
                     .filter_map(|id| map.get(id))
                     .flatten()
@@ -1471,10 +1552,10 @@ impl VelvetDb {
             }
             progress.last_played = at;
         }
-        let title_key = canonical_history_key(&progress.media_id);
-        let tombstoned = read(&self.cache.tombstones)
-            .get(&title_key)
-            .is_some_and(|&cleared| progress.last_played <= cleared);
+        let tombstoned = self
+            .cache
+            .tombstone(&progress.media_id)
+            .is_some_and(|cleared| progress.last_played <= cleared);
         let mut changed = 0;
         let mut stored = None;
         if !tombstoned && (timed || works::predicts_change(&self.cache, &progress)) {
@@ -1515,7 +1596,7 @@ impl VelvetDb {
 /// The selected viewer's fenced receipts, read inside the batch's own write transaction: a
 /// history import never overwrites a unit whose fenced receipt is newer than it.
 pub(crate) struct ReceiptFence {
-    /// Keyed by the canonical history key, so the legacy `series:` / `anime:` / `tv:`
+    /// Keyed by the title key, so the legacy `series:` / `anime:` / `tv:` (and IMDb)
     /// spellings of one show all meet the same receipt.
     receipts: std::collections::HashMap<(String, i64, i64), DateTime<Utc>>,
     now: DateTime<Utc>,
@@ -1523,7 +1604,7 @@ pub(crate) struct ReceiptFence {
 
 impl ReceiptFence {
     /// Scan on the connection that holds the write transaction (no TOCTOU window).
-    pub(crate) async fn scan(conn: &Connection) -> Result<Self> {
+    pub(crate) async fn scan(conn: &Connection, cache: &DbCache) -> Result<Self> {
         let mut receipts = std::collections::HashMap::new();
         let mut rows = conn
             .query(
@@ -1535,7 +1616,7 @@ impl ReceiptFence {
             .context("failed to scan fenced receipts")?;
         while let Some(row) = rows.next().await? {
             let title: String = row.get(0)?;
-            let key = (canonical_history_key(&title), row.get(1)?, row.get(2)?);
+            let key = (cache.title_key(&title), row.get(1)?, row.get(2)?);
             let at = parse_timestamp(&row.get::<String>(3)?);
             receipts
                 .entry(key)
@@ -1551,11 +1632,15 @@ impl ReceiptFence {
 
     /// May this history row land? Only when it is newer than the fenced receipt for its
     /// unit (a future device clock counts as now).
-    pub(crate) fn admits(&self, item: &WatchProgress) -> bool {
+    pub(crate) fn admits(&self, item: &WatchProgress, cache: &DbCache) -> bool {
         let key = PlayheadKey::of_progress(&viewer::current(), item);
         let played = item.last_played.min(self.now);
         self.receipts
-            .get(&(key.title_key, key.season_num, key.unit_num))
+            .get(&(
+                cache.title_key(&key.title_key),
+                key.season_num,
+                key.unit_num,
+            ))
             .is_none_or(|receipt| *receipt < played)
     }
 }

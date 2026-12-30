@@ -106,7 +106,7 @@ fn map_aiomanager_error(err: AioManagerError) -> ApiError {
     }
 }
 
-async fn preview_aiomanager(
+pub(super) async fn preview_aiomanager(
     State(state): State<Arc<BrainState>>,
     payload: Result<Json<SetupAioManagerPreviewRequest>, JsonRejection>,
 ) -> Result<Json<SetupAioManagerPreviewResponse>, ApiError> {
@@ -175,7 +175,7 @@ async fn preview_aiomanager(
     Ok(Json(response))
 }
 
-async fn import_aiomanager(
+pub(super) async fn import_aiomanager(
     State(state): State<Arc<BrainState>>,
     payload: Result<Json<SetupAioManagerImportRequest>, JsonRejection>,
 ) -> Result<Json<SetupAioManagerImportResponse>, ApiError> {
@@ -238,11 +238,7 @@ async fn import_aiomanager(
     let mut to_process: Vec<LeasedCandidate> = Vec::new();
     for cand in leased {
         if let Some(existing_id) = cand.imported_addon_id {
-            let addon = state
-                .plugins
-                .custom_addons()
-                .into_iter()
-                .find(|a| a.id == existing_id);
+            let addon = super::admin::addon_with_catalogs(&state, &existing_id).await;
             pre_results.push(AioManagerImportItemResult {
                 key: cand.key,
                 name: cand.name,
@@ -306,6 +302,7 @@ async fn import_aiomanager(
         let _lease = lease_guard;
         let mut results = pre_results;
         let mut ready_specs: Vec<(BatchAddonSpec, bool)> = Vec::new();
+        let mut probed_manifests = std::collections::HashMap::new();
 
         if validate && !to_process.is_empty() {
             let probed = stream::iter(to_process.into_iter().map(|cand| {
@@ -326,6 +323,8 @@ async fn import_aiomanager(
             for (key, name, url, outcome) in probed {
                 match outcome {
                     Ok(probe) => {
+                        let has_streams = probe.has_streams;
+                        probed_manifests.insert(key, (url.clone(), probe));
                         // Keep the scrubbed preview label (never let an
                         // untrusted manifest restore a reflected API key or
                         // rename what the user approved), and trust only the
@@ -339,7 +338,7 @@ async fn import_aiomanager(
                                 playback_links: false,
                                 timeout_ms: None,
                             },
-                            probe.has_streams,
+                            has_streams,
                         ));
                     }
                     Err(err) => {
@@ -432,7 +431,14 @@ async fn import_aiomanager(
             .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "could not save addons"))?
             .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "could not save addons"))?;
 
-            let current_addons = state_for_op.plugins.custom_addons();
+            for outcome in &batch_outcomes {
+                if let BatchAddonOutcome::Imported { key, id } = outcome
+                    && let Some((url, probe)) = probed_manifests.get(key)
+                {
+                    state_for_op.plugins.seed_addon_manifest(id, url, probe);
+                }
+            }
+            let current_addons = state_for_op.plugins.custom_addons_with_catalogs().await;
             for outcome in batch_outcomes {
                 match outcome {
                     BatchAddonOutcome::Imported { key, id } => {
@@ -524,7 +530,7 @@ async fn import_aiomanager(
             failed_count,
             persisted: persist,
             results,
-            addons: state_for_op.plugins.custom_addons(),
+            addons: state_for_op.plugins.custom_addons_with_catalogs().await,
         }))
     })
     .await
@@ -767,7 +773,8 @@ mod tests {
         }
         assert_eq!(preview.source_origin, "https://manager.example.com");
         assert_eq!(preview.items.len(), 5);
-        assert!(!preview.items[0].importable); // Cinemeta catalog-only
+        assert!(preview.items[0].importable); // Cinemeta catalog-only is supported
+        assert!(preview.items[0].has_catalogs);
         assert!(preview.items[1].importable); // AIOStreams (name scrubbed to origin host)
         assert_eq!(preview.items[1].name, "aio.example.com");
         assert!(preview.items[2].importable); // OpenSubtitles Pro
@@ -890,6 +897,7 @@ mod tests {
                     name: Some("AIO".into()),
                     timeout_ms: None,
                     create_only: true,
+                    catalogs: None,
                 },
                 true,
             )

@@ -23,7 +23,7 @@ error format.
 | Binary | `~/.local/bin/velvet-brain` (+ `velvet` symlink) | `/usr/local/bin/velvet-brain` (+ `velvet`) |
 | Config | `~/.config/velvet/velvet.toml` | `./config/velvet.toml` → `/config/velvet.toml` |
 | Secrets | `~/.config/velvet/secrets.toml` (`0600`) | `./config/secrets.toml` → `/config/secrets.toml` (`0600`) |
-| Data (Turso DB, artwork cache) | `~/.local/share/velvet/data` | `./data` → `/data` |
+| Data (SQLite 3 DB, artwork cache) | `~/.local/share/velvet/data` | `./data` → `/data` |
 | Local admin token | `<data_dir>/admin.token` (`0600`, new on every start) | `/data/admin.token` (`0600`) |
 | MCP HTTP token | `<data_dir>/mcp.token` (`0600`, optional, for `mcp --http`) | `/data/mcp.token` (`0600`) |
 | First-run setup link | `<data_dir>/first-run-setup.url` (`0600`, until setup completes) | `/data/first-run-setup.url` |
@@ -43,16 +43,35 @@ Release assets (stable names, so `releases/latest/download/<asset>` always works
 | `velvet-plugins.tar.gz` | The three core catalog and metadata components on their own |
 | `velvet-tv.apk` | Android TV / Fire TV client, `armeabi-v7a` + `arm64-v8a` |
 | `velvet-webos.ipk` | LG webOS TV client |
+| `velvet-tizen-unsigned.wgt` | Samsung Tizen TV client (beta). Unsigned: it installs only after the owner signs it for their TV |
 | `THIRD_PARTY_NOTICES.md` | Third-party attributions and licenses |
 | `SHA256SUMS.txt` | Checksums for every asset above |
 
 Each Unix tarball contains `velvet-brain`, a `velvet` symlink, `plugins/*.component.wasm`,
 `velvet.example.toml`, `README.md`, `LICENSE` (AGPL-3.0-only), `LICENSE-MIT` (`velvet-proto` + `wit/`),
-`THIRD_PARTY_NOTICES.md`, `GOOSE-LICENSE`, `VERSION`, and its own `SHA256SUMS.txt`. The Windows zip
+`THIRD_PARTY_NOTICES.md`, `VERSION`, and its own `SHA256SUMS.txt`. The Windows zip
 contains `velvet-brain.exe`, `velvet-brainw.exe`, and the same plugins and notices (with no symlink).
 
 Container image: `ghcr.io/getvelvet/velvet-brain:<version>` / `:latest`, `linux/amd64` + `linux/arm64`.
 Build arguments, volumes, and environment are documented at the top of the [`Dockerfile`](../Dockerfile).
+
+### Manual setup & optional provider plugins
+
+If you prefer manual steps over the interactive `velvet-brain setup` wizard:
+
+```bash
+cfg=~/.config/velvet/velvet.toml                                          # default on Windows: %APPDATA%\Velvet\velvet.toml
+velvet-brain init --config "$cfg"                                         # scaffolds velvet.toml + private secrets.toml
+velvet-brain config set brain.plugins_dir "$HOME/.local/share/velvet/plugins" --config "$cfg"
+velvet-brain config set brain.data_dir "$HOME/.local/share/velvet/data" --config "$cfg"
+velvet-brain service install --config "$cfg"                              # systemd on Linux, launchd on macOS, Task Scheduler on Windows
+```
+
+To add the optional MIT-licensed Wasm scraper and debrid plugins from [`getvelvet/provider-pack`](https://github.com/getvelvet/provider-pack) after setup:
+
+```bash
+velvet-brain plugin install https://github.com/getvelvet/provider-pack/releases/latest/download/velvet-provider-pack.tar.gz
+```
 
 ---
 
@@ -356,7 +375,7 @@ user. For Docker, that's `docker compose exec velvet velvet addon …`.
 - `--allow-p2p-engine` opts into the addon's own torrent engine. Only the host can grant this,
   and it makes the addon read-only over HTTP. For Usenet, leave it off and keep the torrent
   engine disabled on the AIOStreams server. See the [setup guide](for-users/AIOSTREAMS.md).
-- `import aiomanager` pulls a one-time snapshot from an AIOManager Hydra endpoint (`GET /hydra/addons`), skips catalog/meta-only and duplicate entries, validates manifests concurrently (unless `--no-validate`), and saves compatible stream/subtitle addons atomically in one `secrets.toml` write without storing the AIOManager API key. The API key is read only from stdin (hidden prompt on a TTY, never argv). `--dry-run` prints the display-safe preview without modifying `secrets.toml`. With `--allow-private-network`, public addons still save without the LAN flag so they stay editable from the phone remote; only addons that target plain `http` or private hosts are marked host-managed.
+- `import aiomanager` pulls a one-time snapshot from an AIOManager Hydra endpoint (`GET /hydra/addons`), skips meta-only, catalog-only and duplicate entries (add a catalog-only addon with `addon add`), validates manifests concurrently (unless `--no-validate`), and saves compatible stream/subtitle addons atomically in one `secrets.toml` write without storing the AIOManager API key. The API key is read only from stdin (hidden prompt on a TTY, never argv). `--dry-run` prints the display-safe preview without modifying `secrets.toml`. With `--allow-private-network`, public addons still save without the LAN flag so they stay editable from the phone remote; only addons that target plain `http` or private hosts are marked host-managed.
 - `remove` deletes the addon's entry from `secrets.toml`.
 
 After writing the file, the CLI asks the running local brain to reload (`POST /api/v1/admin/reload`).
@@ -477,6 +496,12 @@ ignore launch-intent extras (`am start … --es brain_url`); those work only on 
 
 ```text
 bash scripts/sideload-webos.sh --ipk velvet-webos.ipk --tv <tv-ip> [--key PATH]
+```
+
+**Samsung Tizen TV (Beta, 2020 and newer).** The TV accepts only packages signed with a Samsung certificate that lists its own device ID, so the user has to create one first in Samsung's Certificate Manager; an agent cannot do that step for them. With the certificate profile, Developer Mode, and the release asset `velvet-tizen-unsigned.wgt` in place, run this from a Velvet checkout ([full guide](../client-tv/tizen/README.md)):
+
+```text
+bash scripts/sideload-tizen.sh --wgt velvet-tizen-unsigned.wgt --profile <certificate-profile> --tv <tv-ip>
 ```
 
 ### `import`
@@ -746,7 +771,7 @@ Without a valid credential these return `401`. Every route except `/api/v1/setup
 | `/api/v1/setup/auth/{provider}/start` | `POST` | Agent sends `{}` or `{ client_id }` → `DeviceAuthStartResponse` |
 | `/api/v1/setup/auth/{provider}/poll` | `POST` | `DeviceAuthPollRequest { session_id }` → `DeviceAuthPollResponse { status, retry_after_secs }` |
 | `/api/v1/setup/addons` | `GET` | → `SetupAddonsResponse { builtin_scrapers, max_addons, addons: AddonInfo[] }` |
-| `/api/v1/setup/addons` | `POST` | `SetupAddonUpdateRequest { id?, name?, url?, timeout_ms?, clear, validate, persist }` → `SetupAddonUpdateResponse { id, addon, removed, persisted, validated?, warning? }` |
+| `/api/v1/setup/addons` | `POST` | `SetupAddonUpdateRequest { id?, name?, url?, timeout_ms?, catalogs?, clear, validate, persist }` → `SetupAddonUpdateResponse { id, addon, removed, persisted, validated?, warning? }` |
 | `/api/v1/setup/addons/validate` | `POST` | `SetupAddonValidateRequest { id }` or `{ url }` → `SetupAddonValidateResponse { id?, valid, status, problem?, manifest_name?, sample_streams?, sample_torrents?, warning? }` |
 | `/api/v1/setup/addons/aiomanager/preview` | `POST` | `SetupAioManagerPreviewRequest { url, api_key }` → `SetupAioManagerPreviewResponse { import_id, expires_in_secs, source_origin, total_remote, truncated, configured_addons, max_addons, remaining_slots, items }` |
 | `/api/v1/setup/addons/aiomanager/import` | `POST` | `SetupAioManagerImportRequest { import_id, keys, validate?, persist? }` → `SetupAioManagerImportResponse { imported_count, skipped_count, failed_count, persisted, results, addons }` |
@@ -787,18 +812,23 @@ user asked to remove don't involve the URL.
   "timeout_ms": 5000,
   "playback_links": true,              // optional hint for setup readiness
   "status": "unchecked",               // same values as slots[].status
-  "problem": "…"                       // optional; fixed text, never the URL
+  "problem": "…",                      // optional; fixed text, never the URL
+  "catalogs": [                        // optional; catalog shelves and whether Lists shows them
+    { "key": "movie:top", "name": "Top", "section": "movies", "enabled": true }
+  ]
 }
 ```
 
 `POST /api/v1/setup/addons`:
 
-- **Create or update:** `{ "name"?, "id"?, "url"?, "timeout_ms"?, "validate"?: true, "persist"?: true }`.
+- **Create or update:** `{ "name"?, "id"?, "url"?, "timeout_ms"?, "catalogs"?, "validate"?: true, "persist"?: true }`.
   With an explicit `id`, that addon is updated (or created); `url` is optional for an existing id and
   the stored URL is kept. Without `id`, the request only ever creates: the id is a slug of `name` (or
   of the manifest's name), suffixed `-2`, `-3`, … when taken or reserved, so adding a second
   "AIOStreams" never replaces the first one's URL. A URL sent over HTTP is always public scope (https,
   public host). LAN addons are set up on the brain host only.
+- **Pick catalogs:** `{ "id": "aiostreams", "catalogs": ["movie:top"], "validate": false }` replaces the shelves shown
+  under Lists; `[]` shows none. Without `catalogs` the pick is kept, unless `url` changes to another addon.
 - **Remove:** `{ "id": "aiostreams", "clear": true }`.
 - `persist: false` keeps the change in memory (until the next restart or reload) instead of writing
   `secrets.toml`.
@@ -813,7 +843,7 @@ user asked to remove don't involve the URL.
   `secrets.toml` are clamped instead).
 
 `POST /api/v1/setup/addons/validate` takes `{ "id" }` for a configured addon or `{ "url" }` for a
-candidate. A manifest must advertise `stream` or `subtitles`. Only a stream addon gets a sample
+candidate. A manifest must advertise `stream`, `subtitles` or `catalog`. Only a stream addon gets a sample
 search. `sample_streams` is the result count. `sample_torrents` and `sample_links` count torrent
 hashes and usable video links. Optional counts explain other results, including `sample_nzb_only`,
 `sample_login`, `sample_base_url_mismatch`, `sample_no_size` and `sample_unreachable`. Surface
@@ -893,7 +923,7 @@ require `SetupToken` scope (admin token, minted setup token, or enrolled Remote 
   `io::Error` strings, filenames, entry counts, or canonical paths.
 - `POST /api/v1/setup/local-libraries`, `PATCH /api/v1/setup/local-libraries/{id}`, and
   `DELETE /api/v1/setup/local-libraries/{id}` mutate `[[local_libraries]]` atomically in `velvet.toml`
-  (preserving comments via `toml_edit`, file-locked, private atomic write-temp-rename), update Turso in
+  (preserving comments via `toml_edit`, file-locked, private atomic write-temp-rename), update SQLite in
   one transaction (rolling back `velvet.toml` on DB failure), hot-reload the live Brain snapshot, and
   rotate per-library playback leases so disabling/repointing/removing immediately revokes active tickets
   and streams.

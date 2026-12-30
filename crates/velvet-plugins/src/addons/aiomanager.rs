@@ -237,6 +237,7 @@ pub struct HydraAddon {
     pub enabled: bool,
     pub has_streams: bool,
     pub has_subtitles: bool,
+    pub has_catalogs: bool,
 }
 
 impl std::fmt::Debug for HydraAddon {
@@ -246,6 +247,7 @@ impl std::fmt::Debug for HydraAddon {
             .field("enabled", &self.enabled)
             .field("has_streams", &self.has_streams)
             .field("has_subtitles", &self.has_subtitles)
+            .field("has_catalogs", &self.has_catalogs)
             .finish_non_exhaustive()
     }
 }
@@ -545,12 +547,14 @@ impl<'de> Deserialize<'de> for MaybeHydraAddon {
                 }
                 let has_streams = resources.as_ref().is_some_and(|r| r.stream.is_some());
                 let has_subtitles = resources.as_ref().is_some_and(|r| r.subtitles.is_some());
+                let has_catalogs = resources.as_ref().is_some_and(|r| r.catalog.is_some());
                 Ok(Some(HydraAddon {
                     transport_url: transport_url.unwrap_or_default(),
                     name,
                     enabled,
                     has_streams,
                     has_subtitles,
+                    has_catalogs,
                 }))
             }
         }
@@ -854,8 +858,10 @@ mod tests {
         assert_eq!(decoded.total_remote, 509);
         assert!(decoded.truncated);
         assert!(decoded.addons[0].has_streams && decoded.addons[0].has_subtitles);
+        assert!(!decoded.addons[0].has_catalogs);
         assert!(decoded.addons[0].enabled);
         assert!(!decoded.addons[1].has_streams && !decoded.addons[1].has_subtitles);
+        assert!(decoded.addons[1].has_catalogs);
         assert!(decoded.addons[1].enabled); // omitted enabled defaults to true
         assert!(!decoded.addons[2].enabled);
         assert!(!decoded.addons[3].enabled); // wrong type fails closed to disabled

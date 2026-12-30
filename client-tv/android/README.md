@@ -270,7 +270,7 @@ All three calls get the brain's response unchanged.
 
 | Call | JSON | When |
 | --- | --- | --- |
-| `nativeSetDiscoveryJson` | `DiscoveryCatalog` | On connect, retried on the next live Home if that failed. Switching brains sends `{"categories":[]}` first |
+| `nativeSetDiscoveryJson` | `DiscoveryCatalog` | On connect, retried on the next live Home if that failed, and up to three times 2.5 s apart while the Brain reports `addon_catalogs_warming`. Switching brains sends `{"categories":[]}` first |
 | `nativeSetFeedJson(json, append)` | `FeedPageResponse` | Answers `load_feed`, echoing its `append` |
 | `nativeSetSeriesJson` | `SeriesDetailResponse` or `SeasonEpisodesResponse` | Answers `load_series` or `load_season` |
 | `nativeSetPlaybackQueueJson` | Active episodic queue JSON (`{"active":false}` when idle/stopped) | Tracks active show/season/episode, Bottom Episode Tray season list, credits Up Next target, and `ended` slate handoff |
@@ -303,7 +303,7 @@ The required set works as specified, with these details:
 
 - `play_media` and `fetch_streams` accept optional `season` and `episode`. Without them, a series resumes its saved episode or starts at S1 E1. Once a series or season has loaded, each of its episodes resumes from its own progress.
 - `play_media` with `"start_from_beginning": true` starts at 0, including auto-fallbacks and a pick from the source picker that opens when nothing can auto-play.
-- `load_feed` takes `feed`, `page` (default 1) and `append` (default false). `load_series` takes `tmdb_id` and an optional `media_id`. `load_season` takes `tmdb_id` and `season` (0 is the specials).
+- `load_feed` takes `feed`, `page` (default 1) and `append` (default false). `load_series` takes `tmdb_id` and an optional `media_id`. `load_season` takes `tmdb_id` and `season` (0 is the specials). For a `series:tt…` card both take `imdb_id` instead of `tmdb_id`, and `load_series` then needs `media_id`; the answer names the TMDb ID to go on with, if there is one.
 - `seek.secs` is an **absolute** position. Send `"relative": true` for a skip. A negative value is always treated as relative.
 - `play_trailer` takes `url` (a stream, or a `/api/v1/trailer/...` endpoint) or `media_id`. An optional `muted` wins; otherwise it's muted unless the Trailer key was pressed in the last 4 s.
 - `play_trailer` also takes `rect`, `[x, y, w, h]` in 1920×1080 coordinates. The video is letterboxed and centred in that box, without subtitles. A missing or invalid `rect` means fullscreen. `stop_trailer`, `play_media`, and the trailer ending or failing all restore fullscreen.

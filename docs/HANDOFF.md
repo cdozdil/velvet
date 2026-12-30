@@ -25,7 +25,8 @@ which `playback_id`.
   its session id. `now_playing.playback_id` therefore names the exact source a phone can catch.
 - **Acquiring the lease** happens on every play, and on a catch at the phone's first frame. The
   `epoch` only goes up when the owner changes. Each change of hands sends `playhead_moved` with
-  `media_id`, `season`, `episode`, `position_secs`, `owner_name`, `playback_id`, `epoch`,
+  `media_id` (as the displaced TV spells it, when the title goes by an IMDb and a TMDb id),
+  `season`, `episode`, `position_secs`, `owner_name`, `playback_id`, `epoch`,
   `prev_playback_id` (the lease it replaced), `viewer_id` and, when the owner is a TV,
   `owner_device`. The household's playhead goes to every screen. A named viewer's never reaches
   the household's TVs: it goes only to the TVs whose lease it was or is now, and only while they

@@ -28,7 +28,10 @@ use velvet_proto::{
 use super::archive::PLUGIN_SUFFIX;
 use super::stdin_secret;
 use super::{BrainClient, Output, local_url};
-use crate::addon_import::{index_existing_addons, plan_aiomanager_preview, unique_addon_id_with};
+use crate::addon_import::{
+    PlannedPreview, auto_selectable, catalog_only, index_existing_addons, plan_aiomanager_preview,
+    unique_addon_id_with,
+};
 use crate::config::{self, BrainConfig, CliOptions};
 use crate::plugin_install::component_files;
 
@@ -213,7 +216,7 @@ pub(super) async fn add(cli: &CliOptions, options: AddOptions) -> Result<Output>
             warnings.extend(sample.unplayable_warning());
         }
     }
-    let addon = AddonSecret {
+    let mut addon = AddonSecret {
         url: url.expose_secret().to_owned(),
         name: options
             .name
@@ -229,6 +232,12 @@ pub(super) async fn add(cli: &CliOptions, options: AddOptions) -> Result<Output>
     {
         let _lock = config::lock_for_update(&config.secrets_path)?;
         let mut secrets = config::read_secrets_file(&config.secrets_path)?;
+        // The same addon keeps the catalog shelves picked for it.
+        addon.catalogs = secrets
+            .addons
+            .get(&options.id)
+            .filter(|saved| saved.has_url(&addon.url))
+            .and_then(|saved| saved.catalogs.clone());
         config::set_addon(&mut secrets, &options.id, addon.clone());
         config::write_secrets_atomic(&config.secrets_path, &secrets)?;
     }
@@ -311,7 +320,7 @@ fn skip_reason_label(reason: AioManagerImportSkipReason) -> &'static str {
     match reason {
         AioManagerImportSkipReason::Disabled => "disabled in AIOManager",
         AioManagerImportSkipReason::UnsupportedResources => {
-            "catalog/meta only (no streams or subtitles)"
+            "unsupported resources (no streams, subtitles, or catalogs)"
         }
         AioManagerImportSkipReason::InvalidUrl => "invalid addon URL",
         AioManagerImportSkipReason::PrivateNetworkRequired => {
@@ -320,6 +329,29 @@ fn skip_reason_label(reason: AioManagerImportSkipReason) -> &'static str {
         AioManagerImportSkipReason::DuplicateInSource => "duplicate URL in AIOManager",
         AioManagerImportSkipReason::AlreadyConfigured => "already configured in Velvet",
     }
+}
+
+/// The addons an import takes, and those left over once Velvet's addon slots
+/// are full. Stream addons go first. This is the setup page's default pick
+/// (`default_selected`), plus disabled entries with `--include-disabled`, so
+/// catalog-only addons and look-alikes of an existing one are never added
+/// without being asked for.
+fn select_for_import(
+    planned: &PlannedPreview,
+    include_disabled: bool,
+) -> (HashSet<u32>, HashSet<u32>) {
+    let eligible = |streams: bool| {
+        planned
+            .candidates
+            .iter()
+            .filter(move |c| {
+                c.item.has_streams == streams && auto_selectable(&c.item, include_disabled)
+            })
+            .map(|c| c.key)
+    };
+    let mut keys = eligible(true).chain(eligible(false));
+    let selected = keys.by_ref().take(planned.remaining_slots).collect();
+    (selected, keys.collect())
 }
 
 pub(super) async fn import_aiomanager(cli: &CliOptions, options: ImportOptions) -> Result<Output> {
@@ -384,33 +416,20 @@ pub(super) async fn import_aiomanager(cli: &CliOptions, options: ImportOptions) 
         scope,
     );
 
-    // Select eligible candidates in stream-first order up to `remaining_slots`,
-    // skipping same-origin `similar_existing_id` entries by default so re-running
-    // import does not silently stack duplicate configs beside an existing entry.
-    let mut eligible_keys: Vec<u32> = Vec::new();
-    for want_streams in [true, false] {
-        for cand in &planned.candidates {
-            if cand.item.importable
-                && (cand.item.enabled || options.include_disabled)
-                && cand.item.similar_existing_id.is_none()
-                && cand.item.has_streams == want_streams
-            {
-                eligible_keys.push(cand.key);
-            }
-        }
-    }
-    let selected_key_set: HashSet<u32> = eligible_keys
-        .iter()
-        .take(planned.remaining_slots)
-        .copied()
-        .collect();
-    let overflow_key_set: HashSet<u32> = eligible_keys
-        .iter()
-        .skip(planned.remaining_slots)
-        .copied()
-        .collect();
+    let (selected_key_set, overflow_key_set) =
+        select_for_import(&planned, options.include_disabled);
 
     for cand in &planned.candidates {
+        if cand.item.importable
+            && catalog_only(&cand.item)
+            && cand.item.similar_existing_id.is_none()
+            && (cand.item.enabled || options.include_disabled)
+        {
+            warnings.push(format!(
+                "Skipped {} (catalogs only); add it from the setup page, or with `velvet-brain addon add`, if you want its shelves.",
+                cand.item.name
+            ));
+        }
         if let Some(sim_id) = &cand.item.similar_existing_id
             && cand.item.importable
             && (cand.item.enabled || options.include_disabled)
@@ -444,6 +463,8 @@ pub(super) async fn import_aiomanager(cli: &CliOptions, options: ImportOptions) 
                 format!("skip (exceeds {MAX_ADDONS}-addon limit)")
             } else if let Some(sim_id) = &item.similar_existing_id {
                 format!("skip (same host as existing \"{sim_id}\")")
+            } else if item.importable && catalog_only(item) {
+                "skip (catalogs only; add it explicitly)".to_owned()
             } else if let Some(reason) = item.skip_reason {
                 format!("skip ({})", skip_reason_label(reason))
             } else {
@@ -806,6 +827,81 @@ mod tests {
         assert_eq!(checked_timeout("5000").unwrap(), 5000);
         assert!(checked_timeout("10").is_err());
         assert!(checked_timeout("x").is_err());
+    }
+
+    /// Without an explicit pick the CLI imports exactly what the setup page
+    /// pre-selects, so a catalog-only addon is never added on its own.
+    #[test]
+    fn import_takes_the_default_selection_and_leaves_catalog_only_addons_out() {
+        let addon =
+            |name: &str, enabled, streams, subtitles, catalogs| velvet_plugins::HydraAddon {
+                transport_url: format!("https://{name}.example.com/cfg/manifest.json"),
+                name: Some(name.into()),
+                enabled,
+                has_streams: streams,
+                has_subtitles: subtitles,
+                has_catalogs: catalogs,
+            };
+        let collection = velvet_plugins::HydraCollection {
+            addons: vec![
+                addon("cinemeta", true, false, false, true),
+                addon("subs", true, false, true, true),
+                addon("streams", true, true, false, true),
+                addon("off", false, true, false, false),
+                addon("off-catalogs", false, false, false, true),
+            ],
+            total_remote: 5,
+            truncated: false,
+        };
+        let mut planned = plan_aiomanager_preview(
+            &collection,
+            &Default::default(),
+            &HashSet::new(),
+            true,
+            NetworkScope::Public,
+        );
+        let names = |planned: &PlannedPreview, keys: &HashSet<u32>| {
+            let mut names: Vec<String> = planned
+                .candidates
+                .iter()
+                .filter(|c| keys.contains(&c.key))
+                .map(|c| c.url.as_ref().unwrap().origin())
+                .collect();
+            names.sort();
+            names
+        };
+        let (selected, overflow) = select_for_import(&planned, false);
+        let preselected: HashSet<u32> = planned
+            .candidates
+            .iter()
+            .filter(|c| c.item.default_selected)
+            .map(|c| c.key)
+            .collect();
+        assert_eq!(selected, preselected);
+        assert_eq!(
+            names(&planned, &selected),
+            ["https://streams.example.com", "https://subs.example.com"]
+        );
+        assert!(overflow.is_empty());
+        assert!(planned.candidates[0].item.importable, "still offered");
+
+        // --include-disabled adds disabled entries, not catalog-only ones.
+        let (selected, _) = select_for_import(&planned, true);
+        assert_eq!(
+            names(&planned, &selected),
+            [
+                "https://off.example.com",
+                "https://streams.example.com",
+                "https://subs.example.com"
+            ]
+        );
+
+        // Streams first when slots run out; the rest is reported, and a
+        // catalog-only addon is not part of that either.
+        planned.remaining_slots = 1;
+        let (selected, overflow) = select_for_import(&planned, false);
+        assert_eq!(names(&planned, &selected), ["https://streams.example.com"]);
+        assert_eq!(names(&planned, &overflow), ["https://subs.example.com"]);
     }
 
     #[test]

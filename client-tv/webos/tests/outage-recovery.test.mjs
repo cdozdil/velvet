@@ -5,13 +5,14 @@ import path from "node:path";
 import vm from "node:vm";
 
 const WEBOS_DIR = path.resolve(import.meta.dirname, "..");
+const SHELL_DIR = path.resolve(import.meta.dirname, "../../web-shell");
 
 function loadScript(ctx, rel) {
-  const full = path.join(WEBOS_DIR, rel);
+  const full = path.join(rel === "js/platform.js" ? WEBOS_DIR : SHELL_DIR, rel);
   vm.runInContext(fs.readFileSync(full, "utf8"), ctx, { filename: full });
 }
 
-test("luna.js splits lanUp from internetUp so ISP outages do not mark LAN offline", () => {
+test("platform.js splits lanUp from internetUp so ISP outages do not mark LAN offline", () => {
   let cb = null;
   const ctx = vm.createContext({
     console,
@@ -23,10 +24,10 @@ test("luna.js splits lanUp from internetUp so ISP outages do not mark LAN offlin
     },
   });
   ctx.window = ctx;
-  loadScript(ctx, "js/luna.js");
+  loadScript(ctx, "js/platform.js");
 
   const events = [];
-  ctx.VelvetLuna.subscribeNetwork((ev) => events.push(ev));
+  ctx.VelvetPlatform.subscribeNetwork((ev) => events.push(ev));
   assert.equal(typeof cb, "function");
 
   // LAN Wi-Fi connected, ISP internet down:
@@ -136,7 +137,7 @@ test("player.js ignores stalled while advancing and defers code 4 error classifi
 });
 
 test("app.js outage recovery resumes after automaticGen clears, honors 10m cap Play, and drops stale health races", async () => {
-  const ABI = (await import("../js/abi_layout.js")).default;
+  const ABI = (await import("../../web-shell/js/abi_layout.js")).default;
   const flush = () => new Promise((r) => setImmediate(r));
   let fakeNow = 1_000_000;
   function makeShell() {
@@ -153,11 +154,12 @@ test("app.js outage recovery resumes after automaticGen clears, honors 10m cap P
       requestAnimationFrame: () => 1,
       document: { getElementById: () => null },
     });
+    loadScript(context, "js/platform.js");
     loadScript(context, "js/brain.js");
     loadScript(context, "js/player.js");
     loadScript(context, "js/source-rollback.js");
     context.module = { exports: {} };
-    const src = fs.readFileSync(path.join(WEBOS_DIR, "js/app.js"), "utf8").replace(
+    const src = fs.readFileSync(path.join(SHELL_DIR, "js/app.js"), "utf8").replace(
       "module.exports = {",
       `applyFrameBlock = applySnapshots = function () {};
        module.exports = { state, handleWsEvent, diagnoseAndHandlePlaybackError, runRecoveryCheck, playOrReclaim, pauseRecoveryHold,`,

@@ -175,12 +175,22 @@ sealed interface EngineCommand {
     data class LoadFeed(val feed: String, val page: Int, val append: Boolean) : EngineCommand
     data class LoadSeries(val tmdbId: Long, val mediaId: String?) : EngineCommand
     data class LoadSeason(val tmdbId: Long, val season: Int) : EngineCommand
+
+    /** The same for a show an addon lists by IMDb id only; the Brain finds out which show it is. */
+    data class LoadImdbSeries(val imdbId: String, val mediaId: String) : EngineCommand
+    data class LoadImdbSeason(val imdbId: String, val season: Int) : EngineCommand
     /**
      * Work-native detail (AniList Franchise Spine). [fallbackTmdbId] is set for legacy
      * `anime:<tmdb>` cards: the shell loads the legacy TMDb series view only when the Brain
      * answers 404 (no AniList match, or the `anilist` plugin is disabled).
      */
-    data class LoadWork(val mediaId: String, val workId: Long?, val fallbackTmdbId: Long? = null) : EngineCommand
+    data class LoadWork(
+        val mediaId: String,
+        val workId: Long?,
+        val fallbackTmdbId: Long? = null,
+        /** Like [fallbackTmdbId], for `anime:tt…` cards. */
+        val fallbackImdbId: String? = null,
+    ) : EngineCommand
     data class LoadWorkSeason(val mediaId: String, val season: Int) : EngineCommand
     data object PlaybackToggle : EngineCommand
     data object PlaybackPlay : EngineCommand
@@ -283,6 +293,7 @@ sealed interface EngineCommand {
 
     /** Settings › Remote & Brain › Brain address: open the manual address dialog. */
     data object EditBrainUrl : EngineCommand
+    data object FetchServiceStatus : EngineCommand
     data object RefreshHome : EngineCommand
     data object ClearCache : EngineCommand
     data object ResetSettings : EngineCommand
@@ -528,19 +539,33 @@ sealed interface EngineCommand {
                 "load_feed" -> o.str("feed")?.let {
                     LoadFeed(it, (o.intOrNull("page") ?: 1).coerceAtLeast(1), o.optBoolean("append", false))
                 }
-                "load_series" -> o.longOrNull("tmdb_id")?.takeIf { it > 0 }?.let {
-                    LoadSeries(it, o.str("media_id"))
+                "load_series" -> {
+                    val tmdbId = o.longOrNull("tmdb_id")?.takeIf { it > 0 }
+                    val imdbId = o.str("imdb_id")?.takeIf(MediaIds::isImdbId)
+                    val mediaId = o.str("media_id")
+                    when {
+                        tmdbId != null -> LoadSeries(tmdbId, mediaId)
+                        imdbId != null && mediaId != null -> LoadImdbSeries(imdbId, mediaId)
+                        else -> null
+                    }
                 }
                 "load_season" -> {
                     val tmdbId = o.longOrNull("tmdb_id")?.takeIf { it > 0 }
-                    // Season 0 is the specials.
-                    if (tmdbId == null || season == null || season < 0) null else LoadSeason(tmdbId, season)
+                    val imdbId = o.str("imdb_id")?.takeIf(MediaIds::isImdbId)
+                    when {
+                        // Season 0 is the specials.
+                        season == null || season < 0 -> null
+                        tmdbId != null -> LoadSeason(tmdbId, season)
+                        imdbId != null -> LoadImdbSeason(imdbId, season)
+                        else -> null
+                    }
                 }
                 "load_work" -> o.str("media_id")?.let {
                     LoadWork(
                         it,
                         o.longOrNull("work_id")?.takeIf { w -> w > 0L },
                         o.longOrNull("tmdb_id")?.takeIf { t -> t > 0L },
+                        o.str("imdb_id")?.takeIf(MediaIds::isImdbId),
                     )
                 }
                 "load_work_season" -> {
@@ -638,6 +663,7 @@ sealed interface EngineCommand {
                 )
                 "reconnect_brain" -> ReconnectBrain
                 "edit_brain_url" -> EditBrainUrl
+                "fetch_service_status" -> FetchServiceStatus
                 "refresh_home" -> RefreshHome
                 "clear_cache" -> ClearCache
                 "reset_settings" -> ResetSettings
@@ -726,6 +752,52 @@ enum class PlaybackAction(val wire: String) {
 
     companion object {
         fun fromWire(value: String?): PlaybackAction? = entries.firstOrNull { it.wire == value }
+    }
+}
+
+/** What a Brain says about Dolby Vision on this TV. */
+sealed interface DolbyVisionPolicy {
+    /** Turns Dolby Vision off, so it is safe to apply even from a row that may be stale. */
+    val turnsOff: Boolean
+
+    /** The explicit override, or null when the Brain has none. */
+    data class Override(val value: Boolean?) : DolbyVisionPolicy {
+        override val turnsOff get() = value == false
+    }
+
+    /** Older Brains send only the effective value, which may just echo what this TV registered. */
+    data class Effective(val supported: Boolean) : DolbyVisionPolicy {
+        override val turnsOff get() = !supported
+    }
+}
+
+/** What a `device_list` frame says about this TV; the defaults mean it is not listed. */
+data class OwnDeviceRow(
+    val dolbyVision: DolbyVisionPolicy? = null,
+    val roomRev: Long = 0L,
+)
+
+/**
+ * Decides which `device_list` rows may set this TV's Dolby Vision policy on one socket.
+ *
+ * Brain answers this socket's own `register_device` with `device_registered`, carrying the
+ * `room_rev` the registration created, before any list built from it. Until then a row can still be
+ * a lingering previous socket's profile, and a list built earlier can be delivered even later.
+ */
+internal class RegistrationWatch {
+    private var registeredRoomRev: Long? = null
+
+    /** Feeds a `device_registered` revision; a repeated registration moves the floor up. */
+    fun acknowledge(roomRev: Long) {
+        registeredRoomRev = roomRev
+    }
+
+    /** The Dolby Vision policy to apply from [row], or null to keep the current one. */
+    fun dolbyVisionFrom(row: OwnDeviceRow): DolbyVisionPolicy? {
+        val policy = row.dolbyVision ?: return null
+        // Not registered yet: the row may turn Dolby Vision off, but not on or back to the default.
+        val floor = registeredRoomRev ?: return policy.takeIf { it.turnsOff }
+        return policy.takeIf { row.roomRev >= floor }
     }
 }
 
@@ -831,6 +903,30 @@ sealed interface RemoteCommand {
     data class BrainConnectivity(val wanOnline: Boolean) : RemoteCommand
 
     companion object {
+        /**
+         * This TV's row in a `device_list` frame, or null for any other frame. Completely
+         * independent of [DeviceAudience] viewer state.
+         */
+        fun parseOwnDeviceRow(json: String, deviceId: String): OwnDeviceRow? {
+            val o = parseObject(json) ?: return null
+            if (o.str("type") != "device_list") return null
+            val device = o.optJSONArray("devices")?.objects()?.firstOrNull { it.str("device_id") == deviceId }
+                ?: return OwnDeviceRow()
+            return OwnDeviceRow(
+                dolbyVision = DeviceProfiles.parseDolbyVisionPolicy(
+                    device, device.optJSONObject("profile"), deviceId,
+                ),
+                roomRev = device.optLong("room_rev", 0L),
+            )
+        }
+
+        /** The `room_rev` of a `device_registered` frame for [deviceId], or null for any other frame. */
+        fun parseRegisteredRoomRev(json: String, deviceId: String): Long? {
+            val o = parseObject(json) ?: return null
+            if (o.str("type") != "device_registered" || o.str("device_id") != deviceId) return null
+            return o.optLong("room_rev", 0L).takeIf { it > 0L }
+        }
+
         /** Returns null for other devices' commands and for events a TV only ever sends. */
         fun parse(json: String, deviceId: String): RemoteCommand? {
             val o = parseObject(json) ?: return null
@@ -1170,6 +1266,13 @@ object EpisodeRatings {
 
 object MediaIds {
     private val SERIES_PREFIXES = listOf("series:", "anime:", "tv:")
+    private val IMDB_ID = Regex("tt[0-9]{1,12}")
+
+    fun isImdbId(id: String): Boolean = IMDB_ID.matches(id)
+
+    /** The `tt…` of a show known only by its IMDb id (`series:tt0944947`). */
+    fun imdbShow(mediaId: String): String? =
+        SERIES_PREFIXES.firstOrNull(mediaId::startsWith)?.let(mediaId::removePrefix)?.takeIf(::isImdbId)
 
     /** Work-graph ids (`al:<anilist>` / `work:<velvet work>`) open the AniList Franchise Spine. */
     fun isNativeWork(mediaId: String): Boolean {
@@ -2816,13 +2919,21 @@ object AutoFallbackPolicy {
         failed: JSONObject,
         queue: List<JSONObject>,
         retriedProviders: MutableSet<String>,
-    ): List<JSONObject> = prune(
+        skipDebrid: Boolean = false,
+        debrid: String? = null,
+    ): List<JSONObject> {
+        if (skipDebrid && ServiceNotices.providerFailure(code)) {
+            val id = debrid ?: failed.str("debrid_provider") ?: return queue
+            return queue.filterNot { it.str("debrid_provider") == id }
+        }
+        return prune(
         code = code,
         failedProvider = failed.str("provider"),
         queue = queue,
         retriedProviders = retriedProviders,
         isLocal = StreamPayloads::isLocalOrAdapterCandidate,
     ) { it.str("provider") }
+    }
 
     /** The notice shown when a play fails and nothing is left to try. */
     fun failureNotice(code: String?, serverMessage: String?, hint: String?, fallbackMessage: String?): String = when {
@@ -3532,5 +3643,37 @@ class YieldedPlayhead {
         mediaIds = emptySet()
         unit = null to null
         lastPlayed = Instant.EPOCH
+    }
+}
+
+internal object ServiceNotices {
+    fun incomplete(body: JSONObject) = body.has("resolve_status") || body.has("degraded_providers")
+
+    fun pickerJson(raw: String, streamId: String?): String {
+        if (streamId == null || raw.isEmpty()) return raw
+        return JSONObject(raw).apply {
+            remove("resolve_status")
+            remove("degraded_providers")
+        }.toString()
+    }
+
+    val names = mapOf("realdebrid" to "Real-Debrid", "premiumize" to "Premiumize",
+        "torbox" to "TorBox", "alldebrid" to "AllDebrid")
+    fun providerFailure(code: String?) = code in setOf("UPSTREAM_ERROR", "PROVIDER_TIMEOUT", "PROVIDER_UNREACHABLE",
+        "PROVIDER_AUTH_FAILED", "PROVIDER_EXPIRED", "PROVIDER_RATE_LIMITED", "PROVIDER_QUOTA", "TORBOX_MONTHLY_LIMIT")
+
+    fun resolve(body: JSONObject): String? {
+        if (body.optString("resolve_status") == "brain_offline") return "Velvet Brain can’t reach the internet."
+        val issue = body.optJSONArray("degraded_providers")?.optJSONObject(0) ?: return null
+        val provider = names[issue.optString("provider")] ?: "A source service"
+        return when (issue.optString("reason")) {
+            "expired" -> "$provider subscription has expired."
+            "quota_exceeded" -> "$provider has reached its download limit."
+            "auth_failed" -> "$provider needs to be reconnected."
+            "rate_limited" -> "$provider is limiting requests. Try again shortly."
+            "unreachable" -> "$provider can’t be reached."
+            "timeout", "slow" -> "$provider is slow. Try again shortly."
+            else -> "$provider couldn’t check every source."
+        }
     }
 }

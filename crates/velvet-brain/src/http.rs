@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod addon_catalog_tests;
 pub(crate) mod admin;
 mod drain;
 #[cfg(test)]
@@ -40,19 +42,23 @@ use velvet_artwork::{
     sniff_content_type, upgrade_legacy_bytes,
 };
 use velvet_db::EnrolledRole;
-use velvet_plugins::ResolvedPlayback;
+use velvet_plugins::{ResolvedPlayback, is_definitive_miss};
 use velvet_proto::{
-    ApiErrorBody, DeviceProfile, HistoryRemoveRequest, HistoryRemoveResponse,
-    HistoryRestoreRequest, HistoryRestoreResponse, MediaItem, MediaKind, RemoteEvent,
-    StreamCandidate, StreamResolveRequest, SubtitleSearchRequest, SubtitleSearchResponse,
-    TrailerResponse, WatchProgress,
+    ApiErrorBody, DeviceProfile, EffectiveDeviceProfile, HistoryRemoveRequest,
+    HistoryRemoveResponse, HistoryRestoreRequest, HistoryRestoreResponse, MediaItem, MediaKind,
+    RemoteEvent, StreamCandidate, StreamResolveRequest, SubtitleSearchRequest,
+    SubtitleSearchResponse, TrailerResponse, WatchProgress,
 };
 
 use crate::anime::{SingleFlight, enter_single_flight};
 use crate::{BrainState, ClientAccess, DeviceRegistration};
 use payload::Payload;
 
-pub(crate) struct ApiError(StatusCode, ApiErrorBody, Option<Box<serde_json::Value>>);
+pub(crate) struct ApiError(
+    StatusCode,
+    ApiErrorBody,
+    pub(crate) Option<Box<serde_json::Value>>,
+);
 
 impl ApiError {
     pub(crate) fn with_fields(mut self, fields: serde_json::Value) -> Self {
@@ -71,7 +77,10 @@ impl IntoResponse for ApiError {
         };
         let mut body = json!(self.1);
         let mut headers = HeaderMap::new();
-        if let Some(seconds) = extra["retry_after"].as_u64() {
+        if let Some(seconds) = extra["retry_after"]
+            .as_u64()
+            .or_else(|| extra["retry_after_secs"].as_u64())
+        {
             headers.insert(header::RETRY_AFTER, seconds.into());
         }
         if let Some(fields) = extra.as_object() {
@@ -144,14 +153,27 @@ const WS_OWNER_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_mi
 const WS_CLOSE_FLUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
 
 pub fn create_router(state: Arc<BrainState>) -> Router {
+    state
+        .plugins
+        .observe_health(Arc::new(crate::provider_health::Observer(Arc::downgrade(
+            &state,
+        ))));
     let cors_state = state.clone();
     let cors = CorsLayer::new()
-        .allow_origin(AllowOrigin::predicate(move |origin: &HeaderValue, _| {
-            let extra_origins = tv_api_origins(&cors_state);
-            origin
-                .to_str()
-                .is_ok_and(|o| is_trusted_origin(o, &extra_origins))
-        }))
+        .allow_origin(AllowOrigin::predicate(
+            move |origin: &HeaderValue, request| {
+                origin
+                    .to_str()
+                    .is_ok_and(|o| tv_api_origin_allowed(&cors_state, o, &request.headers))
+            },
+        ))
+        // A packaged Tizen app is recognised by its User-Agent too, so caches must key on it.
+        .vary([
+            header::ORIGIN,
+            header::ACCESS_CONTROL_REQUEST_METHOD,
+            header::ACCESS_CONTROL_REQUEST_HEADERS,
+            header::USER_AGENT,
+        ])
         .expose_headers([header::RETRY_AFTER])
         .allow_methods([
             Method::GET,
@@ -267,6 +289,7 @@ pub fn create_router(state: Arc<BrainState>) -> Router {
         .route("/api/v1/devices/register", post(register_device))
         .route("/api/v1/devices/{device_id}/audience", post(set_audience))
         .route("/api/v1/system/update", get(system_update))
+        .route("/api/v1/system/status", get(system_status))
         .merge(crate::plans::routes())
         .merge(crate::household::routes())
         .merge(crate::profiles::routes())
@@ -405,19 +428,48 @@ fn is_trusted_ip(ip: IpAddr) -> bool {
     }
 }
 
-/// WebSocket origin check: native TV/CLI clients send no `Origin`; browsers
-/// must come from a trusted origin.
-fn ws_origin_allowed(headers: &HeaderMap, extra: &[String]) -> bool {
-    match headers.get(header::ORIGIN) {
-        None => true,
-        Some(value) => value.to_str().is_ok_and(|o| is_trusted_origin(o, extra)),
-    }
-}
-
 /// Exact packaged TV app origins permitted on TV API CORS and `/ws/remote`.
 /// Never a wildcard `file://` match, and intentionally excluded from
 /// [`configured_origins`] so admin/setup origin checks never trust packaged TV origins.
 pub const PACKAGED_TV_ORIGINS: &[&str] = &["file://tv.getvelvet-webos"];
+
+/// What every packaged Tizen app sends. It names no app, and a downloaded page in a desktop
+/// browser can send it too, so it counts only together with [`is_samsung_tv`].
+const PACKAGED_TIZEN_ORIGIN: &str = "file://";
+
+/// The one origin rule for the TV API: its CORS layer and `/ws/remote`. Admin and setup routes
+/// use [`admin::scoped_origin_allowed`] and never trust a packaged TV app.
+///
+/// Page scripts cannot choose the `User-Agent` of a preflight or a WebSocket upgrade, which keeps
+/// desktop `file://` pages out. Two apps on one Samsung TV still look alike here: only
+/// `require_auth = true`, with its per-TV bearer, tells them apart.
+pub(crate) fn tv_api_origin_allowed(state: &BrainState, origin: &str, headers: &HeaderMap) -> bool {
+    is_trusted_origin(origin, &tv_api_origins(state))
+        || (origin.trim() == PACKAGED_TIZEN_ORIGIN && is_samsung_tv(headers))
+}
+
+/// Samsung TVs open their `User-Agent` comment with `SMART-TV` and name `Tizen <version>` in it,
+/// as in `Mozilla/5.0 (SMART-TV; LINUX; Tizen 5.5) AppleWebKit/537.36 ...`.
+fn is_samsung_tv(headers: &HeaderMap) -> bool {
+    let mut agents = headers.get_all(header::USER_AGENT).iter();
+    let (Some(agent), None) = (agents.next(), agents.next()) else {
+        return false;
+    };
+    let Some((comment, _)) = agent
+        .to_str()
+        .ok()
+        .and_then(|agent| agent.strip_prefix("Mozilla/5.0 ("))
+        .and_then(|rest| rest.split_once(')'))
+    else {
+        return false;
+    };
+    let tokens = || comment.split(';').map(str::trim);
+    tokens().any(|t| t == "SMART-TV")
+        && tokens().any(|t| {
+            t.strip_prefix("Tizen ")
+                .is_some_and(|version| version.starts_with(|c: char| c.is_ascii_digit()))
+        })
+}
 
 fn configured_origins(state: &BrainState) -> Vec<String> {
     let tailscale_name = state.tailscale_name_url();
@@ -738,6 +790,18 @@ fn is_lan_direct_url(raw: &str) -> bool {
     !h.contains('.') && !h.is_empty()
 }
 
+fn public_addon_transport(
+    scope: Option<velvet_plugins::NetworkScope>,
+    error: velvet_plugins::PlaybackError,
+) -> bool {
+    use velvet_plugins::{AddonError, NetworkScope, PlaybackError};
+    scope == Some(NetworkScope::Public)
+        && matches!(
+            error,
+            PlaybackError::Addon(AddonError::Network | AddonError::Timeout(_))
+        )
+}
+
 fn is_upstream_transport_api_error(err: &ApiError) -> bool {
     let status = err.0;
     if !matches!(
@@ -746,15 +810,9 @@ fn is_upstream_transport_api_error(err: &ApiError) -> bool {
     ) {
         return false;
     }
-    !matches!(
+    matches!(
         err.1.code.as_str(),
-        "MISSING_DEBRID_KEY"
-            | "ADDON_PLAYBACK_BUSY"
-            | "ADDON_ACCOUNT"
-            | "ADDON_BASE_URL_MISMATCH"
-            | "ADDON_STREAM_UNSUPPORTED"
-            | "ADDON_SOURCE_GONE"
-            | "BRAIN_NO_INTERNET"
+        "PROVIDER_TIMEOUT" | "PROVIDER_UNREACHABLE"
     )
 }
 
@@ -779,6 +837,24 @@ fn playhead_superseded_error(owner_name: Option<String>) -> ApiError {
         "reason": "superseded",
         "owner_name": owner_name,
     }))
+}
+
+async fn system_status(
+    State(state): State<Arc<BrainState>>,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
+) -> Result<impl IntoResponse, ApiError> {
+    if uri.query().is_some_and(|q| !q.is_empty()) {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "unknown query parameter",
+        ));
+    }
+    let p = state.content_profile().await?;
+    let restricted = p.is_restricted() || !crate::parental::external_sources_allowed(&p);
+    let locked = crate::profiles::guardian_length(&state).await?.is_some()
+        && !crate::profiles::granted(&state, &headers, "household");
+    Ok(Json(state.system_status(restricted, locked)))
 }
 
 async fn system_update(
@@ -1119,6 +1195,8 @@ struct FeedPageParams {
     page: Option<u32>,
     /// The TV a Phone Remote browses for (a TV bearer always wins).
     device: Option<String>,
+    /// Optional sort override for `library:*` feeds (`recent` | `az`).
+    sort: Option<String>,
 }
 
 async fn feed_page(
@@ -1127,9 +1205,25 @@ async fn feed_page(
     AxumPath(feed): AxumPath<String>,
     Query(params): Query<FeedPageParams>,
 ) -> Result<Response, ApiError> {
-    if crate::wrestling::is_wrestling_feed(&feed) {
+    // An addon's own catalog may well be called `best_wrestling`.
+    let addon_feed = velvet_plugins::is_addon_catalog_feed(&feed);
+    if !addon_feed && crate::wrestling::is_wrestling_feed(&feed) {
         // Hidden (404) while the section is off; never a provider call.
         return Ok(crate::wrestling::serve_feed(&state, &feed, params.page.unwrap_or(1)).await);
+    }
+    if crate::library::is_library_feed(&feed) {
+        if crate::library::parse_library_feed(&feed, params.sort.as_deref()).is_none() {
+            return Err(api_error(StatusCode::BAD_REQUEST, "unknown library feed"));
+        }
+        let page = crate::library::fetch_library_feed_page(
+            &state,
+            &feed,
+            params.page.unwrap_or(1),
+            params.sort.as_deref(),
+        )
+        .await
+        .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err))?;
+        return Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(page)).into_response());
     }
     if crate::series::is_unknown_shelf_feed(&feed) {
         return Err(api_error(
@@ -1139,7 +1233,14 @@ async fn feed_page(
     }
     let mut page = crate::series::fetch_feed_page(&state, &feed, params.page.unwrap_or(1))
         .await
-        .map_err(|err| api_error(StatusCode::BAD_GATEWAY, err))?;
+        .map_err(|err| {
+            let status = if err.is::<crate::series::UnknownAddonCatalog>() {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::BAD_GATEWAY
+            };
+            api_error(status, err)
+        })?;
     state
         .filter_cards(&state.content_profile().await?, vec![&mut page.items])
         .await?;
@@ -1149,7 +1250,7 @@ async fn feed_page(
         let device = requesting_device(access.as_deref(), params.device.as_deref());
         state.prints.apply(device.as_deref(), &mut page.items);
     }
-    if feed.starts_with("saved_") {
+    if feed.starts_with("saved_") || addon_feed {
         return Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(page)).into_response());
     }
     Ok(Json(page).into_response())
@@ -1328,6 +1429,7 @@ async fn media_connections(
         return Err(api_error(StatusCode::BAD_REQUEST, "invalid media id"));
     }
     state.check_media(&id).await?;
+    let id = crate::imdb::known_media_id(&state, &id).await.unwrap_or(id);
     Ok(Json(
         crate::connections::media_connections(&state, &id).await,
     ))
@@ -1345,10 +1447,36 @@ async fn media_cast(
     Ok(Json(crate::connections::media_cast(&state, &id).await))
 }
 
-async fn anime_discovery(
-    State(state): State<Arc<BrainState>>,
-) -> Json<velvet_proto::anime::AnimeDiscoveryCatalog> {
-    Json(crate::anime::anime_discovery_catalog(&state).await)
+async fn anime_discovery(State(state): State<Arc<BrainState>>) -> Result<Response, ApiError> {
+    let mut catalog = crate::anime::anime_discovery_catalog(&state).await;
+    let has_library = state.has_local_libraries() || state.adapters.has_enabled_adapters();
+    // Clients replace every anime category of `/api/v1/discovery` with these,
+    // so whatever else lives in that section has to be repeated here. An empty
+    // catalog tells them to keep the legacy ones.
+    if !catalog.categories.is_empty() && (has_library || state.plugins.active_addon_count() > 0) {
+        let profile = state.content_profile().await?;
+        let addons = crate::series::viewer_addon_shelves(&state, &profile).await;
+        catalog.categories.extend(
+            addons
+                .categories
+                .into_iter()
+                .filter(|c| c.section == "anime"),
+        );
+        if has_library
+            && let Some(summary) = crate::library::discovery_summary(&state, &profile).await
+            && let Some(cat) = crate::library::legacy_list_categories(&state, &profile, &summary)
+                .into_iter()
+                .find(|c| c.section == "anime")
+        {
+            catalog.categories.insert(0, cat);
+        }
+        return Ok((
+            [(header::CACHE_CONTROL, "private, no-store")],
+            Json(catalog),
+        )
+            .into_response());
+    }
+    Ok(Json(catalog).into_response())
 }
 
 fn is_prefetch_request(headers: &HeaderMap) -> bool {
@@ -1590,10 +1718,38 @@ async fn work_prefs_post(
         .map_err(|err| api_error(StatusCode::BAD_REQUEST, err))
 }
 
+/// The show named by a `/series/{tmdb_id}` path, once the viewer may see it: a
+/// TMDb id, or the IMDb id of a card that has no other.
+async fn requested_show(
+    state: &BrainState,
+    raw: &str,
+) -> Result<(crate::series::ShowId, crate::series::ShowId), ApiError> {
+    let asked = crate::series::ShowId::parse(raw)
+        .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "invalid series id"))?;
+    state.check_media(&asked.media_id()).await?;
+    let show = asked.resolved(state).await;
+    if show != asked {
+        state.check_media(&show.media_id()).await?;
+    }
+    Ok((asked, show))
+}
+
+fn series_error(err: anyhow::Error) -> ApiError {
+    if err.is::<crate::series::NoEpisodeList>() {
+        return coded_error(
+            StatusCode::NOT_FOUND,
+            "NO_EPISODE_LIST",
+            err.to_string(),
+            Some("Add a TMDb key in Setup, then try again."),
+        );
+    }
+    api_error(StatusCode::BAD_GATEWAY, err)
+}
+
 async fn series_detail(
     State(state): State<Arc<BrainState>>,
     headers: HeaderMap,
-    AxumPath(tmdb_id): AxumPath<u64>,
+    AxumPath(id): AxumPath<String>,
 ) -> Result<Response, ApiError> {
     let prefetch = is_prefetch_request(&headers);
     let _permit = if prefetch {
@@ -1604,8 +1760,8 @@ async fn series_detail(
     } else {
         None
     };
-    state.check_media(&format!("series:{tmdb_id}")).await?;
-    match crate::series::fetch_series_detail(&state, tmdb_id).await {
+    let (asked, show) = requested_show(&state, &id).await?;
+    match crate::series::fetch_show_detail(&state, &asked, &show).await {
         Ok(body) => {
             state.check_catalog_card(&body.item).await?;
             Ok(Json(body).into_response())
@@ -1614,19 +1770,19 @@ async fn series_detail(
             state.prefetch.record_prefetch_failure();
             Ok(StatusCode::NO_CONTENT.into_response())
         }
-        Err(err) => Err(api_error(StatusCode::BAD_GATEWAY, err)),
+        Err(err) => Err(series_error(err)),
     }
 }
 
 async fn season_episodes(
     State(state): State<Arc<BrainState>>,
-    AxumPath((tmdb_id, season)): AxumPath<(u64, u16)>,
+    AxumPath((id, season)): AxumPath<(String, u16)>,
 ) -> Result<Json<velvet_proto::SeasonEpisodesResponse>, ApiError> {
-    state.check_media(&format!("series:{tmdb_id}")).await?;
-    crate::series::fetch_season_episodes(&state, tmdb_id, season)
+    let (_, show) = requested_show(&state, &id).await?;
+    crate::series::fetch_show_season(&state, &show, season)
         .await
         .map(Json)
-        .map_err(|err| api_error(StatusCode::BAD_GATEWAY, err))
+        .map_err(series_error)
 }
 
 type EpisodePath = Result<AxumPath<(u64, u16, u16)>, axum::extract::rejection::PathRejection>;
@@ -1678,7 +1834,7 @@ struct SearchParams {
 
 // The catalog can have no row yet for a newly indexed file. Return only
 // display metadata, using the file id for unmatched titles.
-fn local_card(file: velvet_db::local::LocalFile) -> Option<MediaItem> {
+pub(crate) fn local_card(file: velvet_db::local::LocalFile) -> Option<MediaItem> {
     let kind = MediaKind::parse(&file.media_kind)?;
     let tmdb = file.tmdb_id.and_then(|id| u64::try_from(id).ok());
     let id = tmdb
@@ -1735,7 +1891,7 @@ async fn merge_local_matches(
         return Ok(());
     }
     let needle = q.trim().to_lowercase();
-    let files = state.db.local_inventory().await.map_err(|_| {
+    let files = state.db.local_browse_rows().await.map_err(|_| {
         api_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "local inventory unavailable",
@@ -1744,6 +1900,7 @@ async fn merge_local_matches(
     let mut seen = std::collections::HashSet::new();
     let mut cards = files
         .into_iter()
+        .map(|row| row.file)
         .filter(|f| {
             f.missing_since.is_none()
                 && crate::parental::local_library_allowed(profile, &f.library_id)
@@ -1807,9 +1964,11 @@ async fn search(
         crate::wrestling::retain_visible_works(&state, &mut plugin_results).await;
         let mut plugin_results =
             crate::series::dedupe_by_id(state.defer_catalog_items(plugin_results).await);
+        merge_local_matches(&state, &profile, &mut plugin_results, &params.q, kind).await?;
         for card in adapter_results {
             crate::adapters::merge_search_card(&mut plugin_results, card);
         }
+        crate::wrestling::retain_visible_works(&state, &mut plugin_results).await;
         crate::anime_enrich::unify_anime_cards(&state, &mut plugin_results, Some(&state)).await;
         let _ = state.db.attach_latest_progress(&mut plugin_results).await;
         crate::series::stamp_title_watched(&state, &mut plugin_results);
@@ -1827,6 +1986,7 @@ async fn search(
         .search_catalog(&params.q, kind, 32)
         .await
         .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err))?;
+    merge_local_matches(&state, &profile, &mut local, &params.q, kind).await?;
     for card in adapter_results {
         crate::adapters::merge_search_card(&mut local, card);
     }
@@ -1882,6 +2042,21 @@ async fn media_detail(
             return Ok(StatusCode::NO_CONTENT.into_response());
         }
         return Err(api_error(StatusCode::INTERNAL_SERVER_ERROR, err));
+    }
+    // An IMDb-only card opens under its TMDb id, unless TMDb has no details
+    // for it right now: then what the addon said about it has to do.
+    let asked_imdb = crate::imdb::parse_media_id(&id).map(|(_, imdb)| imdb.to_owned());
+    let mut id = id;
+    if let Some(resolved) = crate::imdb::resolve_media_id(&state, &id).await {
+        state.check_media(&resolved).await?;
+        if let Some((prefix, _)) = resolved.split_once(':')
+            && let Some(kind) = MediaKind::parse(prefix)
+            && Box::pin(state.hydrate_media_item(&resolved, kind, None))
+                .await
+                .is_some()
+        {
+            id = resolved;
+        }
     }
     let kind = id
         .split_once(':')
@@ -1949,6 +2124,9 @@ async fn media_detail(
             },
         }
     };
+    if asked_imdb.is_some() {
+        item.ids.imdb = asked_imdb;
+    }
     crate::anime_enrich::refresh_crosswalk_ratings(
         &state,
         std::slice::from_mut(&mut item),
@@ -2040,7 +2218,16 @@ async fn resolve_stream(
                 )
                 .await
             {
-                Ok(resp) => {
+                Ok(mut resp) => {
+                    if !resp.degraded_providers.is_empty()
+                        && crate::profiles::guardian_length(&state).await?.is_some()
+                    {
+                        for issue in &mut resp.degraded_providers {
+                            if matches!(issue.reason.as_str(), "expired" | "quota_exceeded") {
+                                issue.reason = "degraded".into();
+                            }
+                        }
+                    }
                     if !prefetch
                         && resp.candidates.is_empty()
                         && state.wan.is_offline()
@@ -2065,17 +2252,34 @@ async fn resolve_stream(
 }
 
 async fn search_subtitles(
+    access: Option<Extension<ClientAccess>>,
     State(state): State<Arc<BrainState>>,
     connect: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
     Json(request): Json<SubtitleSearchRequest>,
 ) -> Result<Json<SubtitleSearchResponse>, ApiError> {
     let peer = direct_lan_sync_peer(&state, connect.as_ref(), &headers);
+    // A play the brain has no source for (direct URLs, a restart, an old play) still finds its
+    // subtitles. They come as published: there is no soundtrack to time them against.
+    let source = request
+        .playback_id
+        .as_deref()
+        .and_then(|pid| state.watch.source(pid));
+    if let Some(src) = &source {
+        crate::watch::direct_subs::authorize_source(access.as_deref(), src)?;
+    }
     let mut response = state
         .search_subtitles_for_peer(request.clone(), peer)
         .await
         .map_err(|err| api_error(StatusCode::BAD_GATEWAY, err))?;
-    if peer.is_some() {
+    if let Some(src) = source {
+        state.watch.speech.search(
+            &src,
+            direct_peer(connect.as_ref(), &headers),
+            request.audio_index,
+            &mut response.subtitles,
+        );
+    } else if request.playback_id.is_none() && peer.is_some() {
         // Leases only against a stream this same peer played.
         state
             .lease_subtitle_sync(&request, &mut response.subtitles, peer)
@@ -2118,6 +2322,8 @@ pub(crate) fn direct_lan_sync_peer(
 
 #[derive(Deserialize)]
 struct SubtitleFileQuery {
+    v: Option<String>,
+    original: Option<u8>,
     /// A Cue-Clock auto-sync lease (`ExternalSubtitle::sync_id`). Query only:
     /// request spans record the path, never the query.
     sync: Option<String>,
@@ -2162,6 +2368,9 @@ async fn subtitle_sync_status(
         return api_error(StatusCode::BAD_REQUEST, "missing subtitle sync id").into_response();
     };
     let peer = direct_peer(connect.as_ref(), &headers);
+    if let Some(status) = state.watch.speech.status(&state, &query.id, peer) {
+        return Json(status).into_response();
+    }
     state
         .subsync
         .status(&query.id, peer)
@@ -2175,6 +2384,7 @@ async fn subtitle_sync_status(
 /// cached and sends no Referer onward.
 fn is_private_route(path: &str) -> bool {
     [
+        "/api/v1/system/status",
         "/api/v1/plans",
         "/api/v1/watch",
         "/api/v1/household",
@@ -2251,7 +2461,7 @@ async fn subtitle_file(
 ) -> Response {
     // A leased (or attempted-lease) URL is per viewer and per play: no reply to it, an error
     // included, is ever cached.
-    let attempted = query.sync.is_some();
+    let attempted = query.sync.is_some() || query.v.is_some();
     let reply = subtitle_file_reply(state, filename, query, connect, headers)
         .await
         .into_response();
@@ -2269,10 +2479,23 @@ async fn subtitle_file_reply(
     // this file, for the same direct LAN peer whose play it was issued against. Another TV
     // (or a forwarded request) presenting a live lease for this file gets a 404; an unknown
     // or expired id still gets the published timing, so a sidecar never fails to load.
-    let attempted = query.sync.is_some();
+    let attempted = query.sync.is_some() || query.v.is_some();
     let peer = peer_ip(connect.as_ref()).filter(|_| !forwarded(&headers));
     let mut lease = None;
-    if let Some(id) = query.sync {
+    let missing = || api_error(StatusCode::NOT_FOUND, "subtitle not found");
+    if let Some(id) = query.sync.as_ref()
+        && state.watch.speech.accepts(id, &filename, peer) == Some(false)
+    {
+        return Err(missing());
+    }
+    if let Some(id) = query.v.as_ref()
+        && state.watch.speech.accepts(id, &filename, peer) != Some(true)
+    {
+        return Err(missing());
+    }
+    if let Some(id) = query.sync
+        && query.original != Some(1)
+    {
         match state.subsync.redemption(&id, &filename, peer) {
             crate::subsync::Redemption::WrongPeer => {
                 return Err(api_error(StatusCode::NOT_FOUND, "subtitle not found"));
@@ -2293,6 +2516,14 @@ async fn subtitle_file_reply(
     else {
         return Err(api_error(StatusCode::NOT_FOUND, "subtitle not found"));
     };
+    let variant = query.v.filter(|_| query.original != Some(1));
+    if let Some(id) = &variant {
+        state
+            .watch
+            .speech
+            .verify_bytes(id, &bytes)
+            .ok_or_else(missing)?;
+    }
     // Merge verified online Forced companion in the published time base BEFORE Cue-Clock so both
     // Full and Forced ride the Full track's single frozen timing model.
     if query.companion.as_deref() == Some("auto")
@@ -2303,6 +2534,17 @@ async fn subtitle_file_reply(
     {
         mime = merged_mime;
         bytes = merged_bytes;
+    }
+    if let Some(id) = variant {
+        bytes = state
+            .watch
+            .speech
+            .retime(&id, &mime, &bytes)
+            .ok_or_else(missing)?;
+        let vtt = crate::watch::subtitle_text::to_webvtt(&bytes, &mime).ok_or_else(missing)?;
+        mime = "text/vtt".into();
+        bytes = vtt.into_bytes();
+        lease = None;
     }
     let bytes = match lease {
         Some(id) => {
@@ -2424,7 +2666,134 @@ struct DebridPlay<'a> {
 }
 
 const TORBOX_MONTHLY_LIMIT: &str = "TorBox has reached its monthly download limit.";
-const EXACT_FILE_CHANGED: &str = "provider did not confirm the exact file";
+use crate::preflight::oracle::PlayFailure;
+type Attempts = Vec<(String, PlayFailure)>;
+fn no_file(errors: &Attempts) -> bool {
+    errors.iter().any(|(_, e)| {
+        matches!(
+            e,
+            PlayFailure::Provider(velvet_plugins::DebridFailure::NoMatchingFile, _)
+        )
+    })
+}
+
+/// Keep account details behind the same viewer and Guardian gates for
+/// both TV playback and Watch Here, preserving source fallback fields.
+pub(crate) async fn playback_error_for_viewer(
+    state: &BrainState,
+    headers: &HeaderMap,
+    err: ApiError,
+) -> ApiError {
+    if !matches!(
+        err.1.code.as_str(),
+        "PROVIDER_EXPIRED" | "PROVIDER_QUOTA" | "TORBOX_MONTHLY_LIMIT"
+    ) {
+        return err;
+    }
+    let profile = match state.content_profile().await {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    if !profile.is_restricted() && crate::parental::external_sources_allowed(&profile) {
+        match crate::profiles::guardian_length(state).await {
+            Err(e) => return e,
+            Ok(None) => return err,
+            Ok(Some(_)) if crate::profiles::granted(state, headers, "household") => return err,
+            _ => {}
+        }
+    }
+    let mut generic = api_error(
+        StatusCode::BAD_GATEWAY,
+        "The provider could not open this source.",
+    );
+    generic.2 = err.2;
+    generic
+}
+
+pub(crate) fn provider_error(
+    state: &BrainState,
+    id: &str,
+    err: &velvet_plugins::DebridFailure,
+    m: velvet_plugins::MeterSnapshot,
+) -> ApiError {
+    use velvet_plugins::DebridFailure as D;
+    let (health, sub) = state.health.snapshot(id);
+    let public = crate::provider_health::public_id(id);
+    let reason = crate::provider_health::failure_reason(m, Some(err));
+    let expired = sub.is_some_and(|s| !s.stale && s.state == "expired");
+    let (status, code, message) = match reason {
+        Some("quota_exceeded") if id == "torbox" => return torbox_monthly_limit(),
+        Some("quota_exceeded") => (
+            429,
+            "PROVIDER_QUOTA",
+            "The provider allowance is exhausted.",
+        ),
+        Some("rate_limited") => (
+            429,
+            "PROVIDER_RATE_LIMITED",
+            "The provider is limiting requests.",
+        ),
+        Some("timeout") => (
+            502,
+            "PROVIDER_TIMEOUT",
+            "The provider took too long to respond.",
+        ),
+        Some("unreachable") => (
+            502,
+            "PROVIDER_UNREACHABLE",
+            "The provider could not be reached.",
+        ),
+        _ if matches!(
+            m.failure,
+            Some(velvet_plugins::FetchFailure::Busy | velvet_plugins::FetchFailure::Policy)
+        ) || m.refused > 0 =>
+        {
+            (
+                503,
+                "RESOLVE_BUSY",
+                "Source lookup is busy. Try again shortly.",
+            )
+        }
+        _ if matches!(err, D::NotCached) => {
+            (409, "SOURCE_UNCACHED", "This source is no longer cached.")
+        }
+        _ if expired => (502, "PROVIDER_EXPIRED", "The subscription has expired."),
+        Some("auth_failed") => (
+            502,
+            "PROVIDER_AUTH_FAILED",
+            "Reconnect this provider in setup.",
+        ),
+        _ if health.state == velvet_proto::HealthState::QuotaExceeded => (
+            429,
+            "PROVIDER_QUOTA",
+            "The provider allowance is exhausted.",
+        ),
+        _ if is_definitive_miss(id, &err.legacy_text(false)) => {
+            (409, "SOURCE_UNCACHED", "This source is no longer cached.")
+        }
+        _ => (
+            502,
+            "UPSTREAM_ERROR",
+            "The provider could not open this source.",
+        ),
+    };
+    let mut fields = json!({"provider":public,"skip_provider":code.starts_with("PROVIDER_")});
+    if code == "PROVIDER_RATE_LIMITED" {
+        let wait = m
+            .retry_after
+            .or(match err {
+                D::RateLimited { retry_after } => *retry_after,
+                _ => None,
+            })
+            .unwrap_or(RATE_LIMIT_COOLDOWN)
+            .as_secs()
+            .clamp(1, 600);
+        fields["retry_after"] = json!(wait);
+        fields["retry_after_secs"] = json!(wait);
+    }
+    coded_error(StatusCode::from_u16(status).unwrap(), code, message, None).with_fields(fields)
+}
+
 const PROVIDER_CHANGED: &str = "provider configuration changed during playback resolution";
 
 pub(crate) fn torbox_monthly_limit() -> ApiError {
@@ -2434,6 +2803,7 @@ pub(crate) fn torbox_monthly_limit() -> ApiError {
         TORBOX_MONTHLY_LIMIT,
         Some("Try another source or wait for your TorBox allowance to reset."),
     )
+    .with_fields(json!({"provider":"torbox","skip_provider":true}))
 }
 
 type PlayResolveResult = (
@@ -2451,7 +2821,7 @@ impl DebridPlay<'_> {
         &self,
         state: &Arc<BrainState>,
         (season, episode): FileCoords,
-    ) -> Result<PlayResolveResult, String> {
+    ) -> Result<PlayResolveResult, Attempts> {
         self.resolve_selector(
             state,
             velvet_plugins::FileSelector::heuristic(self.file_idx, season, episode),
@@ -2463,7 +2833,7 @@ impl DebridPlay<'_> {
         &self,
         state: &Arc<BrainState>,
         selector: velvet_plugins::FileSelector,
-    ) -> Result<PlayResolveResult, String> {
+    ) -> Result<PlayResolveResult, Attempts> {
         use crate::config::DebridIpPolicy;
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
         let generation = state.plugins.provider_generation();
@@ -2478,7 +2848,7 @@ impl DebridPlay<'_> {
                 match state.preflight.debrid_routes.reserve(provider, origin) {
                     Ok(reservation) => Some(reservation),
                     Err(err) => {
-                        errors.push(format!("{provider}: {err}"));
+                        errors.push((provider.clone(), PlayFailure::RouteConflict(err)));
                         continue;
                     }
                 }
@@ -2512,7 +2882,7 @@ impl DebridPlay<'_> {
             let result = if single_ip && !origin.is_lan() {
                 tokio::spawn(start())
                     .await
-                    .unwrap_or_else(|err| Err(format!("resolve task failed: {err}")))
+                    .unwrap_or_else(|_| Err(PlayFailure::Local("resolve task failed")))
             } else {
                 state
                     .preflight
@@ -2525,7 +2895,10 @@ impl DebridPlay<'_> {
                     .await
             };
             if state.plugins.provider_generation() != generation {
-                return Err(PROVIDER_CHANGED.into());
+                return Err(vec![(
+                    provider.clone(),
+                    PlayFailure::Local(PROVIDER_CHANGED),
+                )]);
             }
             match result {
                 Ok((playback, cleanup)) => {
@@ -2536,13 +2909,10 @@ impl DebridPlay<'_> {
                         cleanup.map(|guard| (key, guard)),
                     ));
                 }
-                Err(err) => errors.push(err),
+                Err(err) => errors.push((provider.clone(), err)),
             }
         }
-        if errors.is_empty() {
-            return Err("no configured debrid provider has this torrent cached".into());
-        }
-        Err(errors.join("; "))
+        Err(errors)
     }
 }
 
@@ -2570,13 +2940,45 @@ async fn resolve_debrid_choice(
     } else {
         resolve_heuristic(state, &request, hash, origin).await
     };
-    let resolved = result.map_err(|err| {
-        if err.contains(TORBOX_MONTHLY_LIMIT) {
-            torbox_monthly_limit()
-        } else if admission.exact.is_some() && err == EXACT_FILE_CHANGED {
-            season_play::changed()
-        } else {
-            api_error(StatusCode::BAD_GATEWAY, err)
+    let resolved = result.map_err(|errors| {
+        use velvet_plugins::DebridFailure as D;
+        if admission.exact.is_some()
+            && errors.iter().any(|(_, e)| {
+                matches!(
+                    e,
+                    PlayFailure::Provider(
+                        D::SelectionMismatch | D::NoMatchingFile | D::Unsupported,
+                        _
+                    )
+                )
+            })
+        {
+            return season_play::changed();
+        }
+        let selected = errors.iter().min_by_key(|(_, e)| match e {
+            PlayFailure::Provider(_, m) if m.monthly_limit => 0,
+            PlayFailure::Provider(D::NotCached | D::NoMatchingFile, _) => 3,
+            PlayFailure::Provider(..) => 1,
+            PlayFailure::RouteConflict(_) | PlayFailure::Local(_) => 2,
+        });
+        match selected {
+            Some((id, PlayFailure::Provider(e, m))) => provider_error(state, id, e, **m),
+            Some((_, PlayFailure::RouteConflict(msg))) => api_error(StatusCode::BAD_GATEWAY, msg),
+            Some((_, PlayFailure::Local(PROVIDER_CHANGED))) => coded_error(
+                StatusCode::CONFLICT,
+                "PROVIDER_CHANGED",
+                "Provider settings changed. Try again.",
+                None,
+            ),
+            Some((_, PlayFailure::Local(msg))) => {
+                coded_error(StatusCode::SERVICE_UNAVAILABLE, "RESOLVE_BUSY", msg, None)
+            }
+            None => coded_error(
+                StatusCode::CONFLICT,
+                "SOURCE_UNCACHED",
+                "No provider has this source cached.",
+                None,
+            ),
         }
     })?;
     admission.served(state, &request, &resolved.0).await?;
@@ -2597,10 +2999,25 @@ async fn resolve_debrid_budgeted(
         ResolvedPlayback,
         Option<velvet_plugins::CreatedTorrentGuard>,
     ),
-    String,
+    PlayFailure,
 > {
     use velvet_plugins::DebridFailure;
     let started = chrono::Utc::now();
+    let cooldown = || {
+        state.preflight.budget.cooldown(provider).map(|wait| {
+            PlayFailure::Provider(
+                DebridFailure::RateLimited {
+                    retry_after: Some(std::time::Duration::from_secs(
+                        wait.as_millis().div_ceil(1000) as u64,
+                    )),
+                },
+                Box::default(),
+            )
+        })
+    };
+    if let Some(error) = cooldown() {
+        return Err(error);
+    }
     let permit = state
         .preflight
         .budget
@@ -2611,7 +3028,7 @@ async fn resolve_debrid_budgeted(
             (tokio::time::Instant::now() + PROVIDER_BUDGET_WAIT).min(deadline),
         )
         .await
-        .map_err(|err| format!("{provider}: {BUDGET_ERROR_PREFIX}{err}"))?;
+        .map_err(|_| cooldown().unwrap_or(PlayFailure::Local("debrid budget unavailable")))?;
     if state.plugins.provider_generation() != generation {
         permit.settle(0.);
         return Err(PROVIDER_CHANGED.into());
@@ -2653,15 +3070,22 @@ async fn resolve_debrid_budgeted(
     note_debrid_availability(state, provider, info_hash, started, &outcome).await;
     match outcome.result {
         Ok(playback) => Ok((playback, cleanup)),
-        Err(_) if meter.monthly_limit => Err(TORBOX_MONTHLY_LIMIT.into()),
-        Err(
-            DebridFailure::SelectionMismatch
-            | DebridFailure::NoMatchingFile
-            | DebridFailure::Unsupported,
-        ) if matches!(selector, velvet_plugins::FileSelector::Exact { .. }) => {
-            Err(EXACT_FILE_CHANGED.into())
+        Err(err) => {
+            let mut m = *meter;
+            if message.as_deref().is_some_and(is_rate_limited) {
+                m.rate_limited = true;
+            }
+            let code = provider_error(state, provider, &err, m).1.code;
+            tracing::warn!(
+                provider = crate::provider_health::public_id(provider),
+                operation = "resolve",
+                code,
+                requests = m.requests,
+                elapsed_ms = (chrono::Utc::now() - started).num_milliseconds(),
+                "debrid attempt failed"
+            );
+            Err(PlayFailure::Provider(err, Box::new(m)))
         }
-        Err(_) => Err(format!("{provider}: {}", message.unwrap_or_default())),
     }
 }
 
@@ -2682,7 +3106,8 @@ pub(crate) async fn note_debrid_availability(
                 .note_play(outcome.generation, provider, info_hash, None);
         }
         Err(err)
-            if !outcome.meter.rate_limited
+            if outcome.meter.failure.is_none()
+                && !outcome.meter.rate_limited
                 && !outcome.meter.monthly_limit
                 && !outcome.meter.mutation_blocked
                 && outcome.meter.refused == 0
@@ -2712,43 +3137,11 @@ async fn forget_failed_play(state: &BrainState, provider: &str, info_hash: &str,
 /// How long one provider's budget may delay a play before the next is tried.
 const PROVIDER_BUDGET_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 
-const BUDGET_ERROR_PREFIX: &str = "debrid budget: ";
 const RATE_LIMIT_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(30);
 
 fn is_rate_limited(err: &str) -> bool {
     let lower = err.to_ascii_lowercase();
     lower.contains("429") || lower.contains("too many requests") || lower.contains("rate limit")
-}
-
-/// One provider's own failure is a definitive "not cached" answer. The plugin
-/// host wraps a guest error as `debrid resolve failed: {plugin_id}: {guest}`,
-/// and both debrid guests write `{slug}: torrent is not cached ...`. Only that
-/// exact shape counts: a host-made trap or timeout, a rate limit, or an HTTP
-/// error that merely quotes the wording never clears cache truth.
-fn is_definitive_miss(provider: &str, message: &str) -> bool {
-    let rest = message.trim();
-    let rest = rest.strip_prefix("debrid resolve failed: ").unwrap_or(rest);
-    let Some(guest) = rest.strip_prefix(&format!("{provider}: ")) else {
-        return false;
-    };
-    if guest.starts_with("trapped: ") || guest.starts_with("timed out") {
-        return false;
-    }
-    let reason = match guest.split_once(": ") {
-        Some((slug, reason))
-            if !slug.is_empty()
-                && slug
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') =>
-        {
-            reason
-        }
-        _ => guest,
-    };
-    reason
-        .to_ascii_lowercase()
-        .starts_with("torrent is not cached")
-        && !is_rate_limited(message)
 }
 
 /// A request a reverse proxy forwarded: its socket peer is the proxy, not the TV.
@@ -3013,9 +3406,20 @@ async fn play_stream(
                     ));
                 }
             }
-            let outcome =
-                play_stream_inner(state.clone(), access, connect, headers, &principal, request)
-                    .await?;
+            let sync_lan = direct_lan_sync_peer(&state, connect.as_ref(), &headers);
+            let outcome = match play_stream_inner(
+                state.clone(),
+                access,
+                connect,
+                headers.clone(),
+                &principal,
+                request,
+            )
+            .await
+            {
+                Ok(outcome) => outcome,
+                Err(err) => return Err(playback_error_for_viewer(&state, &headers, err).await),
+            };
             let addon_lease = outcome.addon_lease;
             let mut body = outcome.body;
             let attempt_id = body
@@ -3085,6 +3489,7 @@ async fn play_stream(
                     ));
                 }
             };
+            state.watch.mark_sync_lan(&playback_id, sync_lan);
             // A report about this playback can end the relayed play behind it, as
             // it can release a debrid lease.
             if let Some(lease) = addon_lease {
@@ -3348,11 +3753,18 @@ async fn play_stream_inner(
             .as_ref()
             .is_none_or(|c| c.info_hash.is_none() && c.direct_url.is_none())
     {
+        let generation = state.plugins.provider_generation();
+        let scope = velvet_plugins::PluginHost::playback_stream_addon(stream_id)
+            .and_then(|id| state.configured_addon(id))
+            .map(|a| a.scope());
         let playback = match state.plugins.resolve_playback(stream_id).await {
             Ok(pb) => pb,
             Err(err) => {
                 let mapped = playback_error(err.for_remote());
-                if is_upstream_transport_api_error(&mapped) && state.wan.confirm_offline().await {
+                if generation == state.plugins.provider_generation()
+                    && public_addon_transport(scope, err)
+                    && state.wan.confirm_offline().await
+                {
                     return Err(brain_no_internet_error());
                 }
                 return Err(mapped);
@@ -3575,7 +3987,7 @@ async fn resolve_heuristic(
     request: &crate::season::Selection<'_>,
     info_hash: &str,
     origin: crate::debrid_play::RouteOrigin,
-) -> Result<PlayResolveResult, String> {
+) -> Result<PlayResolveResult, Attempts> {
     let explicit_provider = request.providers[0].or(request.providers[1]);
     let candidate_provider = request.candidate.and_then(|c| c.debrid_provider.as_deref());
     let file_idx = request.index.or_else(|| request.candidate?.file_idx);
@@ -3655,30 +4067,28 @@ async fn resolve_heuristic(
         file_idx,
         origin,
     };
-    let mut result = play.resolve(state, (play_season, play_episode)).await;
-    if let (Err(err), Some(m)) = (&result, mapped)
-        && m.remapped
-        && err.contains("no file matches")
-    {
-        // Anime batch packs sometimes use absolute numbering (e.g. "- 59") or TMDb's S01E59;
-        // retry with absolute episode then original TMDb coordinates before failing.
-        if let Some(abs_ep) = m.absolute {
-            result = play.resolve(state, (None, Some(abs_ep))).await;
-        }
-        if let Err(err2) = &result
-            && err2.contains("no file matches")
-        {
-            result = play.resolve(state, (request.season, request.episode)).await;
+    // Remapped packs can use absolute episodes or the original TMDb
+    // numbering. Only the most recent round decides whether to retry, but
+    // earlier supplier failures still determine the final error.
+    let remapped = mapped.filter(|m| m.remapped);
+    let coords = std::iter::once((play_season, play_episode))
+        .chain(remapped.and_then(|m| m.absolute).map(|ep| (None, Some(ep))))
+        .chain(remapped.map(|_| (request.season, request.episode)))
+        .chain(native_plan.into_iter().skip(1));
+    let mut attempts = Attempts::new();
+    for coordinate in coords {
+        match play.resolve(state, coordinate).await {
+            Ok(result) => return Ok(result),
+            Err(round) => {
+                let retry = no_file(&round);
+                attempts.extend(round);
+                if !retry {
+                    break;
+                }
+            }
         }
     }
-    for &(season, episode) in native_plan.iter().skip(1) {
-        let Err(err) = &result else { break };
-        if !err.contains("no file matches") {
-            break;
-        }
-        result = play.resolve(state, (season, episode)).await;
-    }
-    result
+    Err(attempts)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4008,11 +4418,14 @@ pub(crate) struct WatchResolveError {
 
 /// Sources that are not addon tickets (local files, media servers, Velvet's
 /// own debrid) keep the rule they always had: a 503 or 410 from the brain
-/// means it cannot play anything now (no debrid key) or the selection is
+/// (except a busy provider) means it cannot play anything now or the selection is
 /// stale, so the queue stops; anything else is that one source's problem.
 impl From<ApiError> for WatchResolveError {
     fn from(error: ApiError) -> Self {
         let fallback = match error.status() {
+            StatusCode::SERVICE_UNAVAILABLE if error.1.code == "RESOLVE_BUSY" => {
+                SourceFallback::Continue
+            }
             StatusCode::SERVICE_UNAVAILABLE | StatusCode::GONE => SourceFallback::Stop,
             _ => SourceFallback::Continue,
         };
@@ -4601,7 +5014,7 @@ async fn playback_outcome(
         .map(str::trim)
         .filter(|id| !id.is_empty());
     let unit = request.media_id.as_deref().map(|media| {
-        velvet_db::PlayheadKey::for_media(
+        state.db.playhead_key(
             velvet_db::HOUSEHOLD_VIEWER,
             media,
             request.season,
@@ -4867,6 +5280,9 @@ async fn progress_batch(
                 format!("progress item at index {idx} has empty media_id"),
             ));
         }
+        if let Some(id) = crate::imdb::known_media_id(&state, &item.media_id).await {
+            item.media_id = id;
+        }
         item.percent = item.percent.clamp(0.0, 100.0);
         if item.percent >= 95.0 {
             item.watched = true;
@@ -5020,7 +5436,7 @@ async fn register_device(
     State(state): State<Arc<BrainState>>,
     Extension(access): Extension<ClientAccess>,
     Json(profile): Json<DeviceProfile>,
-) -> Result<Json<DeviceProfile>, ApiError> {
+) -> Result<Json<EffectiveDeviceProfile>, ApiError> {
     if !crate::remote::valid_device_profile(&profile) {
         return Err(api_error(
             StatusCode::BAD_REQUEST,
@@ -5242,7 +5658,11 @@ async fn remote_ws(
         tracing::warn!("rejected WebSocket upgrade with invalid or duplicate Origin header");
         return api_error(StatusCode::FORBIDDEN, "untrusted WebSocket origin").into_response();
     };
-    if !ws_origin_allowed(&headers, &tv_api_origins(&state)) {
+    // Native TV and CLI clients send no `Origin`.
+    if !request_origin
+        .as_deref()
+        .is_none_or(|origin| tv_api_origin_allowed(&state, origin, &headers))
+    {
         tracing::warn!(
             origin = %request_origin.as_deref().unwrap_or("<missing>"),
             "rejected WebSocket upgrade with untrusted Origin header"
@@ -6866,7 +7286,8 @@ mod tests {
             velvet_proto::SegmentSource::Chapter
         );
 
-        std::fs::remove_dir_all(dir).unwrap();
+        // The server still runs, and has the database open.
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     const ADDON_SECRET: &str = "eyJkZWJyaWRBcGlLZXkiOiJTRUNSRVQtUkQta2V5LTk5In0";
@@ -7309,6 +7730,94 @@ mod tests {
         assert_eq!(state.plugins.active_addon_count(), 1);
         drop(state);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn only_public_addon_transport_errors_confirm_wan_and_busy_allows_fallback() {
+        use velvet_plugins::{AddonError, NetworkScope::*, PlaybackError::*};
+        assert!(public_addon_transport(
+            Some(Public),
+            Addon(AddonError::Network)
+        ));
+        assert!(!public_addon_transport(
+            Some(PrivateOptIn),
+            Addon(AddonError::Timeout(1000))
+        ));
+        for error in [
+            UnsafeTarget,
+            LeaksSecret,
+            NoRedirect,
+            Addon(AddonError::Blocked),
+        ] {
+            assert!(!public_addon_transport(Some(Public), error));
+        }
+        for (code, fallback) in [
+            ("RESOLVE_BUSY", SourceFallback::Continue),
+            ("MISSING_DEBRID_KEY", SourceFallback::Stop),
+        ] {
+            let e = WatchResolveError::from(coded_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                code,
+                "busy",
+                None,
+            ));
+            assert_eq!(e.fallback, fallback);
+        }
+    }
+
+    #[tokio::test]
+    async fn bound_supplier_reports_remaining_budget_cooldown_without_dispatch() {
+        let (_dir, state) = crate::season::radar::tests::brain().await;
+        let id = "torbox";
+        state
+            .preflight
+            .budget
+            .penalize(id, std::time::Duration::from_secs(50));
+        let now = tokio::time::Instant::now();
+        let Err(PlayFailure::Provider(err, meter)) = resolve_debrid_budgeted(
+            &state,
+            id,
+            &"a".repeat(40),
+            &velvet_plugins::FileSelector::Best(None),
+            now,
+            state.plugins.provider_generation(),
+        )
+        .await
+        else {
+            panic!("expected provider cooldown")
+        };
+        let e = provider_error(&state, id, &err, *meter);
+        assert_eq!(e.1.code, "PROVIDER_RATE_LIMITED");
+        let fields = e.2.unwrap();
+        assert_eq!(fields["provider"], id);
+        assert_eq!(fields["skip_provider"], true);
+        assert!((1..=50).contains(&fields["retry_after"].as_u64().unwrap()));
+    }
+
+    #[test]
+    fn account_failures_never_trigger_wan_confirmation_and_backoff_survives_serialization() {
+        for code in [
+            "PROVIDER_AUTH_FAILED",
+            "PROVIDER_EXPIRED",
+            "RESOLVE_BUSY",
+            "UPSTREAM_ERROR",
+        ] {
+            assert!(!is_upstream_transport_api_error(&coded_error(
+                StatusCode::BAD_GATEWAY,
+                code,
+                "error",
+                None
+            )));
+        }
+        let response = coded_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "PROVIDER_RATE_LIMITED",
+            "wait",
+            None,
+        )
+        .with_fields(json!({"retry_after":42,"retry_after_secs":42}))
+        .into_response();
+        assert_eq!(response.headers()[header::RETRY_AFTER], "42");
     }
 
     #[tokio::test]
@@ -8085,7 +8594,7 @@ mod tests {
         assert_eq!(fallback.headers()[header::REFERRER_POLICY], "no-referrer");
         assert_eq!(fallback.headers()[header::CACHE_CONTROL], "no-store");
         assert!(fallback.text().await.unwrap().contains("wordmark-svg"));
-        let asset = get("/remote/fonts/plus-jakarta-sans-variable.woff2")
+        let asset = get("/remote/fonts/plus-jakarta-sans-regular.woff2")
             .send()
             .await
             .unwrap();
@@ -8458,7 +8967,7 @@ mod tests {
                 .name,
             "Den"
         );
-        let (connection, _rx) = state.hub.connect().unwrap();
+        let (connection, mut rx) = state.hub.connect().unwrap();
         // Device state is accepted only from the socket that registered the ID.
         assert!(matches!(
             state
@@ -8467,6 +8976,40 @@ mod tests {
                 .unwrap(),
             DeviceRegistration::Registered(_)
         ));
+        // Patching supports_dolby_vision=false while online broadcasts the effective profile in
+        // device_list and leaves the stored base profile intact on disk.
+        let dv_off = client
+            .post(format!("{base}/api/v1/devices/tv-override/profile"))
+            .header(&ADMIN_HEADER, &state.admin_token)
+            .json(&json!({ "supports_dolby_vision": false }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(dv_off.status(), StatusCode::OK);
+        let dv_off_profile: DeviceProfile = dv_off.json().await.unwrap();
+        assert!(!dv_off_profile.supports_dolby_vision);
+        let mut saw_dv_off_broadcast = false;
+        while let Ok(frame) = rx.try_recv() {
+            let payload: serde_json::Value = serde_json::from_str(&frame).unwrap();
+            if payload["type"] == "device_list"
+                && let Some(devices) = payload["devices"].as_array()
+                && devices.iter().any(|d| {
+                    d["device_id"] == "tv-override"
+                        && d["profile"]["supports_dolby_vision"] == false
+                })
+            {
+                saw_dv_off_broadcast = true;
+            }
+        }
+        assert!(
+            saw_dv_off_broadcast,
+            "online TV must receive supports_dolby_vision=false in live device_list broadcast"
+        );
+        let stored_base = state.db.get_device("tv-override").await.unwrap().unwrap();
+        assert!(
+            stored_base.supports_dolby_vision,
+            "override must not overwrite the TV's stored hardware base profile"
+        );
         let old: RemoteEvent = serde_json::from_value(json!({
             "type": "device_state", "device_id": "tv-override", "device_name": "From TV", "screen": "home", "now_playing": null
         })).unwrap();
@@ -8504,6 +9047,78 @@ mod tests {
         assert!(device.telemetry.as_ref().unwrap().updated_at.is_some());
         state.hub.disconnect(connection);
         assert!(!state.hub.list_devices()[0].online);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// On an HDR10 display a TV registers `supports_dolby_vision: false`, so an override to
+    /// `false` leaves the effective profile unchanged. The TV still has to see it.
+    #[tokio::test]
+    async fn device_profile_names_a_dolby_vision_override_that_matches_the_base() {
+        let (base, state, dir) = test_server().await;
+        let client = reqwest::Client::new();
+        let mut profile = DeviceProfile::fire_tv_aftdct31("tv-hdr10");
+        profile.supports_dolby_vision = false;
+        // `Some(Null)` is "no override"; `None` would be a Brain too old to say.
+        let register = || async {
+            let reply: serde_json::Value = client
+                .post(format!("{base}/api/v1/devices/register"))
+                .json(&profile)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(reply["device_id"], "tv-hdr10");
+            assert_eq!(reply["supports_dolby_vision"], false);
+            reply.get("dolby_vision_override").cloned()
+        };
+        let listed = || {
+            let rows = serde_json::to_value(state.hub.list_devices()).unwrap();
+            assert_eq!(rows[0]["profile"]["supports_dolby_vision"], false);
+            rows[0].get("dolby_vision_override").cloned()
+        };
+        assert_eq!(register().await, Some(json!(null)));
+        assert_eq!(listed(), Some(json!(null)));
+
+        let patch = |body: serde_json::Value| {
+            client
+                .post(format!("{base}/api/v1/devices/tv-hdr10/profile"))
+                .header(&ADMIN_HEADER, &state.admin_token)
+                .json(&body)
+                .send()
+        };
+        // Overriding something else says nothing about Dolby Vision.
+        assert_eq!(
+            patch(json!({ "name": "Den" })).await.unwrap().status(),
+            StatusCode::OK
+        );
+        assert_eq!(listed(), Some(json!(null)));
+
+        let (socket, mut rx) = state.hub.connect().unwrap();
+        state
+            .register_device(profile.clone(), Some(socket), &ClientAccess::OpenLan)
+            .await
+            .unwrap();
+        while rx.try_recv().is_ok() {}
+        let off = json!({ "supports_dolby_vision": false });
+        assert_eq!(patch(off).await.unwrap().status(), StatusCode::OK);
+        let frame: serde_json::Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        assert_eq!(frame["type"], "device_list");
+        assert_eq!(frame["devices"][0]["dolby_vision_override"], false);
+        // The TV is online here, then offline: both ways of answering `register` name it.
+        assert_eq!(register().await, Some(json!(false)));
+        state.hub.disconnect(socket);
+        assert_eq!(register().await, Some(json!(false)));
+
+        // A restarted Brain reads it back from disk.
+        assert!(state.hub.remove_offline_device("tv-hdr10"));
+        state.initialize().await.unwrap();
+        assert_eq!(listed(), Some(json!(false)));
+
+        // Forgetting the TV drops its overrides.
+        state.remove_offline_device("tv-hdr10").await.unwrap();
+        assert_eq!(register().await, Some(json!(null)));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -8892,6 +9507,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    const TIZEN_55_AGENT: &str = "Mozilla/5.0 (SMART-TV; LINUX; Tizen 5.5) AppleWebKit/537.36 (KHTML, like Gecko) 69.0.3497.106.1/5.5 TV Safari/537.36";
+    const TIZEN_80_AGENT: &str = "Mozilla/5.0 (SMART-TV; LINUX; Tizen 8.0) AppleWebKit/537.36 (KHTML, like Gecko) 108.0.5359.1/8.0 TV Safari/537.36";
+    const DESKTOP_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36";
+
     #[test]
     fn origin_allowlist_accepts_lan_tailscale_loopback_only() {
         let extra = vec!["https://brain.tail1234.ts.net".to_string()];
@@ -8942,18 +9561,154 @@ mod tests {
         ] {
             assert!(!is_trusted_origin(bad, &mdns), "{bad} must be rejected");
         }
-        let mut headers = HeaderMap::new();
+    }
+
+    #[test]
+    fn samsung_tv_origin_rule_reads_the_user_agent_strictly() {
+        let tv = |agents: &[&'static str]| {
+            let mut headers = HeaderMap::new();
+            for agent in agents {
+                headers.append(header::USER_AGENT, HeaderValue::from_static(agent));
+            }
+            is_samsung_tv(&headers)
+        };
+        for agent in [TIZEN_55_AGENT, TIZEN_80_AGENT] {
+            assert!(tv(&[agent]), "{agent} is a Samsung TV");
+        }
+        for agent in [
+            DESKTOP_AGENT,
+            "",
+            "SMART-TV Tizen 5.5",
+            "Mozilla/5.0 (smart-tv; LINUX; tizen 5.5) AppleWebKit/537.36",
+            "Mozilla/5.0 (Linux; Tizen 2.3; SAMSUNG SM-Z130H) AppleWebKit/537.3",
+            "Mozilla/5.0 (SMART-TV; LINUX; NotTizen 5.5) AppleWebKit/537.36",
+            "Mozilla/5.0 (SMART-TV; LINUX; Tizenish) AppleWebKit/537.36",
+            "Mozilla/5.0 (X11; Linux x86_64) SMART-TV; Tizen 5.5",
+        ] {
+            assert!(!tv(&[agent]), "{agent:?} is not a Samsung TV");
+        }
+        assert!(!tv(&[]), "no User-Agent");
         assert!(
-            ws_origin_allowed(&headers, &[]),
-            "native clients send no Origin"
+            !tv(&[TIZEN_55_AGENT, DESKTOP_AGENT]),
+            "ambiguous User-Agent"
         );
-        headers.insert(header::ORIGIN, HeaderValue::from_static("https://evil.com"));
-        assert!(!ws_origin_allowed(&headers, &[]));
-        headers.insert(
-            header::ORIGIN,
-            HeaderValue::from_static("http://192.168.1.50:7420"),
+    }
+
+    #[tokio::test]
+    async fn tizen_packaged_origin_needs_a_samsung_tv_and_never_reaches_admin() {
+        let (base, state, dir) = test_server_with(|c| c.require_auth = true).await;
+        let client = reqwest::Client::new();
+        let get = |path: &str, origin: &'static str, agent: &'static str| {
+            client
+                .get(format!("{base}{path}"))
+                .header("Origin", origin)
+                .header("User-Agent", agent)
+        };
+        let allow_origin = |response: &reqwest::Response| {
+            response
+                .headers()
+                .get("access-control-allow-origin")
+                .map(|value| value.to_str().unwrap().to_owned())
+        };
+
+        // 1. CORS, on a plain read and on a preflight.
+        let ok = get("/health", "file://", TIZEN_55_AGENT)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(allow_origin(&ok).as_deref(), Some("file://"));
+        let vary = ok
+            .headers()
+            .get_all("vary")
+            .iter()
+            .map(|value| value.to_str().unwrap().to_ascii_lowercase())
+            .collect::<Vec<_>>()
+            .join(",");
+        assert!(
+            vary.contains("origin") && vary.contains("user-agent"),
+            "{vary}"
         );
-        assert!(ws_origin_allowed(&headers, &[]));
+        let preflight = client
+            .request(reqwest::Method::OPTIONS, format!("{base}/api/v1/home"))
+            .header("Origin", "file://")
+            .header("User-Agent", TIZEN_80_AGENT)
+            .header("Access-Control-Request-Method", "GET")
+            .header("Access-Control-Request-Headers", "authorization")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(allow_origin(&preflight).as_deref(), Some("file://"));
+        for (origin, agent) in [
+            ("file://", DESKTOP_AGENT),
+            ("null", TIZEN_55_AGENT),
+            ("null", DESKTOP_AGENT),
+            ("file://other.app", TIZEN_55_AGENT),
+            ("file:///", TIZEN_55_AGENT),
+            ("https://evil.example", TIZEN_55_AGENT),
+        ] {
+            let denied = get("/health", origin, agent).send().await.unwrap();
+            assert_eq!(allow_origin(&denied), None, "{origin} from {agent}");
+        }
+
+        // 2. Admin and setup routes never trust it, TV bearer or not.
+        let tv_code = crate::identity::load_tv_pair_code(&dir).unwrap();
+        let tv_token = state
+            .exchange_pairing(
+                IpAddr::from([127, 0, 0, 1]),
+                &tv_code,
+                "Samsung Q80",
+                EnrolledRole::Tv("samsung-q80".into()),
+            )
+            .await
+            .unwrap();
+        let pairing: serde_json::Value = get("/api/v1/pairing", "file://", TIZEN_55_AGENT)
+            .bearer_auth(&tv_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(pairing["pair_code"].as_str(), Some(""));
+        let diagnostics = get("/api/v1/diagnostics", "file://", TIZEN_55_AGENT)
+            .bearer_auth(&tv_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(diagnostics.status(), StatusCode::FORBIDDEN);
+
+        // 3. The WebSocket follows the same rule, and a refusal never spends the ticket.
+        let ticket: serde_json::Value = client
+            .post(format!("{base}/api/v1/ws/ticket"))
+            .bearer_auth(&tv_token)
+            .header("Origin", "file://")
+            .header("User-Agent", TIZEN_55_AGENT)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let path = format!("/ws/remote?ticket={}", ticket["ticket"].as_str().unwrap());
+        for (origin, agent, expected) in [
+            ("file://", DESKTOP_AGENT, StatusCode::FORBIDDEN),
+            ("null", TIZEN_55_AGENT, StatusCode::FORBIDDEN),
+            ("file://", TIZEN_55_AGENT, StatusCode::SWITCHING_PROTOCOLS),
+            ("file://", TIZEN_55_AGENT, StatusCode::UNAUTHORIZED),
+        ] {
+            let response = get(&path, origin, agent)
+                .header("Connection", "Upgrade")
+                .header("Upgrade", "websocket")
+                .header("Sec-WebSocket-Version", "13")
+                .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected, "{origin} from {agent}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
@@ -9938,6 +10693,27 @@ mod tests {
             .await
             .unwrap();
         let tv_token = enrolled["token"].as_str().unwrap();
+        let status = client
+            .get(format!("{base}/api/v1/system/status"))
+            .bearer_auth(tv_token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        assert!(
+            status.headers()[header::CACHE_CONTROL]
+                .to_str()
+                .unwrap()
+                .contains("no-store")
+        );
+        let snapshot = status.json::<velvet_proto::SystemStatus>().await.unwrap();
+        assert!(
+            snapshot
+                .providers
+                .iter()
+                .all(|row| !row.provider.contains('/'))
+        );
         let arrival = MediaItem {
             id: "movie:329865".into(),
             ids: velvet_proto::ExternalIds {
@@ -10638,7 +11414,7 @@ mod tests {
         // Fonts/icons: immutable for a year, fonts never re-compressed.
         let font = raw
             .get(format!(
-                "{base}/remote/fonts/plus-jakarta-sans-variable.woff2"
+                "{base}/remote/fonts/plus-jakarta-sans-regular.woff2"
             ))
             .header(header::ACCEPT_ENCODING, "gzip")
             .send()
@@ -11306,6 +12082,9 @@ mod tests {
         let pushed: serde_json::Value = serde_json::from_str(&next_text(&mut tv).await).unwrap();
         assert_eq!(pushed["type"], "household_prefs");
         assert_eq!(pushed["lights_out_mins"], 1350);
+        let registered: serde_json::Value =
+            serde_json::from_str(&next_text(&mut tv).await).unwrap();
+        assert_eq!(registered["type"], "device_registered");
         assert!(next_text(&mut tv).await.contains("\"online\":true"));
 
         // A later change reaches both.
@@ -11547,10 +12326,17 @@ mod tests {
             html.contains("wordmark-svg"),
             "wordmark-svg missing from index.html"
         );
-        assert!(
-            html.contains("fonts/plus-jakarta-sans-variable.woff2"),
-            "Plus Jakarta Sans preload missing"
-        );
+        for preload in [
+            "plus-jakarta-sans-regular.woff2",
+            "plus-jakarta-sans-semibold.woff2",
+            "fraunces-soft-semibold.woff2",
+            "jetbrains-mono-medium.woff2",
+        ] {
+            assert!(
+                html.contains(&format!(r#"rel="preload" href="fonts/{preload}""#)),
+                "{preload} preload missing"
+            );
+        }
         assert!(
             !html.contains("newsreader-regular.woff2"),
             "retired Newsreader preload still in index.html"
@@ -11579,10 +12365,16 @@ mod tests {
         // Self-hosted v3 OFL font payload budgets and license files.
         let fonts_dir = web_dir.join("fonts");
         for (file, max_kb) in [
-            ("fraunces-variable.woff2", 48),
-            ("plus-jakarta-sans-variable.woff2", 48),
-            ("jetbrains-mono-variable.woff2", 48),
+            ("fraunces-soft-semibold.woff2", 24),
+            ("plus-jakarta-sans-regular.woff2", 16),
+            ("plus-jakarta-sans-semibold.woff2", 16),
+            ("plus-jakarta-sans-bold.woff2", 16),
+            ("jetbrains-mono-medium.woff2", 24),
         ] {
+            assert!(
+                css.contains(&format!("fonts/{file}")),
+                "{file} is not loaded by styles.css"
+            );
             let size = std::fs::metadata(fonts_dir.join(file)).expect(file).len();
             assert!(
                 size > 0 && size < max_kb * 1024,
@@ -12646,6 +13438,19 @@ mod tests {
         );
 
         let now = Utc::now();
+        let search = async |playback: &str, token: &str| {
+            let body = json!({"playback_id": playback, "kind": "movie", "languages": ["en"]});
+            let url = format!("{base}/api/v1/subtitles/search");
+            let request = client.post(url).bearer_auth(token).json(&body);
+            request.send().await.unwrap().status()
+        };
+        // Only a play the brain knows can belong to someone else. One it never resolved, or
+        // has forgotten, still finds its subtitles.
+        assert_eq!(search(pid, &tv2).await, StatusCode::FORBIDDEN);
+        assert_eq!(search(pid, &tv1).await, StatusCode::OK);
+        assert_eq!(search("direct-url-play", &tv2).await, StatusCode::OK);
+        assert!(state.watch.speech.authorized(pid));
+
         // Wrong TV sends playback_stopped for victim's playback_id -> superseded; direct_subs untouched.
         let stale: serde_json::Value = client
             .post(format!("{base}/api/v1/progress"))
@@ -12664,6 +13469,7 @@ mod tests {
             .unwrap();
         assert_eq!(stale["applied"], false);
         assert_eq!(stale["reason"], "superseded");
+        assert!(state.watch.speech.authorized(pid));
         // Verify direct_subs cache still holds the entry by removing source and seeing cache hit.
         assert_eq!(
             client
@@ -12693,6 +13499,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(applied["applied"], true);
+        assert!(!state.watch.speech.authorized(pid));
         // Re-fetching /tracks would have to re-init (direct_subs no longer holds the cached entry).
         assert!(
             state

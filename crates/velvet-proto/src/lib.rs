@@ -134,7 +134,8 @@ pub mod net {
                     || (seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0) // Discard-only (100::/64)
                     || (seg[0] == 0x2001 && seg[1] == 0x0000) // Teredo tunneling (2001::/32)
                     || (seg[0] == 0x2001 && seg[1] == 0x0002 && seg[2] == 0) // Benchmarking (2001:2::/48)
-                    || (seg[0] == 0x2001 && seg[1] == 0x0db8)) // Documentation (2001:db8::/32)
+                    || (seg[0] == 0x2001 && seg[1] == 0x0db8) // Documentation (2001:db8::/32)
+                    || (seg[0] == 0x3fff && seg[1] < 0x1000)) // Documentation (3fff::/20, RFC 9637)
             }
         }
     }
@@ -416,9 +417,34 @@ pub struct DiscoveryCategory {
     pub section: String, // "movies" | "tv" | "anime"
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+/// Presence and scope of owned media (local libraries and enabled media-server adapters)
+/// advertised on `GET /api/v1/discovery`. Omitted when the viewer has no permitted library.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LibraryDiscoverySummary {
+    /// True when the viewer has at least one configured local library or enabled adapter.
+    pub enabled: bool,
+    /// True when the viewer has owned libraries/adapters and no external streaming source
+    /// (no debrid key / playback addon, or external sources disabled by profile policy).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub library_only: bool,
+    /// Browsable sections (`"movies"`, `"tv"`, `"anime"`) currently holding live permitted items.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sections: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiscoveryCatalog {
     pub categories: Vec<DiscoveryCategory>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub library: Option<LibraryDiscoverySummary>,
+    /// A custom addon's manifest is still being fetched, so its catalog
+    /// shelves may be missing. Ask again in a few seconds.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub addon_catalogs_warming: bool,
 }
 
 /// Season metadata summary inside a series detail view.
@@ -514,6 +540,28 @@ pub struct DeviceProfile {
     /// Containers the client plays natively (`mp4`, `mkv`, `hls_fmp4`, `webm`, ...).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub containers: Vec<String>,
+}
+
+/// A TV's profile with its overrides applied, as `POST /api/v1/devices/register` returns it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EffectiveDeviceProfile {
+    #[serde(flatten)]
+    pub profile: DeviceProfile,
+    /// The explicit `supports_dolby_vision` override, which the profile alone cannot show when it
+    /// matches what the TV reported. Always sent, `null` for no override: a missing key tells the
+    /// TV that this Brain is too old to say.
+    #[serde(default)]
+    pub dolby_vision_override: Option<bool>,
+}
+
+impl From<DeviceProfile> for EffectiveDeviceProfile {
+    /// A profile without overrides.
+    fn from(profile: DeviceProfile) -> Self {
+        Self {
+            profile,
+            dolby_vision_override: None,
+        }
+    }
 }
 
 /// What kind of screen a [`DeviceProfile`] describes.
@@ -778,6 +826,10 @@ pub struct StreamResolveRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StreamResolveResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolve_status: Option<ResolveStatus>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub degraded_providers: Vec<ProviderIssue>,
     /// The effective mode after resolving any saved franchise preference.
     /// A player must use this response's choice even after the room changes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -801,6 +853,10 @@ pub struct StreamResolveResponse {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SubtitleSearchRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playback_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_index: Option<usize>,
     pub kind: MediaKind,
     #[serde(default)]
     pub imdb_id: Option<String>,
@@ -1107,6 +1163,9 @@ pub struct ConnectedDeviceSummary {
     pub telemetry: Option<DeviceTelemetry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<DeviceProfile>,
+    /// See [`EffectiveDeviceProfile::dolby_vision_override`].
+    #[serde(default)]
+    pub dolby_vision_override: Option<bool>,
     /// Room revision: bumped whenever the playing item, its `playback_id` or the
     /// screen changes. Plans pin it as a precondition (`409` when it moved).
     #[serde(default, skip_serializing_if = "is_zero_u64")]
@@ -1180,6 +1239,10 @@ pub struct ProviderAccountInfo {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProviderSlotStatus {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_health: Option<RuntimeHealth>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription: Option<Subscription>,
     pub slot: String,
     pub configured: bool,
     pub label: String,
@@ -1326,6 +1389,22 @@ pub struct AddonInfo {
     /// Live diagnostics only. Newest first, with no title or device data.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recent_plays: Vec<AddonPlayResult>,
+    /// Catalog shelves the addon's manifest advertises, with whether each is
+    /// shown under Lists. Empty when the manifest is not cached yet or has none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub catalogs: Vec<AddonCatalogChoice>,
+}
+
+/// One catalog shelf of a configured addon, as shown on its setup card.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddonCatalogChoice {
+    /// `<type>:<catalog_id>`, the key stored in the addon's `catalogs` list.
+    pub key: String,
+    pub name: String,
+    /// Velvet discovery section: `movies`, `tv`, or `anime`.
+    pub section: String,
+    /// Shown under Lists.
+    pub enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1347,6 +1426,10 @@ pub struct SetupAddonUpdateRequest {
     pub url: Option<String>,
     #[serde(default)]
     pub timeout_ms: Option<u64>,
+    /// Catalog shelves to show under Lists, each `<type>:<catalog_id>`.
+    /// Replaces the addon's stored selection; an empty list shows none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalogs: Option<Vec<String>>,
     #[serde(default)]
     pub clear: bool,
     #[serde(default = "default_true")]
@@ -1409,6 +1492,11 @@ pub struct SetupAddonValidateResponse {
     pub sample_no_size: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sample_unreachable: Option<usize>,
+    /// Catalog shelves of a configured addon (`id`) that passed the check, as
+    /// in [`AddonInfo`]. Empty when its manifest lists none; absent when the
+    /// check says nothing about them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalogs: Option<Vec<AddonCatalogChoice>>,
     /// Non-fatal advice, e.g. none of the sampled streams are playable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
@@ -1447,6 +1535,8 @@ pub struct AioManagerPreviewItem {
     pub origin: Option<String>,
     pub has_streams: bool,
     pub has_subtitles: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_catalogs: bool,
     pub enabled: bool,
     pub importable: bool,
     pub default_selected: bool,
@@ -2020,6 +2110,27 @@ mod tests {
                 "expected non-public transition IP: {addr}"
             );
         }
+        // RFC 9637 documentation: exactly 3fff::/20, and not its neighbours.
+        for (addr, public) in [
+            ("3ffe:ffff::1", true),
+            ("3fff::", false),
+            ("3fff::1", false),
+            ("3fff:fff:ffff:ffff:ffff:ffff:ffff:ffff", false),
+            ("3fff:1000::", true),
+        ] {
+            assert_eq!(net::is_public_ip(addr.parse().unwrap()), public, "{addr}");
+        }
+        // An IPv4-mapped address connects to the IPv4 address inside it, so
+        // it must never be judged differently from that address.
+        for addr in vectors.public.iter().chain(&vectors.non_public) {
+            if let IpAddr::V4(v4) = addr.parse().unwrap() {
+                assert_eq!(
+                    net::is_public_ip(IpAddr::V6(v4.to_ipv6_mapped())),
+                    net::is_public_ip(IpAddr::V4(v4)),
+                    "::ffff:{addr}"
+                );
+            }
+        }
     }
 
     fn assert_round_trip<T: Serialize + for<'de> Deserialize<'de>>(name: &str, raw: &str) {
@@ -2076,4 +2187,78 @@ mod tests {
             include_str!("../../../testdata/contract/remote_events.json"),
         );
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResolveStatus {
+    Degraded,
+    BrainOffline,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HealthState {
+    #[default]
+    Unknown,
+    Healthy,
+    Slow,
+    Degraded,
+    RateLimited,
+    AuthFailed,
+    Expired,
+    QuotaExceeded,
+    Unreachable,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct RuntimeHealth {
+    pub state: HealthState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Subscription {
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub days_remaining: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_renews: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_used_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_reset_at: Option<DateTime<Utc>>,
+    pub checked_at: DateTime<Utc>,
+    pub stale: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ProviderIssue {
+    pub provider: String,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_secs: Option<u64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ServiceStatus {
+    pub provider: String,
+    pub kind: String,
+    pub runtime_health: RuntimeHealth,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription: Option<Subscription>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SystemStatus {
+    pub summary: String,
+    pub internet: String,
+    pub providers: Vec<ServiceStatus>,
 }

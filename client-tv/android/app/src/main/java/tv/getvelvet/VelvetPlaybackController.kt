@@ -29,6 +29,7 @@ import androidx.media3.common.Timeline
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
+import androidx.media3.common.text.Cue
 import androidx.media3.common.util.Util
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
@@ -40,9 +41,11 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.Renderer
 import androidx.media3.exoplayer.SeekParameters
 import androidx.media3.exoplayer.analytics.AnalyticsListener
+import androidx.media3.exoplayer.audio.AudioRendererEventListener
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.drm.DrmSessionManagerProvider
+import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.mediacodec.MediaCodecUtil
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.LoadEventInfo
@@ -55,7 +58,7 @@ import androidx.media3.exoplayer.text.TextRenderer
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
-import androidx.media3.extractor.DefaultExtractorsFactory
+import androidx.media3.exoplayer.video.VideoRendererEventListener
 import androidx.media3.extractor.Extractor
 import androidx.media3.extractor.ExtractorsFactory
 import androidx.media3.ui.AspectRatioFrameLayout
@@ -82,6 +85,7 @@ class VelvetPlaybackController(
     /** True when a brain URL was typed by hand on the TV; see [PlaybackHttp.callFactory]. */
     private val manualBrain: (String) -> Boolean = { false },
     private val manualResolver: (String) -> List<java.net.InetAddress> = ManualBrainDns.SYSTEM_RESOLVER,
+    supportsDolbyVision: Boolean = true,
 ) {
     enum class Mode { IDLE, TRAILER, MEDIA }
 
@@ -278,6 +282,9 @@ class VelvetPlaybackController(
     private var externalLoadErrorMessage: String = ""
     private var pendingSelectSubtitleId: String? = null
     private var activeExternalSubtitleId: String? = null
+
+    /** The Brain's pick among online subtitles, and the soundtrack ordinal it was made for. */
+    private var rankedSubtitle: Pair<String, Int?>? = null
     private val failedExternalSubtitleIds = HashSet<String>()
     private val brainMergedExternalIds = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     private var companionSelector: CompanionTrackSelector? = null
@@ -331,6 +338,15 @@ class VelvetPlaybackController(
     private var videoCodecInitAtMs = 0L
     private var audioCodecInitAtMs = 0L
     private var trackOverrideWrites = 0
+    @Volatile private var allowDolbyVision = supportsDolbyVision
+
+    /**
+     * [allowDolbyVision] as of the current item's prepare. The renderer, codec selector and
+     * extractors read this on the playback and loader threads, so a policy change never reaches
+     * an item already playing.
+     */
+    @Volatile private var itemPreparedAllowDolbyVision = supportsDolbyVision
+    private var videoUnsupportedReportedForItem = false
 
     /** Where a boxed trailer sits; null while the video is fullscreen. */
     private var stageBox: PixelBox? = null
@@ -495,7 +511,9 @@ class VelvetPlaybackController(
                         paramsDirty = true
                     }
                 } else if (!manualSubtitleOverride && tracksLoaded) {
-                    paramsDirty = applyDefaultSubtitleSelection(tracks, paramsBuilder) || paramsDirty
+                    val changed = applyRankedSubtitle(tracks, paramsBuilder)
+                        ?: applyDefaultSubtitleSelection(tracks, paramsBuilder)
+                    paramsDirty = changed || paramsDirty
                 }
                 if (paramsDirty) {
                     trackOverrideWrites++
@@ -508,6 +526,11 @@ class VelvetPlaybackController(
                 subtitles.setTrackIsForced(active.forced)
             }
             logTracksLoaded(tracks, catalog)
+            if (tracksLoaded && !videoUnsupportedReportedForItem && hasOnlyUnsupportedVideoTracks(tracks)) {
+                videoUnsupportedReportedForItem = true
+                handleUnsupportedVideoTrack()
+                return
+            }
             listener.onTracksUpdated(catalog)
             listener.onPlaybackChanged()
         }
@@ -527,6 +550,8 @@ class VelvetPlaybackController(
                 reason == Player.DISCONTINUITY_REASON_AUTO_TRANSITION
             ) {
                 overlayMerger.reset()
+                speechWindows?.onSeek()
+                speechRepaint = true
             }
             session?.watch?.interrupt()
         }
@@ -600,8 +625,11 @@ class VelvetPlaybackController(
             initializedTimestampMs: Long,
             initializationDurationMs: Long,
         ) {
-            if (mode == Mode.MEDIA && !isHoldingMediaForFallback && videoCodecInitAtMs == 0L) {
-                videoCodecInitAtMs = SystemClock.elapsedRealtime()
+            if (mode == Mode.MEDIA && !isHoldingMediaForFallback) {
+                if (videoCodecInitAtMs == 0L) {
+                    videoCodecInitAtMs = SystemClock.elapsedRealtime()
+                }
+                Log.i(TAG, "Video decoder initialized: $decoderName allowDolbyVision=$itemPreparedAllowDolbyVision")
             }
         }
 
@@ -877,8 +905,22 @@ class VelvetPlaybackController(
         listener.onPlaybackError(Mode.MEDIA, errorCodeName, failedSession, errorCode)
     }
 
+    /** Whether the next item may open a Dolby Vision decoder (tests and diagnostics). */
+    internal val currentAllowDolbyVision: Boolean get() = allowDolbyVision
+
+    /**
+     * Updates the effective Dolby Vision playback policy for the next [prepare], without tearing
+     * down the player. The current item keeps the policy it was prepared with.
+     */
+    fun setSupportsDolbyVision(supported: Boolean) {
+        allowDolbyVision = supported
+    }
+
     /** Why [adoptNext] cannot take a successor into the live player right now, or null when it can. */
     internal fun adoptionBlocker(): SeamlessBinge.Blocker? {
+        if (allowDolbyVision != itemPreparedAllowDolbyVision) {
+            return SeamlessBinge.Blocker.VIDEO_POLICY_CHANGED
+        }
         val p = player
         return SeamlessBinge.playerBlocker(
             modeIsMedia = mode == Mode.MEDIA,
@@ -926,6 +968,7 @@ class VelvetPlaybackController(
             isMkv = inferredMime == MimeTypes.VIDEO_MATROSKA,
         )
         resetItemTracking(url, mimeType = inferredMime, isTrailer = false)
+        itemPreparedAllowDolbyVision = allowDolbyVision
         val nextId = nextMediaId()
         expectedMediaId = nextId
         try {
@@ -966,6 +1009,7 @@ class VelvetPlaybackController(
     fun setOriginalSubtitleTiming(original: Boolean, reattach: Boolean = true): Boolean {
         if (originalSubtitleTiming == original) return false
         originalSubtitleTiming = original
+        if (original) clearTimedCaptions()
         if (!reattach || mode != Mode.MEDIA || isHoldingMediaForFallback || player == null) return false
         val activeId = activeExternalSubtitleId ?: return false
         val ext = externalSubtitles.firstOrNull { "ext:${it.id}" == activeId } ?: return false
@@ -1115,6 +1159,7 @@ class VelvetPlaybackController(
         externalMessage = message
         if (autoActivate && !manualSubtitleOverride && tracks.isNotEmpty()) {
             val top = tracks.first()
+            rankedSubtitle = null
             attachExternalSubtitles(activateId = "ext:${top.id}")
             return
         }
@@ -1127,6 +1172,7 @@ class VelvetPlaybackController(
         val p = player?.takeIf { mode == Mode.MEDIA && !isHoldingMediaForFallback } ?: return null
         if (id == "off") {
             manualSubtitleOverride = true
+            rankedSubtitle = null
             pendingSelectSubtitleId = null
             activeExternalSubtitleId = null
             externalLoadErrorMessage = ""
@@ -1141,6 +1187,7 @@ class VelvetPlaybackController(
         }
         if (id.startsWith("ext:")) {
             manualSubtitleOverride = true
+            rankedSubtitle = null
             // A Brain file attached before the last Translate toggle still has the old merge.
             val staleMerge = sidecarNeedsReattach(
                 active = externalSubtitles.firstOrNull { "ext:${it.id}" == id },
@@ -1166,6 +1213,7 @@ class VelvetPlaybackController(
         }
         if (applyTrackSelectionById(p.currentTracks, id)) {
             manualSubtitleOverride = true
+            rankedSubtitle = null
             pendingSelectSubtitleId = null
             activeExternalSubtitleId = null
             externalLoadErrorMessage = ""
@@ -1311,6 +1359,7 @@ class VelvetPlaybackController(
 
     /** Frees decoders and buffers. The next play call builds a new player. */
     fun release() {
+        clearTimedCaptions()
         stop()
         cueBridge?.dispose()
         cueBridge = null
@@ -1365,6 +1414,7 @@ class VelvetPlaybackController(
             if (subChanged) {
                 builder.clearOverridesOfType(C.TRACK_TYPE_TEXT)
                 manualSubtitleOverride = false
+                rankedSubtitle = null
                 pendingSelectSubtitleId = null
                 activeExternalSubtitleId = null
                 externalLoadErrorMessage = ""
@@ -1447,6 +1497,7 @@ class VelvetPlaybackController(
             val p = player ?: buildPlayer().also { player = it }
             val isTrailer = mode == Mode.TRAILER
             resetItemTracking(url, mimeType, isTrailer)
+            itemPreparedAllowDolbyVision = allowDolbyVision
             val itemId = nextMediaId()
             expectedMediaId = itemId
             p.stop()
@@ -1529,6 +1580,7 @@ class VelvetPlaybackController(
 
     /** Per-item track, subtitle and frame state, shared by [prepare] and [adoptNext]. */
     private fun resetItemTracking(url: String, mimeType: String?, isTrailer: Boolean) {
+        clearTimedCaptions()
         bufferTracker = PlaybackBufferTracker()
         itemStartedAtMs = SystemClock.elapsedRealtime()
         mediaReadyAtMs = 0L
@@ -1539,6 +1591,7 @@ class VelvetPlaybackController(
         videoCodecInitAtMs = 0L
         audioCodecInitAtMs = 0L
         trackOverrideWrites = 0
+        videoUnsupportedReportedForItem = false
         videoVisible = false
         mediaFrameRate = 0f
         tracksLoaded = false
@@ -1547,6 +1600,7 @@ class VelvetPlaybackController(
         reapplyManualAudioAfterMerge = false
         hasMergedSubtitles = false
         manualSubtitleOverride = false
+        rankedSubtitle = null
         pendingSelectSubtitleId = null
         activeExternalSubtitleId = null
         failedExternalSubtitleIds.clear()
@@ -1905,6 +1959,7 @@ class VelvetPlaybackController(
     }
 
     private fun resetSubtitlesForTrackSwitch() {
+        clearTimedCaptions()
         stalePrimaryStreamGate = lastPublishedPrimaryStream
         lastDualSnapshot = null
         overlayMerger.reset()
@@ -1962,6 +2017,128 @@ class VelvetPlaybackController(
         if (merged) brainMergedExternalIds += "ext:${ext.id}" else brainMergedExternalIds -= "ext:${ext.id}"
     }
 
+    private var speechWindows: TimedCaptionWindows? = null
+    private var speechVisible = false
+    private var speechReady: ((Boolean) -> Unit)? = null
+
+    /** The timed and companion cues last painted, so an unchanged line is never laid out again. */
+    private var speechPainted: Pair<List<Cue>, List<Cue>>? = null
+    private var speechRepaint = false
+    private val speechTick = object : Runnable {
+        override fun run() {
+            val windows = speechWindows ?: return
+            val p = player ?: return
+            if (mode != Mode.MEDIA || isHoldingMediaForFallback) return
+            val pos = p.currentPosition.coerceAtLeast(0L)
+            windows.update(pos, p.duration)
+            val timed = windows.at(pos)
+            if (timed != null && stageBox == null) {
+                val extra = if (forcedOverlayEnabled) lastDualSnapshot?.companionCues.orEmpty() else emptyList()
+                val cues = timed to extra
+                if (speechRepaint || cues != speechPainted) {
+                    speechPainted = cues
+                    speechRepaint = false
+                    subtitles.setTrackIsSsa(false)
+                    subtitles.setCues(overlayMerger.merge(timed, extra, pos))
+                }
+            } else if (speechPainted != null) {
+                speechPainted = null
+                lastDualSnapshot?.let(::handleDualCueSnapshot) ?: subtitles.setCues(emptyList())
+            }
+            if (speechVisible != (timed != null)) {
+                speechVisible = timed != null
+                speechReady?.invoke(speechVisible)
+            }
+            if (windows === speechWindows) mainHandler.postDelayed(this, if (p.isPlaying) 30L else 100L)
+        }
+    }
+
+    internal fun useTimedCaptions(
+        loader: (Long, (Result<SpeechCaptions>) -> Unit) -> Unit,
+        ready: (Boolean) -> Unit,
+    ) {
+        clearTimedCaptions()
+        speechWindows = TimedCaptionWindows(load = loader)
+        speechReady = ready
+        mainHandler.post(speechTick)
+    }
+
+    internal fun clearTimedCaptions() {
+        mainHandler.removeCallbacks(speechTick)
+        speechWindows = null
+        speechReady = null
+        speechVisible = false
+        if (speechPainted != null) {
+            speechPainted = null
+            overlayMerger.reset()
+            lastDualSnapshot?.let(::handleDualCueSnapshot) ?: subtitles.setCues(emptyList())
+        }
+    }
+
+    internal fun selectedAudioOrdinal(): Int? {
+        return audioOrdinal(player?.currentTracks ?: return null)
+    }
+
+    private fun audioOrdinal(tracks: Tracks): Int? {
+        var ordinal = 0
+        for (group in tracks.groups) if (group.type == C.TRACK_TYPE_AUDIO) {
+            for (i in 0 until group.length) {
+                if (group.isTrackSelected(i)) return ordinal
+                ordinal++
+            }
+        }
+        return null
+    }
+
+    internal fun subtitleNumber(id: String): Int? {
+        val (g, t) = parseGroupTrackId(id) ?: return null
+        val group = player?.currentTracks?.groups?.getOrNull(g) ?: return null
+        if (t !in 0 until group.length) return null
+        return stripMergingPrefix(group.getTrackFormat(t).id)?.toIntOrNull()
+    }
+
+    internal fun refreshTimingLeases(results: List<TrackCatalog.ExternalTrack>) {
+        externalSubtitles = externalSubtitles.map { ext ->
+            val match = results.firstOrNull { it.id == ext.id && it.url == ext.url }
+            ext.copy(syncId = match?.syncId)
+        }
+        listener.onTracksUpdated(currentTrackCatalog())
+    }
+
+    internal fun preferRankedSubtitle(id: String): Boolean {
+        val p = player ?: return false
+        if (manualSubtitleOverride || originalSubtitleTiming || externalTrack(id) == null) return false
+        if (!applyTrackSelectionById(p.currentTracks, id)) return false
+        activeExternalSubtitleId = id
+        rankedSubtitle = id to selectedAudioOrdinal()
+        listener.onTracksUpdated(currentTrackCatalog())
+        return true
+    }
+
+    /**
+     * Keeps the ranked subtitle through track updates on the soundtrack it was ranked for, where
+     * the default would pick another. Null once the default is to decide again.
+     */
+    private fun applyRankedSubtitle(
+        tracks: Tracks,
+        builder: androidx.media3.common.TrackSelectionParameters.Builder,
+    ): Boolean? {
+        val (id, audio) = rankedSubtitle ?: return null
+        // No soundtrack is selected yet while an item prepares: that is not another one.
+        if ((audioOrdinal(tracks) ?: audio) != audio) {
+            rankedSubtitle = null
+            return null
+        }
+        val on = C.TRACK_TYPE_TEXT !in builder.build().disabledTrackTypes && tracks.groups.any { group ->
+            group.type == C.TRACK_TYPE_TEXT && (0 until group.length).any {
+                group.isTrackSelected(it) && extractExternalTrackId(group.getTrackFormat(it).id) == id
+            }
+        }
+        if (!on && !applyTrackSelectionById(tracks, id, builder)) return null
+        activeExternalSubtitleId = id
+        return !on
+    }
+
     private fun handleDualCueSnapshot(snapshot: DualCueSnapshot) {
         // Never paint captions over boxed trailers or fullscreen browse dwell trailers.
         if (mode != Mode.MEDIA || isHoldingMediaForFallback || stageBox != null) {
@@ -1990,6 +2167,8 @@ class VelvetPlaybackController(
         } else {
             player?.currentPosition?.coerceAtLeast(0L) ?: SystemClock.elapsedRealtime()
         }
+        // The timed window paints this position, companion included.
+        if (speechWindows?.at(player?.currentPosition?.coerceAtLeast(0L) ?: 0L) != null) return
         val merged = overlayMerger.merge(snapshot.primaryCues, companion, nowMs)
         subtitles.setCues(merged)
     }
@@ -2253,6 +2432,30 @@ class VelvetPlaybackController(
         }
         cueBridge = bridge
         val renderers = object : DefaultRenderersFactory(context) {
+            override fun buildVideoRenderers(
+                context: Context,
+                extensionRendererMode: Int,
+                mediaCodecSelector: MediaCodecSelector,
+                enableDecoderFallback: Boolean,
+                eventHandler: Handler,
+                eventListener: VideoRendererEventListener,
+                allowedVideoJoiningTimeMs: Long,
+                out: ArrayList<Renderer>,
+            ) {
+                out.add(
+                    VelvetVideoRenderer.create(
+                        context = context,
+                        codecAdapterFactory = codecAdapterFactory,
+                        mediaCodecSelector = mediaCodecSelector,
+                        allowedVideoJoiningTimeMs = allowedVideoJoiningTimeMs,
+                        enableDecoderFallback = enableDecoderFallback,
+                        eventHandler = eventHandler,
+                        eventListener = eventListener,
+                        allowDolbyVision = { itemPreparedAllowDolbyVision },
+                    ),
+                )
+            }
+
             override fun buildTextRenderers(
                 context: Context,
                 output: TextOutput,
@@ -2270,6 +2473,30 @@ class VelvetPlaybackController(
                 out.add(companion)
             }
 
+            override fun buildAudioRenderers(
+                context: Context,
+                extensionRendererMode: Int,
+                mediaCodecSelector: MediaCodecSelector,
+                enableDecoderFallback: Boolean,
+                audioSink: AudioSink,
+                eventHandler: Handler,
+                eventListener: AudioRendererEventListener,
+                out: ArrayList<Renderer>,
+            ) {
+                // Replaces the stock MediaCodecAudioRenderer; Velvet bundles no extension renderers.
+                out.add(
+                    VelvetAudioRenderer(
+                        context,
+                        codecAdapterFactory,
+                        mediaCodecSelector,
+                        enableDecoderFallback,
+                        eventHandler,
+                        eventListener,
+                        audioSink as PcmPreferringAudioSink,
+                    ),
+                )
+            }
+
             override fun buildAudioSink(
                 context: Context,
                 enableFloatOutput: Boolean,
@@ -2277,10 +2504,10 @@ class VelvetPlaybackController(
             ): AudioSink {
                 val baseSink = DefaultAudioSink.Builder(context)
                     .setEnableFloatOutput(enableFloatOutput)
-                    .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
+                    .setEnableAudioOutputPlaybackParameters(enableAudioTrackPlaybackParams)
                     .setAudioProcessors(arrayOf(levelingProcessor))
                     .build()
-                return PcmPreferringAudioSink(baseSink).also {
+                return PcmPreferringAudioSink(context, baseSink).also {
                     audioSinkWrapper = it
                     syncAudioPipelineState()
                 }
@@ -2294,17 +2521,21 @@ class VelvetPlaybackController(
             }
         }
         val mkvDataSourceFactory = mkvIgnition.wrapFactory(streamingHttp)
-        val fallbackExtractors = DefaultExtractorsFactory()
-            .setSubtitleParserFactory(subtitleParserFactory)
         val velvetExtractors = ExtractorsFactory {
             if (mkvIgnition.shouldUseFastStart() && !hasMergedSubtitles) {
                 arrayOf<Extractor>(
-                    FastStartMatroskaExtractor(subtitleParserFactory) { durUs, firstClusterOff ->
+                    FastStartMatroskaExtractor(
+                        subtitleParserFactory = subtitleParserFactory,
+                        allowDolbyVision = { itemPreparedAllowDolbyVision },
+                    ) { durUs, firstClusterOff ->
                         mkvIgnition.createDeferredSeekMap(durUs, firstClusterOff)
                     },
                 )
             } else {
-                fallbackExtractors.createExtractors()
+                BoundedDtsMatroskaExtractor.createDefaultExtractors(
+                    subtitleParserFactory = subtitleParserFactory,
+                    allowDolbyVision = { itemPreparedAllowDolbyVision },
+                )
             }
         }
         val loadErrorPolicy = object : DefaultLoadErrorHandlingPolicy() {
@@ -2377,6 +2608,24 @@ class VelvetPlaybackController(
             }
     }
 
+    private fun handleUnsupportedVideoTrack() {
+        val failedSession = session
+        val errorCodeName = "ERROR_CODE_VIDEO_UNSUPPORTED"
+        Log.w(TAG, "No supported video track (allowDolbyVision=$itemPreparedAllowDolbyVision); triggering fallback")
+        telemetry.onError("Unsupported video format")
+        logMediaState("playback_error", "error_code" to errorCodeName)
+        // Use 3003 (3xxx range) so MainActivity routes through SourceRollback.Reason.DECODE and
+        // auto-fallback without misrecording a deliberate policy refusal as a hardware decoder_error.
+        val code = PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED
+        if (listener.canFallbackFromMediaError()) {
+            holdMediaForFallback()
+            listener.onPlaybackError(Mode.MEDIA, errorCodeName, failedSession, code)
+            return
+        }
+        close(ended = false)
+        listener.onPlaybackError(Mode.MEDIA, errorCodeName, failedSession, code)
+    }
+
     private fun closeCurrentMedia(ended: Boolean = false) {
         val closing = session ?: return
         val snapshot = snapshot()
@@ -2387,6 +2636,8 @@ class VelvetPlaybackController(
     }
 
     private fun resetStreamState() {
+        clearTimedCaptions()
+        rankedSubtitle = null
         expectedMediaId = null
         originalSubtitleTiming = false
         videoVisible = false
@@ -2513,6 +2764,20 @@ class VelvetPlaybackController(
     }
 
     internal companion object {
+        /**
+         * True when the media carries at least one video group, no video track is selected, and
+         * every track in every video group is unsupported by the active video renderer (e.g. a
+         * DV Profile 5 stream when Dolby Vision decoding is disabled).
+         */
+        fun hasOnlyUnsupportedVideoTracks(tracks: Tracks): Boolean {
+            val videoGroups = tracks.groups.filter { it.type == C.TRACK_TYPE_VIDEO && it.length > 0 }
+            if (videoGroups.isEmpty()) return false
+            if (videoGroups.any { it.isSelected }) return false
+            return videoGroups.all { group ->
+                (0 until group.length).all { idx -> !group.isTrackSupported(idx, /* allowExceedsCapabilities = */ true) }
+            }
+        }
+
         /** A full (non-forced) Brain subtitle file: its sidecar URL asks for `?companion=auto`. */
         fun sidecarUrlFollowsOverlay(ext: TrackCatalog.ExternalTrack): Boolean =
             !ext.forced && ext.url.contains("/api/v1/subtitles/file/")
@@ -2582,6 +2847,7 @@ class VelvetPlaybackController(
                     MimeTypes.AUDIO_E_AC3,
                     MimeTypes.AUDIO_TRUEHD,
                     MimeTypes.AUDIO_DTS,
+                    MimeTypes.AUDIO_DTS_HD,
                 )) {
                     runCatching { MediaCodecUtil.warmDecoderInfoCache(mime, false, false) }
                 }

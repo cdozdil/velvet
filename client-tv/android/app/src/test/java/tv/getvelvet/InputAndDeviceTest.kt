@@ -1,6 +1,8 @@
 package tv.getvelvet
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -121,6 +123,50 @@ class DeviceProfilesTest {
             displayModes = { listOf(DisplayResolution(3840, 2160)) },
         )
         assertEquals(AudioOutput.HDMI_EARC, overridden.audioOutput)
+
+        // Live display HDR probe overrides HDR10 and Dolby Vision without invoking MediaCodecList.
+        val hdr10Only = DeviceProfiles.resolve(
+            "Chromecast", "sabrina", "id", unexpectedProbe,
+            displayModes = { listOf(DisplayResolution(3840, 2160)) },
+            displayHdr = { DisplayHdrSupport(hdr10 = true, dolbyVision = false) },
+        )
+        assertTrue(hdr10Only.supportsHdr10)
+        assertFalse(hdr10Only.supportsDolbyVision)
+
+        val sdr = DeviceProfiles.resolve(
+            "Chromecast", "sabrina", "id", unexpectedProbe,
+            displayModes = { listOf(DisplayResolution(1920, 1080)) },
+            displayHdr = { DisplayHdrSupport(hdr10 = false, dolbyVision = false) },
+        )
+        assertFalse(sdr.supportsHdr10)
+        assertFalse(sdr.supportsDolbyVision)
+    }
+
+    @Test
+    fun dolbyVisionDecoderIsJudgedPerDevice() {
+        fun decodes(model: String, device: String) =
+            DeviceProfiles.hasDolbyVisionDecoder(model, device) { true }
+        assertTrue(decodes("Generic4K", "generic"))
+        assertTrue(decodes("SHIELD Android TV", "mdarcy"))
+        assertTrue(decodes("Chromecast", "sabrina"))
+        for ((model, device) in listOf(
+            "AFTMM" to "mantis", "SHIELD Android TV" to "foster", "SHIELD Android TV" to "darcy",
+        )) {
+            assertFalse(device, decodes(model, device))
+        }
+        assertFalse(DeviceProfiles.hasDolbyVisionDecoder("Generic4K", "generic") { false })
+    }
+
+    @Test
+    fun onlyAPolicyThatDiffersFromTheRegisteredBaseIsAnOverride() {
+        fun next(current: Boolean?, base: Boolean, effective: Boolean) =
+            DeviceProfiles.dolbyVisionOverride(current, base, effective)
+        for (base in listOf(true, false)) {
+            assertNull("echo of $base", next(null, base, base))
+            assertEquals(!base, next(null, base, !base))
+            assertNull("override lifted", next(!base, base, base))
+            assertEquals("base caught up with the override", base, next(base, base, base))
+        }
     }
 
     @Test
@@ -177,11 +223,11 @@ class DeviceProfilesTest {
     }
 
     @Test
-    fun opticalPreferenceRanksNativeCodecsAheadOfDownmixAndOmitsLossless() {
+    fun opticalPreferenceRanksNativeCodecsAheadOfDownmixAndOmitsTrueHd() {
         val optical = AudioOutput.OPTICAL_SPDIF.preferredAudioMimeTypes
-        assertEquals(listOf("audio/ac3", "audio/vnd.dts", "audio/raw"), optical.take(3))
+        assertEquals(listOf("audio/ac3", "audio/vnd.dts", "audio/vnd.dts.hd", "audio/raw"), optical.take(4))
         assertTrue(optical.indexOf("audio/eac3") > optical.indexOf("audio/raw"))
-        assertTrue("audio/true-hd" !in optical && "audio/vnd.dts.hd" !in optical)
+        assertTrue("audio/true-hd" !in optical)
     }
 
     @Test
@@ -239,7 +285,7 @@ class DeviceProfilesTest {
             ).audioOutput,
         )
 
-        // Platform ENCODING_DTS_HD_MA (29) alone is not supported by Media3 1.6.1 -> STEREO_PCM.
+        // Platform ENCODING_DTS_HD_MA (29) alone is not supported by Media3 1.9.5 -> STEREO_PCM.
         val dtsHdMaOnly = AudioRouteCapabilities(
             routedSinks = listOf(AudioSinkCapabilities(AudioSinkKind.HDMI)),
             directEncodings = setOf(AudioPassthroughEncoding.DTS_HD_MA),
