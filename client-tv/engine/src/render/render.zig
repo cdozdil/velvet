@@ -33,8 +33,9 @@ const theme = @import("../ui/theme.zig");
 pub const BLUR_W: i32 = 240;
 pub const BLUR_H: i32 = 135;
 // ES 2.0 only: each backdrop picture is composited once at this size, then drawn as a texture.
-const BACKDROP_W: i32 = 1280;
-const BACKDROP_H: i32 = 720;
+// Half of 1080p, because the composite is the heaviest shader left there. Not yet timed on a Mali-450.
+const BACKDROP_W: i32 = 960;
+const BACKDROP_H: i32 = 540;
 const CARD_TEXTURE_UNITS = shaders.CARD_TEXTURE_UNITS;
 const OBSIDIAN_CLEAR = [4]f32{ 10.0 / 255.0, 9.0 / 255.0, 8.0 / 255.0, 1.0 };
 

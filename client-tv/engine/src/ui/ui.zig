@@ -4265,15 +4265,15 @@ pub const VelvetUi = struct {
         }
     }
 
-    /// Connection Strip: up to four slots in the band under the trailer stage (x=750, y=880, or 896 under a cast line,
-    /// w=1080). Micro-caps role in Pewter over the name in Newsreader 30 (Stone at rest, Ivory
-    /// focused). Words only, no headshots.
+    /// Connection Strip: up to four slots in the band under the trailer stage (x=750, y=896, w=1080).
+    /// The cast line above it arrives late, so its space is always kept. Micro-caps role in Pewter
+    /// over the name in Newsreader 30 (Stone at rest, Ivory focused). Words only, no headshots.
     fn buildConnectionStrip(self: *VelvetUi, app: *const core.AppState, item: *const core.MediaItem) void {
         _ = item;
         const conns = app.detailConnections();
         if (conns.len == 0) return;
         const band_x: f32 = 750.0;
-        const band_y: f32 = if (app.detailCast().len > 0) 896.0 else 880.0;
+        const band_y: f32 = 896.0;
         const band_w: f32 = 1080.0;
         const gap: f32 = 48.0;
         const slot_w = (band_w - gap * @as(f32, @floatFromInt(conns.len - 1))) / @as(f32, @floatFromInt(conns.len));

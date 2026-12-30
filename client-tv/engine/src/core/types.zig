@@ -1946,25 +1946,8 @@ pub const AudioLanguagePref = enum {
     uk,
     vi,
 
-    pub const ALL = [_]AudioLanguagePref{
-        .original, .device_default,
-        .en,       .ja,
-        .es,       .fr,
-        .ar,       .bg,
-        .zh,       .hr,
-        .cs,       .da,
-        .nl,       .fi,
-        .de,       .el,
-        .he,       .hi,
-        .hu,       .id,
-        .it,       .ko,
-        .no,       .pl,
-        .pt,       .ro,
-        .ru,       .sr,
-        .sk,       .sv,
-        .th,       .tr,
-        .uk,       .vi,
-    };
+    /// Menu order: the order declared above.
+    pub const ALL = std.enums.values(AudioLanguagePref);
 
     pub fn wire(self: AudioLanguagePref) []const u8 {
         return @tagName(self);
@@ -2041,10 +2024,7 @@ pub const AudioLanguagePref = enum {
     }
 
     pub fn index(self: AudioLanguagePref) usize {
-        for (ALL, 0..) |opt, i| {
-            if (opt == self) return i;
-        }
-        return 0;
+        return @backingInt(self);
     }
 
     pub fn fromIndex(idx: usize) AudioLanguagePref {
@@ -2374,41 +2354,8 @@ pub const SubtitleLanguagePref = enum {
     uk,
     vi,
 
-    pub const ALL = [_]SubtitleLanguagePref{
-        .device_default,
-        .en,
-        .ja,
-        .es,
-        .fr,
-        .ar,
-        .bg,
-        .zh,
-        .hr,
-        .cs,
-        .da,
-        .nl,
-        .fi,
-        .de,
-        .el,
-        .he,
-        .hi,
-        .hu,
-        .id,
-        .it,
-        .ko,
-        .no,
-        .pl,
-        .pt,
-        .ro,
-        .ru,
-        .sr,
-        .sk,
-        .sv,
-        .th,
-        .tr,
-        .uk,
-        .vi,
-    };
+    /// Menu order: the order declared above.
+    pub const ALL = std.enums.values(SubtitleLanguagePref);
 
     pub fn wire(self: SubtitleLanguagePref) []const u8 {
         return @tagName(self);
@@ -2460,10 +2407,7 @@ pub const SubtitleLanguagePref = enum {
     }
 
     pub fn index(self: SubtitleLanguagePref) usize {
-        for (ALL, 0..) |opt, i| {
-            if (opt == self) return i;
-        }
-        return 0;
+        return @backingInt(self);
     }
 
     pub fn fromIndex(idx: usize) SubtitleLanguagePref {

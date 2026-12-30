@@ -335,6 +335,50 @@ def check_caption_enum_parity() -> None:
     print("  [ok] Caption enum parity: CaptionStyle/SubtitleStyle and CaptionColor/SubtitleColor wire + labels match Kotlin <-> Zig")
 
 
+def check_language_parity() -> None:
+    """The playback languages are listed by hand in five places. The Zig enums lead: every other
+    list must offer the same codes and names in the same order."""
+    def read(path: str) -> str:
+        return (ROOT / path).read_text(encoding="utf-8")
+
+    types_zig = read("client-tv/engine/src/core/types.zig")
+    cfg_kt = read("client-tv/android/app/src/main/java/tv/getvelvet/SettingsConfig.kt")
+    html = read("web-remote/index.html")
+    lists: dict[str, list[tuple[str, str]]] = {}
+    for name in ("AudioLanguagePref", "SubtitleLanguagePref"):
+        block = _zig_enum_block(types_zig, name)
+        labels = _zig_switch_strings(block, "label")
+        lists[f"types.zig {name}"] = [(t, labels.get(t, "")) for t in re.findall(r"^    ([a-z_]+),$", block, re.M)]
+        kt = re.search(rf"enum\s+class\s+{name}\b(.*?)companion\s+object", cfg_kt, re.S)
+        assert kt, f"{name} not found in SettingsConfig.kt"
+        lists[f"SettingsConfig.kt {name}"] = re.findall(r"[A-Z_]+\(\"(\w+)\", \"([^\"]+)\"\)", kt.group(1))
+    for kind in ("audio", "subtitle"):
+        select = re.search(rf'<select id="profile-{kind}-language">(.*?)</select>', html, re.S)
+        assert select, f"profile-{kind}-language not found in web-remote/index.html"
+        lists[f"index.html profile-{kind}-language"] = re.findall(r'value="(\w+)"[^>]*>([^<]+)<', select.group(1))
+        lists[f"index.html {kind}_lang"] = re.findall(rf'data-pref="{kind}_lang" data-value="(\w+)">([^<]+)<', html)
+    labels_js = re.search(r"function langLabelForCode\(.*?\n  \}", read("client-tv/web-shell/js/player.js"), re.S)
+    assert labels_js, "langLabelForCode not found in player.js"
+    lists["player.js langLabelForCode"] = re.findall(r'case "(\w+)": return "([^"]+)"', labels_js.group(0))
+
+    def languages(entries: list[tuple[str, str]]) -> list[tuple[str, str]]:
+        return [(code, label) for code, label in entries if len(code) == 2]
+
+    wanted = languages(lists["types.zig AudioLanguagePref"])
+    assert wanted, "no languages parsed from types.zig"
+    for label, entries in lists.items():
+        if languages(entries) != wanted:
+            raise AssertionError(f"Playback languages differ: {label}={languages(entries)} vs types.zig AudioLanguagePref={wanted}")
+    subtitles_rs = read("crates/velvet-brain/src/subtitles.rs")
+    lib_rs = read("crates/velvet-brain/src/lib.rs")
+    for code, label in wanted:
+        if f'"{code}" => "{label}",' not in subtitles_rs:
+            raise AssertionError(f"subtitles.rs language_display_name does not name {code} {label}")
+        if f'"{code}" => Some("{code}"),' not in lib_rs:
+            raise AssertionError(f"lib.rs static_lang_code does not know {code}")
+    print(f"  [ok] Playback languages ({len(wanted)}) match across Zig, Kotlin, web shell, web remote and Rust")
+
+
 def extract_one(text: str, pattern: str, label: str) -> str:
     m = re.search(pattern, text)
     if not m:
@@ -1955,6 +1999,7 @@ def main() -> int:
     check_web_tv_platforms()
     check_enum_parity()
     check_caption_enum_parity()
+    check_language_parity()
     check_art_container_parity()
     check_toolchain_pins()
     check_plugin_distribution()

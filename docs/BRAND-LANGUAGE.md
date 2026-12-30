@@ -429,7 +429,7 @@ parallax: it moves one text block on a paused screen, never layers against each 
 - Studio and network names are set in title case, as the house writes them (`Warner Bros.`,
   `Apple TV`, `Disney+`, `Laika`, `Starz`). Capitals are kept only for true marks: `A24`, `NEON`,
   `HBO`, `FX`, `AMC`, `BBC`.
-- **Detail Connection Strip** at `x=750, y=880`, `1080px` wide, up to four slots in fixed order
+- **Detail Connection Strip** at `x=750, y=896`, `1080px` wide, up to four slots in fixed order
   (director or creator, composer, studio, collection), split evenly with a 48px gap. Role in
   Pewter micro-caps (`DIRECTED BY`, `MUSIC BY`, `STUDIO`, `PART OF`), name in Plus Jakarta Sans SemiBold 30
   (fitted down to 24), Stone at rest and Ivory with a 2px Quiet Champagne (`#E9DABB`) underline when focused.
