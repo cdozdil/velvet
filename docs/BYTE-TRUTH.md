@@ -219,6 +219,11 @@ Anime block, MSB first (16 bits, then 2 zero bits):
 2160p HDR10 remux. Because `hdr_fit` is device-aware, ordering it second only settles ties between
 prints of the same resolution.
 
+**Seeders move up for torrents.** After the kernel sorts, `prefer_seeded` reorders uncached Movie/TV
+prints that agree on every bit from `cached` through `height`: more seeders first, then the rest of
+the key. A better print with no swarm never starts. Cached prints, vetoed prints and Anime keep the
+kernel's order, and scores do not change, so inside such a group the score is not sorted.
+
 Field scales (higher is better):
 
 - `height`: 2160 = 5, 1080 = 4, 720 = 3, 576/480 = 2, unknown = 1.

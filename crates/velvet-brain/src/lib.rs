@@ -4975,6 +4975,9 @@ impl BrainState {
             })
             .collect();
         velvet_ranker::rank_candidates_v2_for_profile(&mut candidates, device, &room, &signals);
+        if kind != MediaKind::Anime {
+            velvet_ranker::prefer_seeded(&mut candidates);
+        }
         for c in &mut candidates {
             if let Some(languages) = release_languages
                 .get(&c.id)

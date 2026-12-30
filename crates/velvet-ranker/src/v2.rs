@@ -322,6 +322,18 @@ pub fn same_quality(left: i32, right: i32) -> bool {
     left > 0 && right > 0 && (left - 1) >> 2 == (right - 1) >> 2
 }
 
+/// Reorder ranked Movie/TV prints that are not cached: once language and resolution agree, the
+/// one with more seeders comes first, because a better print with no swarm never starts.
+/// Everything else keeps its ranked place. Anime packs its key differently, so it is not for that.
+pub fn prefer_seeded(ranked: &mut [StreamCandidate]) {
+    ranked.sort_by_key(|c| {
+        // The wire score drops the key's low five bits; twenty more end just below `height`.
+        let tier = if c.score > 0 { (c.score - 1) >> 20 } else { -1 };
+        let seeders = if c.cached || tier < 0 { 0 } else { c.seeders };
+        Reverse((tier, seeders))
+    });
+}
+
 impl ScoreResult {
     pub const fn feasible(&self) -> bool {
         self.veto == 0

@@ -943,6 +943,32 @@ fn ranking_is_stable_and_fills_compatible_wire_fields() {
 }
 
 #[test]
+fn seeders_order_uncached_prints_of_one_language_and_resolution() {
+    let swarm = |id, title: &str, gb: u64, seeders, cached| StreamCandidate {
+        seeders,
+        cached,
+        ..candidate(id, title, gb * GB)
+    };
+    let mut ranked = vec![
+        swarm(0, "Film.2018.1080p.BluRay.AC3.5.1", 15, 2, false),
+        swarm(1, "Film.2018.1080p.WEBRip.AAC", 7, 20, false),
+        swarm(2, "Film.2018.1080p.BluRay.AC3.5.1", 14, 0, false),
+        swarm(3, "Film.2018.720p.BluRay.AC3.5.1", 5, 500, false),
+        swarm(4, "Film.2018.1080p.WEBRip.AAC", 7, 900, false),
+        swarm(5, "Film.2018.1080p.CAM", 3, 999, false),
+        swarm(6, "Film.2018.720p.WEBRip.AAC", 2, 0, true),
+        swarm(7, "Film.2018.720p.BluRay.AC3.5.1", 5, 0, true),
+    ];
+    let mut signals = vec![plain(); ranked.len()];
+    signals[4].lang_fit = 0;
+    rank_candidates_v2(&mut ranked, &fire_tv(), &movie(), &signals);
+    prefer_seeded(&mut ranked);
+    let ids: Vec<_> = ranked.iter().map(|c| c.id.as_str()).collect();
+    // Cached by quality, then 1080p by seeders, 720p, the wrong language, and the vetoed CAM.
+    assert_eq!(ids, ["7", "6", "1", "0", "2", "3", "4", "5"]);
+}
+
+#[test]
 fn why_decodes_every_field() {
     let why = Why(score(
         "Film.2024.2160p.UHD.BluRay.REMUX.DV.P7.FEL.HDR10.HEVC.TrueHD.7.1.Atmos",
